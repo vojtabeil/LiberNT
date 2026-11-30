@@ -9,6 +9,8 @@ list(APPEND SOURCE
     metadata.c
     metahost.c
     mscoree_main.c
+    msforward.c
+    msforward_thunks.c
     ${CMAKE_CURRENT_BINARY_DIR}/mscoree_stubs.c)
 
 add_library(mscoree MODULE

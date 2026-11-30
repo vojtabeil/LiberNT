@@ -44,6 +44,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL( mscoree );
 
 #include "initguid.h"
+#include "msforward.h"
 
 DEFINE_GUID(IID__AppDomain, 0x05f696dc,0x2b29,0x3663,0xad,0x8b,0xc4,0x38,0x9c,0xf2,0xa7,0x13);
 #ifdef __REACTOS__
@@ -1847,6 +1848,7 @@ static const struct vtable_fixup_thunk thunk_template = {0};
 
 DWORD WINAPI GetTokenForVTableEntry(HINSTANCE hinst, BYTE **ppVTEntry)
 {
+    MSCOREE_FORWARD(DWORD, GetTokenForVTableEntry, (HINSTANCE hinst, BYTE **ppVTEntry), (hinst, ppVTEntry));
     struct dll_fixup *fixup;
     DWORD result = 0;
     DWORD rva;
@@ -2060,6 +2062,7 @@ static void FixupVTable(HMODULE hmodule)
 
 __int32 WINAPI _CorExeMain(void)
 {
+    MSCOREE_FORWARD(__int32, _CorExeMain, (void), ());
     static const WCHAR dotconfig[] = {'.','c','o','n','f','i','g',0};
     static const WCHAR scW[] = {';',0};
     int exit_code;
@@ -2188,6 +2191,7 @@ __int32 WINAPI _CorExeMain(void)
 
 BOOL WINAPI _CorDllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
+    MSCOREE_FORWARD(BOOL, _CorDllMain, (HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved), (hinstDLL, fdwReason, lpvReserved));
     ASSEMBLY *assembly=NULL;
     HRESULT hr;
 

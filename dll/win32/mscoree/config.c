@@ -36,6 +36,7 @@
 #include "mscoree_private.h"
 
 #include "wine/debug.h"
+#include "msforward.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL( mscoree );
 
@@ -231,6 +232,7 @@ static const IStreamVtbl ConfigStreamVtbl = {
 
 HRESULT WINAPI CreateConfigStream(const WCHAR *filename, IStream **stream)
 {
+    MSCOREE_FORWARD(HRESULT, CreateConfigStream, (const WCHAR *filename, IStream **stream), (filename, stream));
     ConfigStream *config_stream;
     HANDLE file;
 
