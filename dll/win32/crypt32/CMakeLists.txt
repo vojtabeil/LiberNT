@@ -11,6 +11,7 @@ spec2def(crypt32.dll crypt32.spec ADD_IMPORTLIB)
 list(APPEND SOURCE
     base64.c
     cert.c
+    certext.c
     chain.c
     collectionstore.c
     context.c
