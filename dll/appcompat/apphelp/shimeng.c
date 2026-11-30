@@ -1338,6 +1338,16 @@ VOID SeiInit(LPCWSTR ProcessImage, HSDB hsdb, SDBQUERYRESULT* pQuery, BOOLEAN Pr
                 continue;
             }
 
+#ifdef _WIN64
+            /* As on Windows: the 64-bit shim DLLs are in AppPatch\AppPatch64; AppPatch holds the
+             * 32-bit ones that the WoW64 shim engine loads. */
+            if (!SUCCEEDED(StringCchCatW(FullNameBuffer, ARRAYSIZE(FullNameBuffer), L"\\AppPatch64")))
+            {
+                SHIMENG_WARN("Failed to build the AppPatch64 dir\n");
+                continue;
+            }
+#endif
+
             DllName = SeiGetStringPtr(pdb, ShimTag, TAG_DLLFILE);
             if (DllName == NULL ||
                 !SUCCEEDED(StringCchCatW(FullNameBuffer, ARRAYSIZE(FullNameBuffer), L"\\")) ||
