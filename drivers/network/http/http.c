@@ -1078,11 +1078,22 @@ static BOOLEAN HttpUrlMatchesConnection(
     PHTTP_CONNECTION Connection)
 {
     ULONG HostLength;
+    ULONG BareLength = Url->PathLength - 1;
 
-    if (Connection->UrlLength < Url->PathLength ||
-        _strnicmp(Connection->Url, Url->Path, Url->PathLength))
+    /* Registered paths end with '/'. Like Windows, route a request for the path without it -
+       /probe or /probe?wsdl for the prefix /probe/ - to that prefix: WCF registers its service
+       address with a trailing '/' and its clients call the address as written. */
+    if (Url->PathLength > 1 && Url->Path[BareLength] == '/' &&
+        Connection->UrlLength >= BareLength &&
+        (Connection->UrlLength == BareLength || Connection->Url[BareLength] == '?') &&
+        !_strnicmp(Connection->Url, Url->Path, BareLength))
+    {
+        /* path matches; check the host below */
+    }
+    else if (Connection->UrlLength < Url->PathLength ||
+             _strnicmp(Connection->Url, Url->Path, Url->PathLength))
         return FALSE;
-    if (Connection->UrlLength > Url->PathLength &&
+    else if (Connection->UrlLength > Url->PathLength &&
         Url->Path[Url->PathLength - 1] != '/' &&
         Connection->Url[Url->PathLength] != '/' &&
         Connection->Url[Url->PathLength] != '?')
