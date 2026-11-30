@@ -1128,6 +1128,38 @@ static NTSTATUS create_cross_process_work_list( WOW64INFO *wow64info )
 }
 
 
+#ifdef __REACTOS__
+/**********************************************************************
+ *           init_reactos_shim_data
+ *
+ * CreateProcess puts the application compatibility data - the layers asked for with
+ * __COMPAT_LAYER or found by apphelp - in the native PEB. The 32-bit ntdll, shim engine and
+ * kernel32 read PEB32.ShimData, so hand the same data over, below 4 GB. Without this no
+ * compatibility layer ever applied to a 32-bit process.
+ */
+static void init_reactos_shim_data( PEB32 *peb32 )
+{
+    const DWORD *data = NtCurrentTeb()->Peb->ShimData;
+    void *copy = NULL;
+    SIZE_T size;
+
+    if (!data || peb32->ShimData) return;
+    size = data[0];  /* ShimData.dwSize; the layout is the same for both bitnesses */
+    if (size < 2 * sizeof(DWORD) || size > 0x10000) return;
+    if ((ULONG_PTR)data + size <= 0x80000000)
+    {
+        peb32->ShimData = PtrToUlong( data );
+        return;
+    }
+    if (NtAllocateVirtualMemory( GetCurrentProcess(), &copy, default_zero_bits, &size,
+                                 MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE ))
+        return;
+    memcpy( copy, data, data[0] );
+    peb32->ShimData = PtrToUlong( copy );
+}
+#endif
+
+
 /**********************************************************************
  *           process_init
  */
@@ -1159,6 +1191,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO] = wow64info;
 
 #ifdef __REACTOS__
+    init_reactos_shim_data( peb32 );
     init_reactos_syscall_table();
     init_reactos_wow64_environment();
 #endif
