@@ -167,7 +167,14 @@ def open_console():
     except (AttributeError, ValueError):
         return None
     try:
-        return open('CONOUT$' if os.name == 'nt' else '/dev/tty', 'wb', buffering=0)
+        if os.name == 'nt':
+            return open('CONOUT$', 'wb', buffering=0)
+        # Non-blocking: when nobody drains the terminal (a build started in the
+        # background, e.g. through wsl.exe), a blocking write would stall here,
+        # stop the pipe below from being read and deadlock the nested Ninja.
+        # show() drops a line that cannot be written instead.
+        fd = os.open('/dev/tty', os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        return os.fdopen(fd, 'wb', buffering=0)
     except OSError:
         return None
 
