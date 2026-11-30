@@ -1080,9 +1080,20 @@ static HRESULT reader_more(xmlreader *reader)
     /* just copy for UTF-16 case */
     if (cp == 1200)
     {
-        readerinput_grow(readerinput, len);
+        int rest;
+
+        /* Only whole UTF-16 code units; an odd trailing byte waits for the next read */
+        len &= ~1;
+        rest = src->written - src->cur - len;
+        readerinput_grow(readerinput, len / sizeof(WCHAR));
         memcpy(dest->data + dest->written, src->data + src->cur, len);
         dest->written += len;
+        /* Get rid of the copied data, as the other branch does. Keeping it made the next
+         * read append to it and copy it all again, so every input larger than the first
+         * read (the 8 KiB initial buffer) was parsed in an endless repetition. */
+        memmove(src->data, src->data + src->cur + len, rest);
+        src->written = rest;
+        src->cur = 0;
     }
     else
     {
