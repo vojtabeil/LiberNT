@@ -2798,6 +2798,68 @@ BasepCaptureExtendedAttributes(
     return TRUE;
 }
 
+/*
+ * The application compatibility data CreateProcess got from apphelp (the layers asked for with
+ * __COMPAT_LAYER, or matched in the database) goes into the child's PEB.pShimData, where ntdll,
+ * the shim engine and kernel32 read it. BasePushProcessParameters does that for processes it
+ * creates itself; this does it for the NtCreateUserProcess path, which every 32-bit (WoW64)
+ * image takes. A WoW64 child reads PEB32.ShimData, so the data is placed below 2 GB and both
+ * PEBs point at it; the layout is the same for both bitnesses.
+ */
+static
+VOID
+BasepWriteChildAppCompatData(IN HANDLE ProcessHandle,
+                             IN ULONG_PTR RemotePeb,
+                             IN ULONG_PTR RemotePeb32,
+                             IN PVOID AppCompatData,
+                             IN ULONG AppCompatDataSize)
+{
+    PVOID RemoteData = NULL;
+    SIZE_T Size = AppCompatDataSize;
+    ULONG RemoteData32;
+    NTSTATUS Status;
+
+    if (!AppCompatData || !AppCompatDataSize || !RemotePeb) return;
+
+    Status = NtAllocateVirtualMemory(ProcessHandle,
+                                     &RemoteData,
+                                     RemotePeb32 ? 0x7FFFFFFF : 0,
+                                     &Size,
+                                     MEM_COMMIT | MEM_RESERVE,
+                                     PAGE_READWRITE);
+    if (!NT_SUCCESS(Status)) return;
+    Status = NtWriteVirtualMemory(ProcessHandle, RemoteData, AppCompatData, AppCompatDataSize, NULL);
+    if (!NT_SUCCESS(Status)) return;
+
+#ifdef _WIN64
+    /* Native PEB, and for a WoW64 child also its PEB32 */
+    NtWriteVirtualMemory(ProcessHandle,
+                         (PVOID)(RemotePeb + FIELD_OFFSET(PEB, pShimData)),
+                         &RemoteData,
+                         sizeof(RemoteData),
+                         NULL);
+    if (RemotePeb32)
+    {
+        RemoteData32 = (ULONG)(ULONG_PTR)RemoteData;
+        NtWriteVirtualMemory(ProcessHandle,
+                             (PVOID)(RemotePeb32 + FIELD_OFFSET(PEB32, pShimData)),
+                             &RemoteData32,
+                             sizeof(RemoteData32),
+                             NULL);
+    }
+#else
+    /* A 32-bit kernel32 (on an i386 system, or the WoW64 one): PEB here is the 32-bit layout.
+     * For a WoW64 child RemotePeb is its 64-bit PEB, which this code must not write; the 32-bit
+     * side of the child reads PEB32, so that is the one to set. */
+    RemoteData32 = (ULONG)(ULONG_PTR)RemoteData;
+    NtWriteVirtualMemory(ProcessHandle,
+                         (PVOID)(ULONG_PTR)((RemotePeb32 ? RemotePeb32 : RemotePeb) + FIELD_OFFSET(PEB, pShimData)),
+                         &RemoteData32,
+                         sizeof(RemoteData32),
+                         NULL);
+#endif
+}
+
 static BOOL
 BasepCreateUserProcess(IN HANDLE UserToken,
                         IN HANDLE SaferToken,
@@ -2819,6 +2881,8 @@ BasepCreateUserProcess(IN HANDLE UserToken,
                         IN SIZE_T HandleCount,
                         IN PPROCESS_PRIORITY_CLASS PriorityClass,
                         IN PBASE_CREATE_EXTENDED_ATTRIBUTES Extended,
+                        IN PVOID AppCompatData,
+                        IN ULONG AppCompatDataSize,
                         OUT LPPROCESS_INFORMATION ProcessInformation)
 {
     struct
@@ -3117,6 +3181,12 @@ BasepCreateUserProcess(IN HANDLE UserToken,
                         ChildConsoleHandle,
                         DuplicateStdHandles,
                         ImageInformation.SubSystemType);
+
+    BasepWriteChildAppCompatData(ProcessHandle,
+                                 (ULONG_PTR)CreateInfo.SuccessState.PebAddressNative,
+                                 (ULONG_PTR)CreateInfo.SuccessState.PebAddressWow64,
+                                 AppCompatData,
+                                 AppCompatDataSize);
 
     LocalPriorityClass = *PriorityClass;
     if (LocalPriorityClass.PriorityClass)
@@ -4820,7 +4890,7 @@ StartScan:
         || TokenHandle
        )
     {
-        Result = BasepCreateUserProcess(hUserToken, TokenHandle, JobHandle, &PathName, lpApplicationName, lpCommandLine, lpEnvironment, lpCurrentDirectory, &StartupInfo, dwCreationFlags | NoWindow, bInheritHandles, lpProcessAttributes, lpThreadAttributes, ParameterFlags, Flags, ParentProcess, InheritHandleList, InheritHandleCount, &PriorityClass, &ExtendedAttributes, lpProcessInformation);
+        Result = BasepCreateUserProcess(hUserToken, TokenHandle, JobHandle, &PathName, lpApplicationName, lpCommandLine, lpEnvironment, lpCurrentDirectory, &StartupInfo, dwCreationFlags | NoWindow, bInheritHandles, lpProcessAttributes, lpThreadAttributes, ParameterFlags, Flags, ParentProcess, InheritHandleList, InheritHandleCount, &PriorityClass, &ExtendedAttributes, AppCompatData, AppCompatDataSize, lpProcessInformation);
         goto Quickie;
     }
 
