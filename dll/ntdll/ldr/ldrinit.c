@@ -3260,6 +3260,13 @@ LdrpInitializeProcess(IN PCONTEXT Context,
 
     }
 
+    /* The process activation context comes before kernel32, as on Windows (where the parent
+     * creates it) and in Wine: loading kernel32 can already ask for the version, for example
+     * when a new console is opened, and kernelbase keeps the first answer for the life of
+     * the process. Without the manifest's supportedOS entries at that point, a program
+     * started with CREATE_NEW_CONSOLE is told it runs on Windows 8. */
+    RtlpInitializeActCtx(&OldShimData);
+
     if (NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI ||
         NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
     {
@@ -3310,8 +3317,6 @@ LdrpInitializeProcess(IN PCONTEXT Context,
             Kernel32ThreadInitThunkFunction = FunctionAddress;
         }
     }
-
-    RtlpInitializeActCtx(&OldShimData);
 
     Status = LdrpArchLoadEmulation();
     if (!NT_SUCCESS(Status))
