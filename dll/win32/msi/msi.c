@@ -3142,9 +3142,10 @@ static UINT query_feature_state( const WCHAR *product, const WCHAR *squashed, co
         }
         path = msi_reg_get_val_str( hkey, squashed );
         if (!path) missing = TRUE;
+        /* "NN\" is a run-from-source path, "NN:\" the registry key path of a local component */
         else if (lstrlenW( path ) > 2 &&
                  path[0] >= '0' && path[0] <= '9' &&
-                 path[1] >= '0' && path[1] <= '9')
+                 path[1] >= '0' && path[1] <= '9' && path[2] != ':')
         {
             source = TRUE;
         }
