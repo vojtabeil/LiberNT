@@ -2537,6 +2537,16 @@ HKLM,"SYSTEM\CurrentControlSet\Services\SamSs","ObjectName",0x00000000,"LocalSys
 HKLM,"SYSTEM\CurrentControlSet\Services\SamSs","Start",0x00010001,0x00000002
 HKLM,"SYSTEM\CurrentControlSet\Services\SamSs","Type",0x00010001,0x00000020
 
+; KeyIso service (CNG Key Isolation), hosted by lsass
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","DependOnService",0x00010000,"RPCSS"
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","Description",0x00000000,%KEYISO_SERVICE_DESCRIPTION%
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","DisplayName",0x00000000,%KEYISO_SERVICE%
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","ErrorControl",0x00010001,0x00000001
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","ImagePath",0x00020000,"%SystemRoot%\system32\lsass.exe"
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","ObjectName",0x00000000,"LocalSystem"
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","Start",0x00010001,0x00000003
+HKLM,"SYSTEM\CurrentControlSet\Services\KeyIso","Type",0x00010001,0x00000020
+
 ; Scheduler service
 HKLM,"SYSTEM\CurrentControlSet\Services\Schedule","DependOnService",0x00010000,"RPCSS"
 HKLM,"SYSTEM\CurrentControlSet\Services\Schedule","Description",0x00000000,%SCHEDULE_SERVICE_DESCRIPTION%
@@ -2793,6 +2803,8 @@ PLUGPLAY_SERVICE_DESCRIPTION="Detects hardware changes and installs needed softw
 RPCSS_SERVICE="Remote Procedure Call"
 RPCSS_SERVICE_DESCRIPTION="RPC subsystem which is responsible for Remote Procedure Calls on the local machine."
 
+KEYISO_SERVICE="CNG Key Isolation"
+KEYISO_SERVICE_DESCRIPTION="The CNG key isolation service is hosted in the LSA process. On LiberNT the key storage provider runs in the calling process; this service tells dependent services that key storage is available."
 SAMSS_SERVICE="Security Accounts Manager"
 SAMSS_SERVICE_DESCRIPTION="The startup of this service signals other services that the Security Accounts Manager (SAM) is ready to accept requests.  Disabling this service will prevent other services in the system from being notified when the SAM is ready, which may in turn cause those services to fail to start correctly.  This service should not be disabled."
 
