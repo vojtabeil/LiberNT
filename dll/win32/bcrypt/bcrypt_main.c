@@ -3074,6 +3074,95 @@ static NTSTATUS export_dh_key( const struct key *key, UCHAR *output, ULONG outpu
     return STATUS_SUCCESS;
 }
 
+/* A big-endian number into a little-endian field of 'size' bytes (CryptoAPI blobs) */
+static BOOL legacy_put_number( UCHAR *dst, ULONG size, const UCHAR *src, ULONG len )
+{
+    ULONG i;
+
+    while (len && !*src) { src++; len--; }
+    if (len > size) return FALSE;
+    memset( dst, 0, size );
+    for (i = 0; i < len; i++) dst[i] = src[len - 1 - i];
+    return TRUE;
+}
+
+/* LEGACY_RSAPRIVATE_BLOB: the CryptoAPI PRIVATEKEYBLOB (BLOBHEADER, RSAPUBKEY 'RSA2', modulus,
+   prime1, prime2, exponent1, exponent2, coefficient, private exponent; little-endian),
+   built from the full private CNG blob */
+static NTSTATUS export_legacy_rsa_key( const struct key *key, UCHAR *output, ULONG output_len, ULONG *ret_len )
+{
+    BCRYPT_RSAKEY_BLOB *full;
+    BLOBHEADER *hdr;
+    RSAPUBKEY *rsa;
+    const UCHAR *pub_exp, *modulus, *p1, *p2, *e1, *e2, *coef, *priv;
+    ULONG full_len = 0, size, half, bytes, i;
+    DWORD exponent = 0;
+    UCHAR *dst;
+    NTSTATUS status;
+
+    if ((status = export_rsa_key( key, NULL, 0, KEY_EXPORT_FLAG_PRIVATE | KEY_EXPORT_FLAG_RSA_FULL, &full_len )))
+        return status;
+    if (!(full = malloc( full_len ))) return STATUS_NO_MEMORY;
+    if ((status = export_rsa_key( key, (UCHAR *)full, full_len, KEY_EXPORT_FLAG_PRIVATE | KEY_EXPORT_FLAG_RSA_FULL,
+                                  &full_len )))
+    {
+        free( full );
+        return status;
+    }
+
+    bytes = (full->BitLength + 7) / 8;
+    half = (full->BitLength + 15) / 16;
+    size = sizeof(*hdr) + sizeof(*rsa) + bytes + 5 * half + bytes;
+    if (!output || output_len < size)
+    {
+        *ret_len = size;
+        free( full );
+        return output ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+    }
+
+    pub_exp = (const UCHAR *)(full + 1);
+    modulus = pub_exp + full->cbPublicExp;
+    p1 = modulus + full->cbModulus;
+    p2 = p1 + full->cbPrime1;
+    e1 = p2 + full->cbPrime2;
+    e2 = e1 + full->cbPrime1;
+    coef = e2 + full->cbPrime2;
+    priv = coef + full->cbPrime1;
+    for (i = 0; i < full->cbPublicExp; i++) exponent = (exponent << 8) | pub_exp[i];
+    if (full->cbPublicExp > sizeof(DWORD))
+    {
+        free( full );
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    hdr = (BLOBHEADER *)output;
+    hdr->bType = PRIVATEKEYBLOB;
+    hdr->bVersion = CUR_BLOB_VERSION;
+    hdr->reserved = 0;
+    hdr->aiKeyAlg = CALG_RSA_KEYX;
+    rsa = (RSAPUBKEY *)(hdr + 1);
+    rsa->magic = 0x32415352; /* RSA2 */
+    rsa->bitlen = full->BitLength;
+    rsa->pubexp = exponent;
+    dst = (UCHAR *)(rsa + 1);
+    if (!legacy_put_number( dst, bytes, modulus, full->cbModulus ) ||
+        !legacy_put_number( dst + bytes, half, p1, full->cbPrime1 ) ||
+        !legacy_put_number( dst + bytes + half, half, p2, full->cbPrime2 ) ||
+        !legacy_put_number( dst + bytes + 2 * half, half, e1, full->cbPrime1 ) ||
+        !legacy_put_number( dst + bytes + 3 * half, half, e2, full->cbPrime2 ) ||
+        !legacy_put_number( dst + bytes + 4 * half, half, coef, full->cbPrime1 ) ||
+        !legacy_put_number( dst + bytes + 5 * half, bytes, priv, full->cbModulus ))
+    {
+        SecureZeroMemory( full, full_len );
+        free( full );
+        return STATUS_INTERNAL_ERROR;
+    }
+    SecureZeroMemory( full, full_len );
+    free( full );
+    *ret_len = size;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS export_asymmetric_key( const struct key *key, const WCHAR *type, UCHAR *output, ULONG output_len,
                                        ULONG *ret_len )
 {
@@ -3114,6 +3203,10 @@ static NTSTATUS export_asymmetric_key( const struct key *key, const WCHAR *type,
     else if (!wcscmp( type, BCRYPT_RSAPUBLIC_BLOB ))
     {
         return export_rsa_key( key, output, output_len, 0, ret_len );
+    }
+    else if (!wcscmp( type, LEGACY_RSAPRIVATE_BLOB ))
+    {
+        return export_legacy_rsa_key( key, output, output_len, ret_len );
     }
     else if (!wcscmp( type, LEGACY_DSA_V2_PRIVATE_BLOB ))
     {
