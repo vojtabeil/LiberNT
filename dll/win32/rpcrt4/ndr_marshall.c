@@ -156,6 +156,11 @@ static void WINAPI NdrContextHandleBufferSize(PMIDL_STUB_MESSAGE, unsigned char 
 static unsigned char *WINAPI NdrContextHandleUnmarshall(PMIDL_STUB_MESSAGE, unsigned char **, PFORMAT_STRING, unsigned char);
 
 static unsigned char *WINAPI NdrRangeMarshall(PMIDL_STUB_MESSAGE,unsigned char *, PFORMAT_STRING);
+static unsigned char *WINAPI NdrBlackHoleMarshall(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
+static unsigned char *WINAPI NdrBlackHoleUnmarshall(PMIDL_STUB_MESSAGE, unsigned char **, PFORMAT_STRING, unsigned char);
+static void WINAPI NdrBlackHoleBufferSize(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
+static ULONG WINAPI NdrBlackHoleMemorySize(PMIDL_STUB_MESSAGE, PFORMAT_STRING);
+static void WINAPI NdrBlackHoleFree(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
 static void WINAPI NdrRangeBufferSize(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
 static ULONG WINAPI NdrRangeMemorySize(PMIDL_STUB_MESSAGE, PFORMAT_STRING);
 static void WINAPI NdrRangeFree(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
@@ -229,7 +234,7 @@ const NDR_MARSHALL NdrMarshaller[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalMarshall,
-  0, 0,
+  0, NdrBlackHoleMarshall,
   /* 0xb7 */
   NdrRangeMarshall,
   NdrBaseTypeMarshall,
@@ -279,7 +284,7 @@ const NDR_UNMARSHALL NdrUnmarshaller[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalUnmarshall,
-  0, 0,
+  0, NdrBlackHoleUnmarshall,
   /* 0xb7 */
   NdrRangeUnmarshall,
   NdrBaseTypeUnmarshall,
@@ -329,7 +334,7 @@ const NDR_BUFFERSIZE NdrBufferSizer[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalBufferSize,
-  0, 0,
+  0, NdrBlackHoleBufferSize,
   /* 0xb7 */
   NdrRangeBufferSize,
   NdrBaseTypeBufferSize,
@@ -379,7 +384,7 @@ const NDR_MEMORYSIZE NdrMemorySizer[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalMemorySize,
-  0, 0,
+  0, NdrBlackHoleMemorySize,
   /* 0xb7 */
   NdrRangeMemorySize,
   NdrBaseTypeMemorySize,
@@ -428,7 +433,7 @@ const NDR_FREE NdrFreer[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalFree,
-  0, 0,
+  0, NdrBlackHoleFree,
   /* 0xb7 */
   NdrRangeFree,
   NdrBaseTypeFree,
@@ -7567,3 +7572,85 @@ static void WINAPI NdrSystemHandleFree(PMIDL_STUB_MESSAGE pStubMsg,
     }
 }
 #endif
+
+/*
+ * FC_BLKHOLE wraps another type with a constraint that the stub checks itself.
+ * MIDL emits it, for instance, for a string with a length range:
+ *
+ *   FC_BLKHOLE, flags<1>, offset_to_type<2>, min<4>, max<4>, <type> (e.g. FC_C_WSTRING, FC_PAD)
+ *
+ * The data goes on the wire as the wrapped type; the bounds are checked on unmarshalling.
+ */
+static PFORMAT_STRING blackhole_inner(PFORMAT_STRING pFormat)
+{
+    return pFormat + 2 + *(const SHORT *)(pFormat + 2);
+}
+
+static void blackhole_check(PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    ULONG low = *(const ULONG *)(pFormat + 4), high = *(const ULONG *)(pFormat + 8);
+
+    /* only the string forms carry a count that the bounds apply to */
+    if (*(const SHORT *)(pFormat + 2) != 10 ||
+        (*inner != FC_C_CSTRING && *inner != FC_C_WSTRING && *inner != FC_CSTRING && *inner != FC_WSTRING))
+        return;
+    if (pStubMsg->ActualCount < low || pStubMsg->ActualCount > high)
+    {
+        ERR("string length %lu outside [%lu, %lu]\n", pStubMsg->ActualCount, low, high);
+        RpcRaiseException(RPC_X_INVALID_BOUND);
+    }
+}
+
+static unsigned char *WINAPI NdrBlackHoleMarshall(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *pMemory,
+                                                  PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_MARSHALL m = NdrMarshaller[*inner & NDR_TABLE_MASK];
+
+    TRACE("(%p, %p, %p)\n", pStubMsg, pMemory, pFormat);
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    return m(pStubMsg, pMemory, inner);
+}
+
+static unsigned char *WINAPI NdrBlackHoleUnmarshall(PMIDL_STUB_MESSAGE pStubMsg, unsigned char **ppMemory,
+                                                    PFORMAT_STRING pFormat, unsigned char fMustAlloc)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_UNMARSHALL m = NdrUnmarshaller[*inner & NDR_TABLE_MASK];
+    unsigned char *ret;
+
+    TRACE("(%p, %p, %p, %d)\n", pStubMsg, ppMemory, pFormat, fMustAlloc);
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    ret = m(pStubMsg, ppMemory, inner, fMustAlloc);
+    blackhole_check(pStubMsg, pFormat);
+    return ret;
+}
+
+static void WINAPI NdrBlackHoleBufferSize(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *pMemory,
+                                          PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_BUFFERSIZE m = NdrBufferSizer[*inner & NDR_TABLE_MASK];
+
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    m(pStubMsg, pMemory, inner);
+}
+
+static ULONG WINAPI NdrBlackHoleMemorySize(PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_MEMORYSIZE m = NdrMemorySizer[*inner & NDR_TABLE_MASK];
+
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    return m(pStubMsg, inner);
+}
+
+static void WINAPI NdrBlackHoleFree(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *pMemory,
+                                    PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_FREE m = NdrFreer[*inner & NDR_TABLE_MASK];
+
+    if (m) m(pStubMsg, pMemory, inner);
+}
