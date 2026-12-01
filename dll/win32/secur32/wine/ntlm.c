@@ -458,11 +458,19 @@ static SECURITY_STATUS ntlm_SetContextCredentials(PNegoHelper helper, PNtlmCrede
     if (ntlm_cred->default_credentials)
     {
         if (!ntlm_GetCachedCredential(pszTargetName, &cred))
+        {
+#ifdef __REACTOS__
+            helper->local_default = TRUE;
+#endif
             return SEC_E_OK;
+        }
 
         if (!cred->UserName)
         {
             CredFree(cred);
+#ifdef __REACTOS__
+            helper->local_default = TRUE;
+#endif
             return SEC_E_OK;
         }
 

@@ -25,6 +25,8 @@ typedef enum _LSA_API_NUMBER
     LSASS_REQUEST_GET_LOGON_SESSION_DATA,
     LSASS_REQUEST_POLICY_CHANGE_NOTIFY,
     LSASS_REQUEST_SSPI_NETWORK_LOGON,
+    LSASS_REQUEST_NTLM_LOCAL_REGISTER,
+    LSASS_REQUEST_NTLM_LOCAL_CLAIM,
     LSASS_REQUEST_MAXIMUM
 } LSA_API_NUMBER, *PLSA_API_NUMBER;
 
@@ -181,6 +183,27 @@ typedef struct _LSA_POLICY_CHANGE_NOTIFY_MSG
 } LSA_POLICY_CHANGE_NOTIFY_MSG, *PLSA_POLICY_CHANGE_NOTIFY_MSG;
 
 
+/* NTLM local authentication: the client hands its token to the LSA under the
+   server challenge, the server that issued the challenge picks it up */
+#define LSA_NTLM_LOCAL_CHALLENGE_LENGTH 8
+
+typedef struct _LSA_NTLM_LOCAL_MSG
+{
+    union
+    {
+        struct
+        {
+            UCHAR Challenge[LSA_NTLM_LOCAL_CHALLENGE_LENGTH];
+            HANDLE TokenHandle;
+        } Request;
+        struct
+        {
+            HANDLE TokenHandle;
+        } Reply;
+    };
+} LSA_NTLM_LOCAL_MSG, *PLSA_NTLM_LOCAL_MSG;
+
+
 typedef struct _LSA_API_MSG
 {
     PORT_MESSAGE h;
@@ -200,6 +223,7 @@ typedef struct _LSA_API_MSG
                 LSA_ENUM_LOGON_SESSIONS_MSG EnumLogonSessions;
                 LSA_GET_LOGON_SESSION_DATA_MSG GetLogonSessionData;
                 LSA_POLICY_CHANGE_NOTIFY_MSG PolicyChangeNotify;
+                LSA_NTLM_LOCAL_MSG NtlmLocal;
             };
         };
     };
@@ -235,5 +259,17 @@ LsapClientSspiNetworkLogon(
     _Out_ PHANDLE Token,
     _Out_ PQUOTA_LIMITS Quotas,
     _Out_ PNTSTATUS SubStatus);
+
+NTSTATUS
+NTAPI
+LsapClientNtlmLocalRegister(
+    _In_reads_bytes_(LSA_NTLM_LOCAL_CHALLENGE_LENGTH) const UCHAR *Challenge,
+    _In_ HANDLE TokenHandle);
+
+NTSTATUS
+NTAPI
+LsapClientNtlmLocalClaim(
+    _In_reads_bytes_(LSA_NTLM_LOCAL_CHALLENGE_LENGTH) const UCHAR *Challenge,
+    _Out_ PHANDLE TokenHandle);
 
 #endif /* __INCLUDE_LSASS_LSASS_H */

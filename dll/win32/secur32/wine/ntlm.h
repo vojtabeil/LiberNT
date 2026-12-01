@@ -28,6 +28,9 @@ typedef struct _NegoHelper {
     ULONG domain_len;
     ULONG password_len;
     BOOL have_credentials;
+#ifdef __REACTOS__
+    BOOL local_default; /* default credentials: try NTLM local authentication */
+#endif
     BYTE *negotiate_msg;
     ULONG negotiate_len;
     BYTE *challenge_msg;
