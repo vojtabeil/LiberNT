@@ -1,0 +1,7 @@
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_MSDTC_DISPLAY_NAME "Distributed Transaction Coordinator"
+    IDS_MSDTC_DESCRIPTION  "Coordinates transactions that span several resource managers, such as databases and message queues."
+END
