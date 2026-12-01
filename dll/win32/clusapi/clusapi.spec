@@ -94,11 +94,14 @@
 @ stub OnlineClusterGroup
 @ stub OnlineClusterResource
 @ stdcall OpenCluster(wstr)
-@ stub OpenClusterGroup
+@ stdcall OpenClusterEx(wstr long ptr)
+@ stdcall OpenClusterGroup(ptr wstr)
+@ stdcall OpenClusterGroupEx(ptr wstr long ptr)
 @ stub OpenClusterNetInterface
 @ stub OpenClusterNetwork
 @ stub OpenClusterNode
-@ stub OpenClusterResource
+@ stdcall OpenClusterResource(ptr wstr)
+@ stdcall OpenClusterResourceEx(ptr wstr long ptr)
 @ stub PauseClusterNode
 @ stub RegisterClusterNotify
 @ stub RemoveClusterResourceDependency
