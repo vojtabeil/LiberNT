@@ -276,6 +276,18 @@ ChangeServiceConfig2A(SC_HANDLE hService,
             Info.psti = lpInfo;
             break;
 
+        case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
+            Info.psda = lpInfo;
+            break;
+
+        case SERVICE_CONFIG_SERVICE_SID_INFO:
+            Info.pssid = lpInfo;
+            break;
+
+        case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+            Info.psps = lpInfo;
+            break;
+
         default:
             WARN("Unknown info level 0x%lx\n", dwInfoLevel);
             SetLastError(ERROR_INVALID_PARAMETER);
@@ -315,6 +327,7 @@ ChangeServiceConfig2W(SC_HANDLE hService,
                       LPVOID lpInfo)
 {
     SC_RPC_CONFIG_INFOW Info;
+    SERVICE_RPC_REQUIRED_PRIVILEGES_INFO RequiredPrivileges;
     DWORD dwError = 0;
 
     TRACE("ChangeServiceConfig2W(%p %lu %p)\n",
@@ -341,6 +354,35 @@ ChangeServiceConfig2W(SC_HANDLE hService,
         case SERVICE_CONFIG_TRIGGER_INFO:
             Info.psti = lpInfo;
             break;
+
+        case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
+            Info.psda = lpInfo;
+            break;
+
+        case SERVICE_CONFIG_SERVICE_SID_INFO:
+            Info.pssid = lpInfo;
+            break;
+
+        case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+            Info.psps = lpInfo;
+            break;
+
+        case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
+        {
+            LPCWSTR pszList = ((LPSERVICE_REQUIRED_PRIVILEGES_INFOW)lpInfo)->pmszRequiredPrivileges;
+            LPCWSTR p = pszList;
+
+            RequiredPrivileges.cbRequiredPrivileges = 0;
+            RequiredPrivileges.pRequiredPrivileges = NULL;
+            if (pszList != NULL && *pszList != UNICODE_NULL)
+            {
+                while (*p) p += wcslen(p) + 1;
+                RequiredPrivileges.cbRequiredPrivileges = (DWORD)((p - pszList + 1) * sizeof(WCHAR));
+                RequiredPrivileges.pRequiredPrivileges = (PBYTE)pszList;
+            }
+            Info.psrp = &RequiredPrivileges;
+            break;
+        }
 
         default:
             WARN("Unknown info level 0x%lx\n", dwInfoLevel);
@@ -2971,6 +3013,8 @@ QueryServiceConfig2W(SC_HANDLE hService,
     SERVICE_FAILURE_ACTIONSW ServiceFailureActions;
     SERVICE_FAILURE_ACTIONS_FLAG FailureActionsFlag;
     SERVICE_TRIGGER_INFO TriggerInfo;
+    SERVICE_REQUIRED_PRIVILEGES_INFOW RequiredPrivileges;
+    DWORD dwSmallInfo;
     LPBYTE lpTempBuffer;
     BOOL bUseTempBuffer = FALSE;
     DWORD dwBufferSize;
@@ -3016,6 +3060,26 @@ QueryServiceConfig2W(SC_HANDLE hService,
             {
                 lpTempBuffer = (LPBYTE)&TriggerInfo;
                 dwBufferSize = sizeof(SERVICE_TRIGGER_INFO);
+                bUseTempBuffer = TRUE;
+            }
+            break;
+
+        case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
+            if ((lpBuffer == NULL) || (cbBufSize < sizeof(SERVICE_REQUIRED_PRIVILEGES_INFOW)))
+            {
+                lpTempBuffer = (LPBYTE)&RequiredPrivileges;
+                dwBufferSize = sizeof(SERVICE_REQUIRED_PRIVILEGES_INFOW);
+                bUseTempBuffer = TRUE;
+            }
+            break;
+
+        case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
+        case SERVICE_CONFIG_SERVICE_SID_INFO:
+        case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+            if ((lpBuffer == NULL) || (cbBufSize < sizeof(DWORD)))
+            {
+                lpTempBuffer = (LPBYTE)&dwSmallInfo;
+                dwBufferSize = sizeof(DWORD);
                 bUseTempBuffer = TRUE;
             }
             break;
@@ -3087,6 +3151,16 @@ QueryServiceConfig2W(SC_HANDLE hService,
 
         case SERVICE_CONFIG_TRIGGER_INFO:
             ScmRelocateTriggerInfo((PSERVICE_TRIGGER_INFO)lpTempBuffer);
+            break;
+
+        case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
+            {
+                LPSERVICE_REQUIRED_PRIVILEGES_INFOW lpPtr = (LPSERVICE_REQUIRED_PRIVILEGES_INFOW)lpTempBuffer;
+
+                if (lpPtr->pmszRequiredPrivileges != NULL)
+                    lpPtr->pmszRequiredPrivileges =
+                        (LPWSTR)((ULONG_PTR)lpPtr + (ULONG_PTR)lpPtr->pmszRequiredPrivileges);
+            }
             break;
     }
 

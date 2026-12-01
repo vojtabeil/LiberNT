@@ -5260,14 +5260,139 @@ Done:
 }
 
 
-/* TODO: SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_SID_INFO, REQUIRED_PRIVILEGES_INFO and PRESHUTDOWN_INFO */
 static BOOL
 ScmIsSupportedConfigLevel(DWORD dwInfoLevel)
 {
     return dwInfoLevel == SERVICE_CONFIG_DESCRIPTION ||
            dwInfoLevel == SERVICE_CONFIG_FAILURE_ACTIONS ||
+           dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO ||
            dwInfoLevel == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG ||
+           dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO ||
+           dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO ||
+           dwInfoLevel == SERVICE_CONFIG_PRESHUTDOWN_INFO ||
            dwInfoLevel == SERVICE_CONFIG_TRIGGER_INFO;
+}
+
+/* The DWORD-valued levels: delayed auto-start, service SID type and preshutdown timeout */
+static BOOL
+ScmGetDwordConfigLevel(DWORD dwInfoLevel, PCWSTR *ppszValueName, DWORD *pdwDefault)
+{
+    switch (dwInfoLevel)
+    {
+        case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
+            *ppszValueName = L"DelayedAutostart";
+            *pdwDefault = 0;
+            return TRUE;
+        case SERVICE_CONFIG_SERVICE_SID_INFO:
+            *ppszValueName = L"ServiceSidType";
+            *pdwDefault = SERVICE_SID_TYPE_NONE;
+            return TRUE;
+        case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+            *ppszValueName = L"PreshutdownTimeout";
+            *pdwDefault = 180000;
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static DWORD
+ScmSetDwordConfig(HKEY hServiceKey, DWORD dwInfoLevel, const VOID *lpInfo)
+{
+    PCWSTR pszValueName;
+    DWORD dwDefault, dwValue;
+
+    if (lpInfo == NULL)
+        return ERROR_SUCCESS;
+    if (!ScmGetDwordConfigLevel(dwInfoLevel, &pszValueName, &dwDefault))
+        return ERROR_INVALID_LEVEL;
+
+    /* All three structures are a single DWORD/BOOL */
+    dwValue = *(const DWORD *)lpInfo;
+    if (dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+        dwValue = (dwValue != 0);
+    else if (dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO &&
+             dwValue != SERVICE_SID_TYPE_NONE &&
+             dwValue != SERVICE_SID_TYPE_UNRESTRICTED &&
+             dwValue != SERVICE_SID_TYPE_RESTRICTED)
+        return ERROR_INVALID_PARAMETER;
+
+    return RegSetValueExW(hServiceKey, pszValueName, 0, REG_DWORD,
+                          (LPBYTE)&dwValue, sizeof(dwValue));
+}
+
+static DWORD
+ScmQueryDwordConfig(HKEY hServiceKey, DWORD dwInfoLevel, LPBYTE lpBuffer, DWORD cbBufSize, LPBOUNDED_DWORD_8K pcbBytesNeeded)
+{
+    PCWSTR pszValueName;
+    DWORD dwDefault, dwValue, dwSize = sizeof(dwValue), dwType = REG_NONE;
+
+    if (!ScmGetDwordConfigLevel(dwInfoLevel, &pszValueName, &dwDefault))
+        return ERROR_INVALID_LEVEL;
+    *pcbBytesNeeded = sizeof(DWORD);
+    if (cbBufSize < sizeof(DWORD))
+        return ERROR_INSUFFICIENT_BUFFER;
+    if (RegQueryValueExW(hServiceKey, pszValueName, NULL, &dwType,
+                         (LPBYTE)&dwValue, &dwSize) != ERROR_SUCCESS || dwType != REG_DWORD)
+        dwValue = dwDefault;
+    *(DWORD *)lpBuffer = dwValue;
+    return ERROR_SUCCESS;
+}
+
+/* RequiredPrivileges: a REG_MULTI_SZ of privilege names */
+static DWORD
+ScmSetRequiredPrivileges(HKEY hServiceKey, const SERVICE_RPC_REQUIRED_PRIVILEGES_INFO *lpInfo)
+{
+    const WCHAR *pszMulti;
+    DWORD cch;
+
+    if (lpInfo == NULL)
+        return ERROR_SUCCESS;
+    if (lpInfo->cbRequiredPrivileges == 0 || lpInfo->pRequiredPrivileges == NULL)
+    {
+        RegDeleteValueW(hServiceKey, L"RequiredPrivileges");
+        return ERROR_SUCCESS;
+    }
+
+    /* It must be a double-NUL-terminated string list */
+    pszMulti = (const WCHAR *)lpInfo->pRequiredPrivileges;
+    cch = lpInfo->cbRequiredPrivileges / sizeof(WCHAR);
+    if (cch < 2 || pszMulti[cch - 1] != UNICODE_NULL || pszMulti[cch - 2] != UNICODE_NULL)
+        return ERROR_INVALID_PARAMETER;
+
+    return RegSetValueExW(hServiceKey, L"RequiredPrivileges", 0, REG_MULTI_SZ,
+                          lpInfo->pRequiredPrivileges, cch * sizeof(WCHAR));
+}
+
+static DWORD
+ScmQueryRequiredPrivileges(HKEY hServiceKey, LPBYTE lpBuffer, DWORD cbBufSize, LPBOUNDED_DWORD_8K pcbBytesNeeded)
+{
+    LPSERVICE_REQUIRED_PRIVILEGES_INFOW lpInfo = (LPSERVICE_REQUIRED_PRIVILEGES_INFOW)lpBuffer;
+    DWORD dwType = REG_NONE, dwSize = 0, dwError;
+    LPWSTR lpStr;
+
+    dwError = RegQueryValueExW(hServiceKey, L"RequiredPrivileges", NULL, &dwType, NULL, &dwSize);
+    if (dwError != ERROR_SUCCESS || dwType != REG_MULTI_SZ)
+        dwSize = 0;
+
+    /* The structure, then the list with room for the double NUL */
+    *pcbBytesNeeded = sizeof(SERVICE_REQUIRED_PRIVILEGES_INFOW) + dwSize + 2 * sizeof(WCHAR);
+    if (cbBufSize < *pcbBytesNeeded)
+        return ERROR_INSUFFICIENT_BUFFER;
+
+    ZeroMemory(lpBuffer, *pcbBytesNeeded);
+    lpStr = (LPWSTR)(lpInfo + 1);
+    if (dwSize != 0 &&
+        RegQueryValueExW(hServiceKey, L"RequiredPrivileges", NULL, &dwType, (LPBYTE)lpStr, &dwSize) == ERROR_SUCCESS &&
+        lpStr[0] != UNICODE_NULL)
+    {
+        /* Relative to the structure; the client turns it into a pointer */
+        lpInfo->pmszRequiredPrivileges = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpInfo);
+    }
+    else
+    {
+        lpInfo->pmszRequiredPrivileges = NULL;
+    }
+    return ERROR_SUCCESS;
 }
 
 static DWORD
@@ -5323,6 +5448,14 @@ RChangeServiceConfig2A(
         InfoW.psfaf = Info.psfaf;
     else if (Info.dwInfoLevel == SERVICE_CONFIG_TRIGGER_INFO)
         InfoW.psti = Info.psti;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+        InfoW.psda = Info.psda;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO)
+        InfoW.pssid = Info.pssid;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+        InfoW.psrp = Info.psrp;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_PRESHUTDOWN_INFO)
+        InfoW.psps = Info.psps;
 
     if (InfoW.dwInfoLevel == SERVICE_CONFIG_DESCRIPTION)
     {
@@ -5783,6 +5916,22 @@ RChangeServiceConfig2W(
         if (dwError == ERROR_SUCCESS)
             ScmTriggersChanged();
     }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+    {
+        dwError = ScmSetDwordConfig(hServiceKey, Info.dwInfoLevel, Info.psda);
+    }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO)
+    {
+        dwError = ScmSetDwordConfig(hServiceKey, Info.dwInfoLevel, Info.pssid);
+    }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_PRESHUTDOWN_INFO)
+    {
+        dwError = ScmSetDwordConfig(hServiceKey, Info.dwInfoLevel, Info.psps);
+    }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+    {
+        dwError = ScmSetRequiredPrivileges(hServiceKey, Info.psrp);
+    }
 
 done:
     if (hServiceKey != NULL)
@@ -6004,6 +6153,14 @@ RQueryServiceConfig2A(
     {
         dwError = ScmQueryServiceTriggers(hServiceKey, lpBuffer, cbBufSize, pcbBytesNeeded);
     }
+    else if (dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+    {
+        dwError = ERROR_INVALID_LEVEL;
+    }
+    else
+    {
+        dwError = ScmQueryDwordConfig(hServiceKey, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
+    }
 
 done:
     /* Unlock the service database */
@@ -6210,6 +6367,14 @@ RQueryServiceConfig2W(
     else if (dwInfoLevel == SERVICE_CONFIG_TRIGGER_INFO)
     {
         dwError = ScmQueryServiceTriggers(hServiceKey, lpBuffer, cbBufSize, pcbBytesNeeded);
+    }
+    else if (dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+    {
+        dwError = ScmQueryRequiredPrivileges(hServiceKey, lpBuffer, cbBufSize, pcbBytesNeeded);
+    }
+    else
+    {
+        dwError = ScmQueryDwordConfig(hServiceKey, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
     }
 
 done:
