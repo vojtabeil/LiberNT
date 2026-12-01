@@ -239,12 +239,13 @@ static RPC_STATUS epm_register( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bindin
                                   &entries[i*(UuidVector ? UuidVector->Count : 1) + j].tower);
           if (status != RPC_S_OK) break;
 
+          /* Uuid[] holds pointers to the object UUIDs, one entry per binding and object */
           if (UuidVector)
-              memcpy(&entries[i * UuidVector->Count].object, &UuidVector->Uuid[j], sizeof(GUID));
+              memcpy(&entries[i * UuidVector->Count + j].object, UuidVector->Uuid[j], sizeof(GUID));
           else
               memset(&entries[i].object, 0, sizeof(entries[i].object));
           if (Annotation)
-              memcpy(entries[i].annotation, Annotation,
+              memcpy(entries[i*(UuidVector ? UuidVector->Count : 1) + j].annotation, Annotation,
                      min(strlen((char *)Annotation) + 1, ept_max_annotation_size));
       }
   }
@@ -386,7 +387,7 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
           if (status != RPC_S_OK) break;
 
           if (UuidVector)
-              memcpy(&entries[i * UuidVector->Count + j].object, &UuidVector->Uuid[j], sizeof(GUID));
+              memcpy(&entries[i * UuidVector->Count + j].object, UuidVector->Uuid[j], sizeof(GUID));
           else
               memset(&entries[i].object, 0, sizeof(entries[i].object));
       }
@@ -454,6 +455,9 @@ RPC_STATUS WINAPI RpcEpResolveBinding( RPC_BINDING_HANDLE Binding, RPC_IF_HANDLE
   status = get_epm_handle_client(Binding, &handle);
   if (status != RPC_S_OK) return status;
   
+  /* A server that registered its interface for object UUIDs is found by the object */
+  uuid = bind->ObjectUuid;
+
   status = TowerConstruct(&If->InterfaceId, &If->TransferSyntax, bind->Protseq,
                           ((RpcBinding *)handle)->Endpoint,
                           bind->NetworkAddr, &tower);
