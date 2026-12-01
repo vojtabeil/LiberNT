@@ -2839,7 +2839,7 @@
 @ stub -arch=win64 PsGetJobServerSilo
 @ stub -arch=win64 PsGetJobSilo
 @ stub -arch=win64 PsGetParentSilo
-@ stub -arch=win64 PsGetPermanentSiloContext
+@ stdcall -arch=win64 PsGetPermanentSiloContext(ptr long ptr)
 @ stub -arch=win64 PsGetProcessActiveThreadCount
 @ stdcall PsGetProcessCommonJob(ptr ptr)
 @ stdcall PsGetProcessDxgProcess(ptr)
@@ -2854,13 +2854,13 @@
 @ stub -arch=win64 PsGetSiloContainerId
 @ stub -arch=win64 PsGetSiloContext
 @ stub -arch=win64 PsGetSiloIdentifier
-@ stub -arch=win64 PsGetSiloMonitorContextSlot
+@ stdcall -arch=win64 PsGetSiloMonitorContextSlot(ptr)
 @ stub -arch=win64 PsGetThreadCreateTime
 @ stub -arch=win64 PsGetThreadExitStatus
 @ stdcall PsGetThreadProperty(ptr ptr long)
 @ stub -arch=win64 PsGetThreadServerSilo
 @ stdcall PsGetWin32KFilterSet()
-@ stub -arch=win64 PsInsertPermanentSiloContext
+@ stdcall -arch=win64 PsInsertPermanentSiloContext(ptr long ptr)
 @ stub -arch=win64 PsInsertSiloContext
 @ stub -arch=win64 PsIsComponentEnabled
 @ stdcall PsIsCurrentThreadInServerSilo()
@@ -2899,7 +2899,7 @@
 @ stub -arch=win64 PsRegisterAltSystemCallHandler
 @ stub -arch=win64 PsRegisterPicoProvider
 @ stub -arch=win64 PsRegisterProcessAvailableCpusChangeNotification
-@ stub -arch=win64 PsRegisterSiloMonitor
+@ stdcall -arch=win64 PsRegisterSiloMonitor(ptr ptr)
 @ stub -arch=win64 PsRegisterSyscallProvider
 @ stub -arch=win64 PsRegisterSystemAvailableCpusChangeNotification
 @ stdcall PsReleaseProcessExitSynchronization(ptr)
@@ -2918,7 +2918,7 @@
 @ stdcall PsSetProcessesWindowState(long ptr)
 @ stub -arch=win64 PsSetSystemMultipleGroupAffinityThread
 @ stdcall PsSetThreadProperty(ptr ptr ptr)
-@ stub -arch=win64 PsStartSiloMonitor
+@ stdcall -arch=win64 PsStartSiloMonitor(ptr)
 @ stub -arch=win64 PsTerminateServerSilo
 @ stdcall PsTlsAlloc(ptr long ptr)
 @ stdcall PsTlsFree(long)
@@ -2926,7 +2926,7 @@
 @ stdcall PsTlsSetValue(long ptr)
 @ stdcall PsUnEstablishWin32Callouts()
 @ stub -arch=win64 PsUnregisterAvailableCpusChangeNotification
-@ stub -arch=win64 PsUnregisterSiloMonitor
+@ stdcall -arch=win64 PsUnregisterSiloMonitor(ptr)
 @ stub -arch=win64 PsUnregisterSyscallProvider
 @ stdcall PsUpdateComponentPower(ptr long int64)
 @ stub -arch=win64 PsUpdateNetworkCounters

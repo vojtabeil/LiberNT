@@ -1490,3 +1490,162 @@ PspSetWorkingSetWatch(
     Process->WriteWatch = TRUE;
     return STATUS_SUCCESS;
 }
+
+/* SILO MONITORS **************************************************************/
+
+/*
+ * A driver registers a silo monitor to keep per-silo state (MSMQ's mqac.sys
+ * does). The host silo is the only silo here: a monitor that asks for the host
+ * gets its create callback for it when started and its terminate callback when
+ * unregistered, and keeps its context in a slot of the host silo.
+ */
+#define PSP_MAX_SILO_CONTEXT_SLOTS 64
+
+struct _SILO_MONITOR
+{
+    SILO_MONITOR_REGISTRATION Registration;
+    ULONG ContextSlot;
+    BOOLEAN Started;
+};
+
+static PVOID PspHostSiloContexts[PSP_MAX_SILO_CONTEXT_SLOTS];
+static LONG PspNextSiloContextSlot = -1;
+
+NTSTATUS
+NTAPI
+PsRegisterSiloMonitor(
+    _In_ PSILO_MONITOR_REGISTRATION Registration,
+    _Out_ PSILO_MONITOR *ReturnedMonitor)
+{
+    PSILO_MONITOR Monitor;
+    LONG Slot;
+
+    PAGED_CODE();
+
+    if (!Registration || !ReturnedMonitor ||
+        Registration->Version != SILO_MONITOR_REGISTRATION_VERSION)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Slot = InterlockedIncrement(&PspNextSiloContextSlot);
+    if (Slot >= PSP_MAX_SILO_CONTEXT_SLOTS)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Monitor = ExAllocatePoolZero(NonPagedPool, sizeof(*Monitor), 'oMiS');
+    if (!Monitor)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Monitor->Registration = *Registration;
+    Monitor->ContextSlot = (ULONG)Slot;
+    *ReturnedMonitor = Monitor;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
+PsStartSiloMonitor(
+    _In_ PSILO_MONITOR Monitor)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+
+    if (!Monitor || Monitor->Started)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* No server silos exist, so only the host can be reported */
+    if (Monitor->Registration.MonitorHost && Monitor->Registration.CreateCallback)
+    {
+        Status = Monitor->Registration.CreateCallback(PsGetHostSilo());
+    }
+    if (NT_SUCCESS(Status))
+    {
+        Monitor->Started = TRUE;
+    }
+    return Status;
+}
+
+VOID
+NTAPI
+PsUnregisterSiloMonitor(
+    _In_ PSILO_MONITOR Monitor)
+{
+    PAGED_CODE();
+
+    if (!Monitor)
+    {
+        return;
+    }
+
+    if (Monitor->Started && Monitor->Registration.MonitorHost &&
+        Monitor->Registration.TerminateCallback)
+    {
+        Monitor->Registration.TerminateCallback(PsGetHostSilo());
+    }
+    InterlockedExchangePointer(&PspHostSiloContexts[Monitor->ContextSlot], NULL);
+    ExFreePoolWithTag(Monitor, 'oMiS');
+}
+
+ULONG
+NTAPI
+PsGetSiloMonitorContextSlot(
+    _In_ PSILO_MONITOR Monitor)
+{
+    return Monitor->ContextSlot;
+}
+
+NTSTATUS
+NTAPI
+PsInsertPermanentSiloContext(
+    _In_ PESILO Silo,
+    _In_ ULONG ContextSlot,
+    _In_ PVOID SiloContext)
+{
+    if (!PsIsHostSilo(Silo))
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (ContextSlot >= PSP_MAX_SILO_CONTEXT_SLOTS || !SiloContext)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedCompareExchangePointer(&PspHostSiloContexts[ContextSlot], SiloContext, NULL) != NULL)
+    {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
+PsGetPermanentSiloContext(
+    _In_ PESILO Silo,
+    _In_ ULONG ContextSlot,
+    _Out_ PVOID *ReturnedSiloContext)
+{
+    PVOID Context;
+
+    *ReturnedSiloContext = NULL;
+    if (!PsIsHostSilo(Silo))
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (ContextSlot >= PSP_MAX_SILO_CONTEXT_SLOTS)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Context = PspHostSiloContexts[ContextSlot];
+    if (!Context)
+    {
+        return STATUS_NOT_FOUND;
+    }
+    *ReturnedSiloContext = Context;
+    return STATUS_SUCCESS;
+}
