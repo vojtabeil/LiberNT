@@ -38,6 +38,7 @@ list(APPEND SOURCE
     ${MSVCRT_DIR}/environ.c
     ${MSVCRT_DIR}/errno.c
     ${MSVCRT_DIR}/except.c
+    ${MSVCRT_DIR}/handler4.c
     ${MSVCRT_DIR}/exception_ptr.c
     ${MSVCRT_DIR}/exit.c
     ${MSVCRT_DIR}/file.c
