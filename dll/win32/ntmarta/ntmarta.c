@@ -1910,12 +1910,109 @@ AccpPropagateRegistrySecurity(HKEY KeyHandle,
     return Ret;
 }
 
+/*
+ * An unprotected DACL set on a key gets the inheritable ACEs of the parent key, as on
+ * Windows: the caller's explicit ACEs come first, the parent's inherited ACEs follow.
+ * Returns a security object (RtlDeleteSecurityObject) whose DACL is the merged one, or
+ * NULL when there is no parent to inherit from.
+ */
+static DWORD
+AccpInheritRegistryDacl(HKEY Key,
+                        PSECURITY_DESCRIPTOR Current,
+                        PSECURITY_DESCRIPTOR Requested,
+                        PSECURITY_DESCRIPTOR *Inherited)
+{
+    GENERIC_MAPPING Mapping = {KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS};
+    POBJECT_NAME_INFORMATION Name = NULL;
+    PSECURITY_DESCRIPTOR Parent = NULL;
+    SECURITY_DESCRIPTOR Creator;
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING ParentName;
+    HANDLE ParentHandle = NULL;
+    BOOLEAN Present, Defaulted;
+    ULONG Length = 0, Attempt;
+    NTSTATUS Status;
+    DWORD Ret = ERROR_SUCCESS;
+
+    *Inherited = NULL;
+
+    Status = NtQueryObject(Key, ObjectNameInformation, NULL, 0, &Length);
+    for (Attempt = 0; Attempt < 3 &&
+         (Status == STATUS_INFO_LENGTH_MISMATCH || Status == STATUS_BUFFER_TOO_SMALL ||
+          Status == STATUS_BUFFER_OVERFLOW); ++Attempt)
+    {
+        HeapFree(GetProcessHeap(), 0, Name);
+        Name = HeapAlloc(GetProcessHeap(), 0, Length);
+        if (!Name) return ERROR_NOT_ENOUGH_MEMORY;
+        Status = NtQueryObject(Key, ObjectNameInformation, Name, Length, &Length);
+    }
+    if (!NT_SUCCESS(Status)) goto Cleanup;
+
+    /* \REGISTRY\MACHINE\SOFTWARE\X -> \REGISTRY\MACHINE\SOFTWARE; a hive root has no parent key */
+    ParentName = Name->Name;
+    while (ParentName.Length && ParentName.Buffer[ParentName.Length / sizeof(WCHAR) - 1] == L'\\')
+        ParentName.Length -= sizeof(WCHAR);
+    while (ParentName.Length && ParentName.Buffer[ParentName.Length / sizeof(WCHAR) - 1] != L'\\')
+        ParentName.Length -= sizeof(WCHAR);
+    while (ParentName.Length && ParentName.Buffer[ParentName.Length / sizeof(WCHAR) - 1] == L'\\')
+        ParentName.Length -= sizeof(WCHAR);
+    if (ParentName.Length <= sizeof(L"\\REGISTRY\\MACHINE") - sizeof(WCHAR)) goto Cleanup;
+
+    InitializeObjectAttributes(&Attributes, &ParentName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenKey(&ParentHandle, READ_CONTROL, &Attributes);
+    if (!NT_SUCCESS(Status)) goto Cleanup;
+    Ret = AccpQueryRegistrySecurity((HKEY)ParentHandle, DACL_SECURITY_INFORMATION, &Parent);
+    if (Ret != ERROR_SUCCESS)
+    {
+        Ret = ERROR_SUCCESS;
+        goto Cleanup;
+    }
+
+    Status = RtlCreateSecurityDescriptor(&Creator, SECURITY_DESCRIPTOR_REVISION);
+    if (!NT_SUCCESS(Status)) goto Failed;
+    Status = RtlGetOwnerSecurityDescriptor(Requested, &Creator.Owner, &Defaulted);
+    if (!NT_SUCCESS(Status)) goto Failed;
+    if (!Creator.Owner)
+    {
+        Status = RtlGetOwnerSecurityDescriptor(Current, &Creator.Owner, &Defaulted);
+        if (!NT_SUCCESS(Status)) goto Failed;
+    }
+    Status = RtlGetGroupSecurityDescriptor(Requested, &Creator.Group, &Defaulted);
+    if (!NT_SUCCESS(Status)) goto Failed;
+    if (!Creator.Group)
+    {
+        Status = RtlGetGroupSecurityDescriptor(Current, &Creator.Group, &Defaulted);
+        if (!NT_SUCCESS(Status)) goto Failed;
+    }
+    Status = RtlGetDaclSecurityDescriptor(Requested, &Present, &Creator.Dacl, &Defaulted);
+    if (!NT_SUCCESS(Status)) goto Failed;
+    Creator.Control |= SE_DACL_PRESENT | SE_SACL_PRESENT | SE_SACL_PROTECTED;
+    Status = RtlNewSecurityObjectEx(Parent, &Creator, Inherited, NULL, TRUE,
+                                    SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK |
+                                    SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_RESTRICTION,
+                                    NULL, &Mapping);
+    if (!NT_SUCCESS(Status))
+    {
+        *Inherited = NULL;
+        goto Failed;
+    }
+    goto Cleanup;
+
+Failed:
+    Ret = RtlNtStatusToDosError(Status);
+Cleanup:
+    if (ParentHandle) NtClose(ParentHandle);
+    HeapFree(GetProcessHeap(), 0, Parent);
+    HeapFree(GetProcessHeap(), 0, Name);
+    return Ret;
+}
+
 static DWORD
 AccpSetAndPropagateRegistrySecurity(HKEY Key,
                                    SECURITY_INFORMATION Information,
                                    PSECURITY_DESCRIPTOR Descriptor)
 {
-    PSECURITY_DESCRIPTOR OldDescriptor = NULL, NewDescriptor = NULL;
+    PSECURITY_DESCRIPTOR OldDescriptor = NULL, NewDescriptor = NULL, Inherited = NULL;
     HKEY SecurityHandle = NULL, QueryHandle = NULL, EnumerationHandle = NULL;
     SECURITY_DESCRIPTOR Published;
     SECURITY_DESCRIPTOR_CONTROL Control;
@@ -1961,6 +2058,30 @@ AccpSetAndPropagateRegistrySecurity(HKEY Key,
     if (!NT_SUCCESS(Status)) goto Failed;
     Status = RtlGetSaclSecurityDescriptor(Descriptor, &Present, &Published.Sacl, &Defaulted);
     if (!NT_SUCCESS(Status)) goto Failed;
+    if ((AclInformation & DACL_SECURITY_INFORMATION) &&
+        !(Information & PROTECTED_DACL_SECURITY_INFORMATION) && Published.Dacl)
+    {
+        SECURITY_DESCRIPTOR_CONTROL CurrentControl, InheritedControl;
+        const SECURITY_DESCRIPTOR_CONTROL DaclControl = SE_DACL_PRESENT | SE_DACL_DEFAULTED |
+            SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+
+        Status = RtlGetControlSecurityDescriptor(OldDescriptor, &CurrentControl, &Revision);
+        if (!NT_SUCCESS(Status)) goto Failed;
+        if (!(CurrentControl & SE_DACL_PROTECTED) || (Information & UNPROTECTED_DACL_SECURITY_INFORMATION))
+        {
+            Ret = AccpInheritRegistryDacl(QueryHandle, OldDescriptor, Descriptor, &Inherited);
+            if (Ret != ERROR_SUCCESS) goto Cleanup;
+            if (Inherited)
+            {
+                Status = RtlGetControlSecurityDescriptor(Inherited, &InheritedControl, &Revision);
+                if (!NT_SUCCESS(Status)) goto Failed;
+                Status = RtlGetDaclSecurityDescriptor(Inherited, &Present, &Published.Dacl, &Defaulted);
+                if (!NT_SUCCESS(Status)) goto Failed;
+                Published.Control = (Published.Control & ~DaclControl) |
+                                    (InheritedControl & DaclControl) | SE_DACL_AUTO_INHERIT_REQ;
+            }
+        }
+    }
     Ret = RegSetKeySecurity(SecurityHandle, Information, &Published);
     if (Ret != ERROR_SUCCESS) goto Cleanup;
     if (!EnumerationHandle)
@@ -1981,6 +2102,7 @@ AccpSetAndPropagateRegistrySecurity(HKEY Key,
 Failed:
     Ret = RtlNtStatusToDosError(Status);
 Cleanup:
+    if (Inherited) RtlDeleteSecurityObject(&Inherited);
     if (EnumerationHandle) RegCloseKey(EnumerationHandle);
     if (QueryHandle) RegCloseKey(QueryHandle);
     if (SecurityHandle) RegCloseKey(SecurityHandle);
@@ -2184,6 +2306,97 @@ AccRewriteSetHandleRights(HANDLE handle,
     return Ret;
 }
 
+
+/*
+ * Named kernel objects (SE_KERNEL_OBJECT): a "Global\" name lives in \BaseNamedObjects,
+ * a "Local\" or plain name in the caller's session directory, and a name starting with
+ * '\' is a full object path. The object type is not part of the name, so the usual named
+ * types are tried in turn.
+ */
+static DWORD
+AccpOpenNamedKernelObject(LPCWSTR pObjectName,
+                          ACCESS_MASK DesiredAccess,
+                          PHANDLE Handle)
+{
+    typedef NTSTATUS (NTAPI *PNTOPEN)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
+    static const PNTOPEN Openers[] =
+    {
+        (PNTOPEN)NtOpenSection,
+        (PNTOPEN)NtOpenEvent,
+        (PNTOPEN)NtOpenMutant,
+        (PNTOPEN)NtOpenSemaphore,
+        (PNTOPEN)NtOpenTimer,
+        (PNTOPEN)NtOpenJobObject,
+        (PNTOPEN)NtOpenDirectoryObject,
+        (PNTOPEN)NtOpenSymbolicLinkObject,
+    };
+    WCHAR DirectoryPath[64];
+    UNICODE_STRING DirectoryName, Name;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Directory = NULL;
+    LPCWSTR Leaf = pObjectName;
+    NTSTATUS Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    ULONG i, SessionId = NtCurrentPeb()->SessionId;
+
+    *Handle = NULL;
+    if (pObjectName == NULL || *pObjectName == UNICODE_NULL)
+        return ERROR_INVALID_PARAMETER;
+
+    if (*pObjectName != L'\\')
+    {
+        if (_wcsnicmp(pObjectName, L"Global\\", 7) == 0)
+        {
+            Leaf = pObjectName + 7;
+            SessionId = 0;
+        }
+        else if (_wcsnicmp(pObjectName, L"Local\\", 6) == 0)
+        {
+            Leaf = pObjectName + 6;
+        }
+
+        if (SessionId == 0)
+        {
+            RtlInitUnicodeString(&DirectoryName, L"\\BaseNamedObjects");
+        }
+        else
+        {
+            WCHAR Number[12];
+            UNICODE_STRING NumberString = {0, sizeof(Number), Number};
+
+            RtlIntegerToUnicodeString(SessionId, 10, &NumberString);
+            DirectoryName.Buffer = DirectoryPath;
+            DirectoryName.Length = 0;
+            DirectoryName.MaximumLength = sizeof(DirectoryPath);
+            RtlAppendUnicodeToString(&DirectoryName, L"\\Sessions\\");
+            RtlAppendUnicodeStringToString(&DirectoryName, &NumberString);
+            RtlAppendUnicodeToString(&DirectoryName, L"\\BaseNamedObjects");
+        }
+
+        InitializeObjectAttributes(&Attributes, &DirectoryName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = NtOpenDirectoryObject(&Directory, DIRECTORY_TRAVERSE, &Attributes);
+        if (!NT_SUCCESS(Status))
+            return RtlNtStatusToDosError(Status);
+    }
+
+    RtlInitUnicodeString(&Name, Leaf);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Directory, NULL);
+    for (i = 0; i < sizeof(Openers) / sizeof(Openers[0]); i++)
+    {
+        Status = Openers[i](Handle, DesiredAccess, &Attributes);
+        if (Status != STATUS_OBJECT_TYPE_MISMATCH)
+            break;
+    }
+
+    if (Directory)
+        NtClose(Directory);
+
+    if (!NT_SUCCESS(Status))
+    {
+        *Handle = NULL;
+        return RtlNtStatusToDosError(Status);
+    }
+    return ERROR_SUCCESS;
+}
 
 static DWORD
 AccpOpenNamedObject(LPWSTR pObjectName,
@@ -2444,6 +2657,12 @@ ParseRegErr:
 
                 goto Cleanup;
             }
+            break;
+        }
+
+        case SE_KERNEL_OBJECT:
+        {
+            Ret = AccpOpenNamedKernelObject(lpPath, DesiredAccess, Handle);
             break;
         }
 

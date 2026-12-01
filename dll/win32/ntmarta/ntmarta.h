@@ -5,6 +5,9 @@
 #include <ndk/cmfuncs.h>
 #include <ndk/iofuncs.h>
 #include <ndk/obfuncs.h>
+#include <ndk/exfuncs.h>
+#include <ndk/mmfuncs.h>
+#include <ndk/psfuncs.h>
 #include <ndk/rtlfuncs.h>
 #include <aclapi.h>
 #include <ntsecapi.h>
