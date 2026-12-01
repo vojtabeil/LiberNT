@@ -37,7 +37,7 @@
 @ stub I_RpcBindingInqSecurityContext
 @ stdcall I_RpcBindingInqTransportType(ptr ptr)
 @ stub I_RpcBindingInqWireIdForSnego
-@ stub I_RpcBindingIsClientLocal
+@ stdcall I_RpcBindingIsClientLocal(ptr ptr)
 # 9x version of I_RpcBindingSetAsync has 3 arguments, not 2
 @ stdcall I_RpcBindingSetAsync(ptr ptr)
 @ stub I_RpcBindingToStaticStringBindingW
@@ -87,10 +87,10 @@
 @ stub I_RpcServerSetAddressChangeFn
 @ stdcall I_RpcServerStartListening(ptr)
 @ stdcall I_RpcServerStopListening()
-@ stub I_RpcServerUseProtseq2A
-@ stub I_RpcServerUseProtseq2W
-@ stub I_RpcServerUseProtseqEp2A
-@ stub I_RpcServerUseProtseqEp2W
+@ stdcall I_RpcServerUseProtseq2A(str str long ptr ptr)
+@ stdcall I_RpcServerUseProtseq2W(wstr wstr long ptr ptr)
+@ stdcall I_RpcServerUseProtseqEp2A(str str long str ptr ptr)
+@ stdcall I_RpcServerUseProtseqEp2W(wstr wstr long wstr ptr ptr)
 @ stub I_RpcSessionStrictContextHandle
 @ stub I_RpcSetAsyncHandle
 @ stub I_RpcSsDontSerializeContext
@@ -130,7 +130,7 @@
 @ stub NDRcopy
 @ varargs -arch=win64 Ndr64AsyncClientCall(ptr long ptr)
 @ stub -arch=win64 Ndr64AsyncServerCall64
-@ stub -arch=win64 Ndr64AsyncServerCallAll
+@ stdcall -arch=win64 Ndr64AsyncServerCallAll(ptr)
 @ stub -arch=win64 Ndr64DcomAsyncClientCall
 @ stub -arch=win64 Ndr64DcomAsyncStubCall
 @ stdcall NdrAllocate(ptr long)
@@ -451,8 +451,8 @@
 @ stdcall RpcRevertToSelf()
 @ stdcall RpcRevertToSelfEx(ptr)
 @ stdcall RpcServerInqBindings(ptr)
-@ stub RpcServerInqCallAttributesA
-@ stub RpcServerInqCallAttributesW
+@ stdcall RpcServerInqCallAttributesA(ptr ptr)
+@ stdcall RpcServerInqCallAttributesW(ptr ptr)
 @ stdcall RpcServerInqDefaultPrincNameA(long ptr)
 @ stdcall RpcServerInqDefaultPrincNameW(long ptr)
 @ stub RpcServerInqIf
@@ -482,7 +482,7 @@
 @ stdcall RpcServerUseProtseqEpExW(wstr long wstr ptr ptr)
 @ stdcall RpcServerUseProtseqEpW(wstr long wstr ptr)
 @ stub RpcServerUseProtseqExA
-@ stub RpcServerUseProtseqExW
+@ stdcall RpcServerUseProtseqExW(wstr long ptr ptr)
 @ stub RpcServerUseProtseqIfA
 @ stub RpcServerUseProtseqIfExA
 @ stub RpcServerUseProtseqIfExW

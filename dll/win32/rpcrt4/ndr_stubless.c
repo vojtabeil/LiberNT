@@ -1661,8 +1661,23 @@ void WINAPI NdrServerCall( PRPC_MESSAGE msg )
  */
 void WINAPI NdrServerCallAll( PRPC_MESSAGE msg )
 {
-    FIXME("%p stub\n", msg);
+    /* A /protocol all server carries the NDR20 procedure strings next to the NDR64 ones,
+       and the DCE NDR transfer syntax is the only one LiberNT negotiates */
+    TRACE("%p\n", msg);
+    NdrServerCall2( msg );
 }
+
+#ifdef _WIN64
+/***********************************************************************
+ *            Ndr64AsyncServerCallAll [RPCRT4.@]
+ */
+void WINAPI Ndr64AsyncServerCallAll( PRPC_MESSAGE msg )
+{
+    /* as NdrServerCallAll, for asynchronous procedures */
+    TRACE("%p\n", msg);
+    NdrAsyncServerCall( msg );
+}
+#endif
 
 /* Helper for ndr_async_client_call, to factor out the part that may or may not be
  * guarded by a try/except block. */

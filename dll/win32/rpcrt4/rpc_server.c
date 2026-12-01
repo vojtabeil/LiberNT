@@ -1255,9 +1255,8 @@ RPC_STATUS WINAPI RpcServerUseProtseqEpExW( RPC_WSTR Protseq, UINT MaxCalls, RPC
   LPSTR ProtseqA;
   LPSTR EndpointA;
 
-  TRACE("(%s,%u,%s,%p,{%u,%lu,%lu})\n", debugstr_w( Protseq ), MaxCalls,
-       debugstr_w( Endpoint ), SecurityDescriptor,
-       lpPolicy->Length, lpPolicy->EndpointFlags, lpPolicy->NICFlags );
+  TRACE("(%s,%u,%s,%p,%p)\n", debugstr_w( Protseq ), MaxCalls,
+       debugstr_w( Endpoint ), SecurityDescriptor, lpPolicy );
 
   ProtseqA = RPCRT4_strdupWtoA(Protseq);
   status = RPCRT4_get_or_create_serverprotseq(MaxCalls, ProtseqA, &ps);
@@ -2702,4 +2701,184 @@ RPC_BINDING_HANDLE WINAPI I_RpcGetCurrentCallHandle(void)
 {
     TRACE("\n");
     return RPCRT4_GetThreadCurrentCallHandle();
+}
+
+/***********************************************************************
+ *             RpcServerUseProtseqExW (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerUseProtseqExW(RPC_WSTR Protseq, UINT MaxCalls, void *SecurityDescriptor, PRPC_POLICY Policy)
+{
+  TRACE("(%s,%u,%p,%p)\n", debugstr_w(Protseq), MaxCalls, SecurityDescriptor, Policy);
+  return RpcServerUseProtseqW(Protseq, MaxCalls, SecurityDescriptor);
+}
+
+/***********************************************************************
+ *             I_RpcServerUseProtseq2W (RPCRT4.@)
+ *
+ * RpcServerUseProtseqEx with a network address to listen on. The address only
+ * matters for the network transports; this server listens on all of them.
+ */
+RPC_STATUS WINAPI I_RpcServerUseProtseq2W(RPC_WSTR NetworkAddress, RPC_WSTR Protseq, UINT MaxCalls,
+                                          void *SecurityDescriptor, void *Policy)
+{
+  TRACE("(%s,%s,%u,%p,%p)\n", debugstr_w(NetworkAddress), debugstr_w(Protseq), MaxCalls, SecurityDescriptor, Policy);
+  return RpcServerUseProtseqW(Protseq, MaxCalls, SecurityDescriptor);
+}
+
+RPC_STATUS WINAPI I_RpcServerUseProtseq2A(RPC_CSTR NetworkAddress, RPC_CSTR Protseq, UINT MaxCalls,
+                                          void *SecurityDescriptor, void *Policy)
+{
+  TRACE("(%s,%s,%u,%p,%p)\n", debugstr_a((char *)NetworkAddress), debugstr_a((char *)Protseq), MaxCalls, SecurityDescriptor, Policy);
+  return RpcServerUseProtseqA(Protseq, MaxCalls, SecurityDescriptor);
+}
+
+/***********************************************************************
+ *             I_RpcServerUseProtseqEp2W (RPCRT4.@)
+ */
+RPC_STATUS WINAPI I_RpcServerUseProtseqEp2W(RPC_WSTR NetworkAddress, RPC_WSTR Protseq, UINT MaxCalls,
+                                            RPC_WSTR Endpoint, void *SecurityDescriptor, void *Policy)
+{
+  TRACE("(%s,%s,%u,%s,%p,%p)\n", debugstr_w(NetworkAddress), debugstr_w(Protseq), MaxCalls,
+        debugstr_w(Endpoint), SecurityDescriptor, Policy);
+  return RpcServerUseProtseqEpW(Protseq, MaxCalls, Endpoint, SecurityDescriptor);
+}
+
+RPC_STATUS WINAPI I_RpcServerUseProtseqEp2A(RPC_CSTR NetworkAddress, RPC_CSTR Protseq, UINT MaxCalls,
+                                            RPC_CSTR Endpoint, void *SecurityDescriptor, void *Policy)
+{
+  TRACE("(%s,%s,%u,%s,%p,%p)\n", debugstr_a((char *)NetworkAddress), debugstr_a((char *)Protseq), MaxCalls,
+        debugstr_a((char *)Endpoint), SecurityDescriptor, Policy);
+  return RpcServerUseProtseqEpA(Protseq, MaxCalls, Endpoint, SecurityDescriptor);
+}
+
+static BOOL is_local_binding(RpcBinding *binding)
+{
+  if (!binding->Protseq) return FALSE;
+  if (!strcmp(binding->Protseq, "ncalrpc")) return TRUE;
+  /* a named pipe server learns no client address; the pipes here are local unless remote SMB is used */
+  if (!strcmp(binding->Protseq, "ncacn_np"))
+    return !binding->NetworkAddr || !*binding->NetworkAddr || !strcmp(binding->NetworkAddr, ".");
+  return FALSE;
+}
+
+/***********************************************************************
+ *             I_RpcBindingIsClientLocal (RPCRT4.@)
+ */
+RPC_STATUS WINAPI I_RpcBindingIsClientLocal(RPC_BINDING_HANDLE BindingHandle, unsigned int *ClientLocalFlag)
+{
+  RpcBinding *binding = BindingHandle ? BindingHandle : RPCRT4_GetThreadCurrentCallHandle();
+
+  TRACE("(%p,%p)\n", BindingHandle, ClientLocalFlag);
+  if (!binding) return RPC_S_NO_CALL_ACTIVE;
+  if (!ClientLocalFlag) return RPC_S_INVALID_ARG;
+  *ClientLocalFlag = is_local_binding(binding);
+  return RPC_S_OK;
+}
+
+static RPC_STATUS copy_principal(RPC_WSTR name, unsigned long *length, unsigned short *buffer, BOOL ansi)
+{
+  ULONG needed;
+
+  if (!name)
+  {
+    *length = 0;
+    return RPC_S_OK;
+  }
+  needed = ansi ? WideCharToMultiByte(CP_ACP, 0, name, -1, NULL, 0, NULL, NULL)
+                : (lstrlenW(name) + 1) * sizeof(WCHAR);
+  if (!buffer || *length < needed)
+  {
+    *length = needed;
+    return ERROR_MORE_DATA;
+  }
+  if (ansi) WideCharToMultiByte(CP_ACP, 0, name, -1, (char *)buffer, needed, NULL, NULL);
+  else memcpy(buffer, name, needed);
+  *length = needed;
+  return RPC_S_OK;
+}
+
+static RPC_STATUS inq_call_attributes(RPC_BINDING_HANDLE ClientBinding, void *RpcCallAttributes, BOOL ansi)
+{
+  RPC_CALL_ATTRIBUTES_V2_W *attr = RpcCallAttributes;
+  RpcBinding *binding = ClientBinding ? ClientBinding : RPCRT4_GetThreadCurrentCallHandle();
+  RPC_AUTHZ_HANDLE privs = NULL;
+  RPC_WSTR server_principal = NULL;
+  ULONG level = RPC_C_AUTHN_LEVEL_NONE, service = RPC_C_AUTHN_NONE, pid = 0;
+  RPC_STATUS status, ret = RPC_S_OK;
+
+  TRACE("(%p,%p)\n", ClientBinding, RpcCallAttributes);
+  if (!binding) return RPC_S_NO_CALL_ACTIVE;
+  if (!attr || attr->Version < 1 || attr->Version > 3) return RPC_S_INVALID_ARG;
+
+  status = RpcBindingInqAuthClientW(binding, &privs, &server_principal, &level, &service, NULL);
+  if (status != RPC_S_OK)
+  {
+    /* an unauthenticated call */
+    privs = NULL;
+    server_principal = NULL;
+    level = RPC_C_AUTHN_LEVEL_NONE;
+    service = RPC_C_AUTHN_NONE;
+  }
+
+  if (attr->Flags & RPC_QUERY_SERVER_PRINCIPAL_NAME)
+  {
+    status = copy_principal(server_principal, &attr->ServerPrincipalNameBufferLength,
+                            attr->ServerPrincipalName, ansi);
+    if (status != RPC_S_OK) ret = status;
+  }
+  if (attr->Flags & RPC_QUERY_CLIENT_PRINCIPAL_NAME)
+  {
+    status = copy_principal(privs, &attr->ClientPrincipalNameBufferLength,
+                            attr->ClientPrincipalName, ansi);
+    if (status != RPC_S_OK) ret = status;
+  }
+  if (server_principal) RpcStringFreeW(&server_principal);
+
+  attr->AuthenticationLevel = level;
+  attr->AuthenticationService = service;
+  attr->NullSession = FALSE;
+
+  if (attr->Version >= 2)
+  {
+    attr->KernelModeCaller = FALSE;
+    if (!binding->Protseq) attr->ProtocolSequence = 0;
+    else if (!strcmp(binding->Protseq, "ncalrpc")) attr->ProtocolSequence = RPC_PROTSEQ_LRPC;
+    else if (!strcmp(binding->Protseq, "ncacn_np")) attr->ProtocolSequence = RPC_PROTSEQ_NMP;
+    else if (!strcmp(binding->Protseq, "ncacn_ip_tcp")) attr->ProtocolSequence = RPC_PROTSEQ_TCP;
+    else if (!strcmp(binding->Protseq, "ncacn_http")) attr->ProtocolSequence = RPC_PROTSEQ_HTTP;
+    else attr->ProtocolSequence = 0;
+    attr->IsClientLocal = is_local_binding(binding) ? rcclLocal : rcclRemote;
+    attr->ClientPID = (I_RpcBindingInqLocalClientPID(binding, &pid) == RPC_S_OK) ? ULongToHandle(pid) : NULL;
+    attr->CallStatus = 0;
+    attr->CallType = rctNormal;
+    if (attr->Flags & RPC_QUERY_CALL_LOCAL_ADDRESS) attr->CallLocalAddress = NULL;
+    /* the operation number is not kept with the binding */
+    attr->OpNum = 0;
+    if (binding->FromConn)
+      attr->InterfaceUuid = binding->FromConn->ActiveInterface.SyntaxGUID;
+    else
+      memset(&attr->InterfaceUuid, 0, sizeof(attr->InterfaceUuid));
+  }
+  if (attr->Version >= 3)
+  {
+    RPC_CALL_ATTRIBUTES_V3_W *attr3 = RpcCallAttributes;
+    if (attr->Flags & RPC_QUERY_CLIENT_ID) attr3->ClientIdentifierBufferLength = 0;
+  }
+  return ret;
+}
+
+/***********************************************************************
+ *             RpcServerInqCallAttributesW (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInqCallAttributesW(RPC_BINDING_HANDLE ClientBinding, void *RpcCallAttributes)
+{
+  return inq_call_attributes(ClientBinding, RpcCallAttributes, FALSE);
+}
+
+/***********************************************************************
+ *             RpcServerInqCallAttributesA (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInqCallAttributesA(RPC_BINDING_HANDLE ClientBinding, void *RpcCallAttributes)
+{
+  return inq_call_attributes(ClientBinding, RpcCallAttributes, TRUE);
 }
