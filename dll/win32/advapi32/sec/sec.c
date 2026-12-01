@@ -173,6 +173,24 @@ GetSecurityDescriptorSacl(PSECURITY_DESCRIPTOR pSecurityDescriptor,
  */
 BOOL
 WINAPI
+IsValidRelativeSecurityDescriptor(PSECURITY_DESCRIPTOR pSecurityDescriptor,
+                                  ULONG SecurityDescriptorLength,
+                                  SECURITY_INFORMATION RequiredInformation)
+{
+    if (!RtlValidRelativeSecurityDescriptor(pSecurityDescriptor, SecurityDescriptorLength,
+                                            RequiredInformation))
+    {
+        SetLastError(ERROR_INVALID_SECURITY_DESCR);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * @implemented
+ */
+BOOL
+WINAPI
 IsValidSecurityDescriptor(PSECURITY_DESCRIPTOR pSecurityDescriptor)
 {
     BOOLEAN Result;

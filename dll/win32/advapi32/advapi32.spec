@@ -350,6 +350,7 @@
 @ stdcall -thunk IsTokenRestricted(long) kernelbase.IsTokenRestricted
 @ stub IsTokenUntrusted
 @ stdcall -thunk IsValidAcl(ptr) kernelbase.IsValidAcl
+@ stdcall IsValidRelativeSecurityDescriptor(ptr long long)
 @ stdcall -thunk IsValidSecurityDescriptor(ptr) kernelbase.IsValidSecurityDescriptor
 @ stdcall -thunk IsValidSid(ptr) kernelbase.IsValidSid
 @ stdcall -thunk IsWellKnownSid(ptr long) kernelbase.IsWellKnownSid
