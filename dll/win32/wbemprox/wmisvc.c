@@ -84,6 +84,11 @@ WmiEnum_QueryInterface(IEnumWbemClassObject *Iface, REFIID Iid, void **Result)
     }
     if (IsEqualGUID(Iid, &IID_IMarshal))
         return wmi_query_marshal((IUnknown *)Iface, Result);
+    if (IsEqualGUID(Iid, &IID_IClientSecurity))
+    {
+        *Result = &client_security;
+        return S_OK;
+    }
     *Result = NULL;
     return E_NOINTERFACE;
 }
@@ -235,6 +240,11 @@ WmiCallResult_QueryInterface(IWbemCallResult *Iface, REFIID Iid, void **Result)
     }
     if (IsEqualGUID(Iid, &IID_IMarshal))
         return wmi_query_marshal((IUnknown *)Iface, Result);
+    if (IsEqualGUID(Iid, &IID_IClientSecurity))
+    {
+        *Result = &client_security;
+        return S_OK;
+    }
     *Result = NULL;
     return E_NOINTERFACE;
 }
@@ -350,6 +360,11 @@ WmiServices_QueryInterface(IWbemServices *Iface, REFIID Iid, void **Result)
     }
     if (IsEqualGUID(Iid, &IID_IMarshal))
         return wmi_query_marshal((IUnknown *)Iface, Result);
+    if (IsEqualGUID(Iid, &IID_IClientSecurity))
+    {
+        *Result = &client_security;
+        return S_OK;
+    }
     *Result = NULL;
     return E_NOINTERFACE;
 }
@@ -487,7 +502,9 @@ WmiGetObjectPath(WMI_SERVICES *Services, const WCHAR *Text, IWbemClassObject **R
     hr = WmiParsePath(Text, &Path);
     if (FAILED(hr))
         return hr;
-    if (!Path.KeyCount && !Path.Singleton)
+    if (!Path.KeyCount && !Path.Singleton && !_wcsicmp(Path.Class, L"__SystemSecurity"))
+        hr = security_get_class(Result);
+    else if (!Path.KeyCount && !Path.Singleton)
         hr = WmiRepoGetClass(Services->Namespace, Path.Class, Result);
     else if (!_wcsicmp(Path.Class, L"__NAMESPACE"))
     {
@@ -874,6 +891,18 @@ WmiExecMethod(WMI_SERVICES *Services, const WCHAR *Text, const WCHAR *Method, IW
     hr = WmiParsePath(Text, &Path);
     if (FAILED(hr))
         return hr;
+    if (!_wcsicmp(Path.Class, L"__SystemSecurity"))
+    {
+        /* As in the built-in namespaces: GetSD reports the default descriptor, SetSD is accepted */
+        if (!_wcsicmp(Method, L"GetSD"))
+            hr = security_get_sd(NULL, NULL, InParams, OutParams);
+        else if (!_wcsicmp(Method, L"SetSD"))
+            hr = security_set_sd(NULL, NULL, InParams, OutParams);
+        else
+            hr = WBEM_E_INVALID_METHOD;
+        WmiFreePath(&Path);
+        return hr;
+    }
     hr = WmiRepoGetClass(Services->Namespace, Path.Class, &Class);
     if (hr == WBEM_E_NOT_FOUND)
         hr = WBEM_E_INVALID_CLASS;

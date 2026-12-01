@@ -13,6 +13,14 @@
 
 HRESULT wmi_query_marshal(IUnknown *, void **);
 
+/* CoSetProxyBlanket on the objects a client gets: accepted, as for the other WMI objects */
+extern IClientSecurity client_security;
+
+/* __SystemSecurity, the same in every namespace (security.c) */
+HRESULT security_get_class(IWbemClassObject **Class);
+HRESULT security_get_sd(IWbemClassObject *Object, IWbemContext *Context, IWbemClassObject *In, IWbemClassObject **Out);
+HRESULT security_set_sd(IWbemClassObject *Object, IWbemContext *Context, IWbemClassObject *In, IWbemClassObject **Out);
+
 typedef struct _WMI_QUERY WMI_QUERY;
 
 typedef struct _WMI_BUFFER
