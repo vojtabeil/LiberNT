@@ -262,12 +262,17 @@ static NTSTATUS open_subkey( HKEY *subkey, HKEY root, UNICODE_STRING *name, DWOR
         options &= ~REG_OPTION_OPEN_LINK;
 
 #ifdef __REACTOS__
-    if (create)
     {
         DWORD next = i;
 
         while (next < len && buffer[next] == '\\') next++;
-        if (next < len) access_64 = KEY_CREATE_SUB_KEY | (access_64 & KEY_WOW64_RES);
+        /* A key on the way to the requested one is opened only to reach the next
+           component. Windows checks only the last key, so a caller may open or create
+           a key it has access to under parents it may only read. Ask for what the caller
+           has (MAXIMUM_ALLOWED); creating a missing component still needs
+           KEY_CREATE_SUB_KEY on its parent, which NtCreateKey checks. */
+        if (next < len)
+            access_64 = MAXIMUM_ALLOWED | (access_64 & KEY_WOW64_RES);
     }
 #endif
     status = open_key( subkey, root, &str, options, access_64, FALSE );
