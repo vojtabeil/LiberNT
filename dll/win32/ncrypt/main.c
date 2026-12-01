@@ -675,7 +675,10 @@ static SECURITY_STATUS legacy_store_write(struct object *object, DWORD flags)
     BYTE *blob;
     BOOL ret;
 
-    if (object->key.algid != RSA || !object->key.name) return NTE_NOT_SUPPORTED;
+    /* An ephemeral (unnamed) key has no container to mirror; Windows accepts the flag and
+     * writes nothing. SQL Server finalizes its certificate keys this way. */
+    if (!object->key.name) return ERROR_SUCCESS;
+    if (object->key.algid != RSA) return NTE_NOT_SUPPORTED;
     if (BCryptExportKey(object->key.bcrypt_key, NULL, LEGACY_RSAPRIVATE_BLOB, NULL, 0, &size, 0) ||
         !(blob = malloc(size)))
         return NTE_INTERNAL_ERROR;
@@ -785,6 +788,15 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
         return ERROR_SUCCESS;
     }
 #endif
+    if (object->key.imported)
+    {
+        /* Imported with NCRYPT_DO_NOT_FINALIZE_FLAG: the key pair already exists. */
+        if (object->key.finalized) return NTE_BAD_KEY_STATE;
+        if (object->key.name && (ret = keystore_save(object))) return ret;
+        if ((flags & NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG) && (ret = legacy_store_write(object, flags))) return ret;
+        object->key.finalized = TRUE;
+        return ERROR_SUCCESS;
+    }
     if (!(prop = get_object_property(object, NCRYPT_LENGTH_PROPERTY))) return NTE_INVALID_HANDLE;
     key_length = *(DWORD *)prop->value;
     status = BCryptSetProperty(object->key.bcrypt_key, BCRYPT_KEY_LENGTH, (UCHAR *)&key_length, sizeof(key_length), 0);
@@ -957,16 +969,42 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
         FIXME("Parameter information not implemented\n");
         return NTE_NOT_SUPPORTED;
     }
-    if (flags == NCRYPT_SILENT_FLAG)
-    {
-        FIXME("Silent flag not implemented\n");
-    }
-    else if (flags)
+    /* NCRYPT_DO_NOT_FINALIZE_FLAG: the caller sets properties and calls NCryptFinalizeKey. */
+    if (flags & ~(NCRYPT_SILENT_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG | NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG))
     {
         WARN("Invalid flags %#lx\n", flags);
         return NTE_BAD_FLAGS;
     }
     if (!header) return NTE_INVALID_PARAMETER;
+
+    /* CryptoAPI PUBLICKEYBLOB / PRIVATEKEYBLOB (BLOBHEADER + RSAPUBKEY): the blob type says what it
+     * is, the first bytes are not a BCRYPT_KEY_BLOB magic. SQL Server imports certificate public
+     * keys this way to verify module signatures. */
+    if (type && (!wcscmp(type, LEGACY_RSAPUBLIC_BLOB) || !wcscmp(type, LEGACY_RSAPRIVATE_BLOB)))
+    {
+        const RSAPUBKEY *rsa = (const RSAPUBKEY *)(data + sizeof(BLOBHEADER));
+        DWORD bits;
+        NTSTATUS status;
+
+        if (datasize < sizeof(BLOBHEADER) + sizeof(RSAPUBKEY)) return NTE_BAD_DATA;
+        bits = rsa->bitlen;
+        if (!(object = create_key_object(RSA, provider))) return NTE_NO_MEMORY;
+        status = BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, NULL, type, &object->key.bcrypt_key, data, datasize, 0);
+        if (status != STATUS_SUCCESS)
+        {
+            WARN("Error importing legacy key blob %#lx\n", status);
+            free(object);
+            return map_ntstatus(status);
+        }
+        set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bits, sizeof(bits));
+        set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bits, sizeof(bits));
+#ifdef __REACTOS__
+        object->key.imported = TRUE;
+        object->key.finalized = !(flags & NCRYPT_DO_NOT_FINALIZE_FLAG);
+#endif
+        *handle = (NCRYPT_KEY_HANDLE)object;
+        return ERROR_SUCCESS;
+    }
 
     switch(header->Magic)
     {
@@ -994,7 +1032,8 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
         set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
         set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
 #ifdef __REACTOS__
-        object->key.finalized = TRUE;
+        object->key.imported = TRUE;
+        object->key.finalized = !(flags & NCRYPT_DO_NOT_FINALIZE_FLAG);
 #endif
         break;
     }
