@@ -622,6 +622,7 @@ GetAddrInfoW(IN PCWSTR pszNodeName,
     WORD wUdpPort = 0;
     WCHAR CanonicalName[0x42];
     CHAR AnsiServiceName[256];
+    WCHAR LocalName[256];
     DPRINT("GetAddrInfoW: %S, %S, %p, %p\n", pszNodeName, pszServiceName, ptHints, pptResult);
 
     if ((iError = WsQuickProlog()) != ERROR_SUCCESS)
@@ -856,6 +857,18 @@ GetAddrInfoW(IN PCWSTR pszNodeName,
     }
     else
     {
+        /* "..localmachine" asks for all the addresses of this machine (Message Queuing does) */
+        if (!_wcsicmp(pszNodeName, L"..localmachine"))
+        {
+            CHAR AnsiLocalName[256];
+
+            if (gethostname(AnsiLocalName, sizeof(AnsiLocalName)) == 0 &&
+                MultiByteToWideChar(CP_ACP, 0, AnsiLocalName, -1, LocalName, ARRAYSIZE(LocalName)))
+            {
+                pszNodeName = LocalName;
+            }
+        }
+
         /* Non-numeric name, do DNS lookup */
         iError = LookupAddressForName(pszNodeName,
                                       iFamily,
