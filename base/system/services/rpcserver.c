@@ -3021,6 +3021,13 @@ REnumDependentServicesW(
         goto Done;
 
     /* If buffer size is less than the bytes needed or pointer is null */
+    /* No dependent services: nothing to return, and no buffer is needed (as on Windows) */
+    if (dwServicesReturned == 0)
+    {
+        *pcbBytesNeeded = 0;
+        goto Done;
+    }
+
     if ((!lpServices) || (cbBufSize < *pcbBytesNeeded))
     {
         dwError = ERROR_MORE_DATA;
@@ -4062,6 +4069,13 @@ REnumDependentServicesA(
         goto Done;
 
     /* If buffer size is less than the bytes needed or pointer is null*/
+    /* No dependent services: nothing to return, and no buffer is needed (as on Windows) */
+    if (dwServicesReturned == 0)
+    {
+        *pcbBytesNeeded = 0;
+        goto Done;
+    }
+
     if ((!lpServices) || (cbBufSize < *pcbBytesNeeded))
     {
         dwError = ERROR_MORE_DATA;
