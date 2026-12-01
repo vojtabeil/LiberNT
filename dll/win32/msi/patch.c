@@ -967,10 +967,62 @@ UINT msi_apply_transforms( MSIPACKAGE *package )
     xform_list = msi_dup_property( package->db, L"TRANSFORMS" );
     xforms = msi_split_string( xform_list, ';' );
 
+    /*
+     * Every transform in TRANSFORMS is validated against the package as it was before any of
+     * them was applied, like Windows does. Checking each one after the previous ones had been
+     * applied rejected multi-instance sets such as SQL Server's ":SqlRun01.mst;:InstID01.mst;
+     * :InstName01.mst": the first one changes ProductCode, so the instance-ID transform (and its
+     * InstanceIdSet property, which gates the instance components) never applied.
+     */
+    {
+        UINT count;
+        BOOL *applicable;
+
+        for (count = 0; xforms && xforms[count]; count++) ;
+        applicable = calloc( count ? count : 1, sizeof(*applicable) );
+        if (!applicable)
+        {
+            free( xforms );
+            free( xform_list );
+            return ERROR_OUTOFMEMORY;
+        }
+        for (i = 0; i < count; i++)
+        {
+            IStorage *stg = NULL;
+
+            if (xforms[i][0] != ':') continue;
+            if (SUCCEEDED(IStorage_OpenStorage( package->db->storage, xforms[i] + 1, NULL, STGM_SHARE_EXCLUSIVE,
+                                                NULL, 0, &stg )))
+            {
+                applicable[i] = (check_transform_applicable( package, stg ) == ERROR_SUCCESS);
+                IStorage_Release( stg );
+            }
+            else ERR("failed to open substorage %s\n", debugstr_w(xforms[i] + 1));
+        }
+        for (i = 0; i < count; i++)
+        {
+            IStorage *stg = NULL;
+
+            if (xforms[i][0] != ':' || !applicable[i])
+            {
+                if (xforms[i][0] == ':') TRACE("substorage transform %s wasn't applicable\n", debugstr_w(xforms[i]));
+                continue;
+            }
+            if (SUCCEEDED(IStorage_OpenStorage( package->db->storage, xforms[i] + 1, NULL, STGM_SHARE_EXCLUSIVE,
+                                                NULL, 0, &stg )))
+            {
+                msi_table_apply_transform( package->db, stg, MSITRANSFORM_ERROR_VIEWTRANSFORM );
+                msi_table_apply_transform( package->db, stg, 0 );
+                IStorage_Release( stg );
+            }
+        }
+        free( applicable );
+    }
+
     for (i = 0; xforms && xforms[i] && r == ERROR_SUCCESS; i++)
     {
         if (xforms[i][0] == ':')
-            r = apply_substorage_transform( package, package->db, xforms[i] );
+            continue; /* applied above */
         else
         {
             WCHAR *transform;
