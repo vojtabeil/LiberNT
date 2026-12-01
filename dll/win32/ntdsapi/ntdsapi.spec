@@ -24,13 +24,13 @@
 @ stub DsFreePasswordCredentials
 @ stub DsFreeSchemaGuidMapA
 @ stub DsFreeSchemaGuidMapW
-@ stub DsFreeSpnArrayA
-@ stub DsFreeSpnArrayW
+@ stdcall DsFreeSpnArrayA(long ptr)
+@ stdcall DsFreeSpnArrayW(long ptr)
 @ stub DsGetDomainControllerInfoA
 @ stub DsGetDomainControllerInfoW
 @ stdcall DsGetRdnW(ptr ptr ptr ptr ptr ptr)
 @ stdcall DsGetSpnA(long str str long long ptr ptr ptr ptr)
-@ stub DsGetSpnW
+@ stdcall DsGetSpnW(long wstr wstr long long ptr ptr ptr ptr)
 @ stub DsInheritSecurityIdentityA
 @ stub DsInheritSecurityIdentityW
 @ stub DsIsMangledDnA
@@ -82,12 +82,12 @@
 @ stub DsReplicaVerifyObjectsW
 @ stdcall DsServerRegisterSpnA(long str str)
 @ stdcall DsServerRegisterSpnW(long wstr wstr)
-@ stub DsUnBindA
-@ stub DsUnBindW
+@ stdcall DsUnBindA(ptr)
+@ stdcall DsUnBindW(ptr)
 @ stub DsUnquoteRdnValueA
 @ stub DsUnquoteRdnValueW
-@ stub DsWriteAccountSpnA
-@ stub DsWriteAccountSpnW
+@ stdcall DsWriteAccountSpnA(ptr long str long ptr)
+@ stdcall DsWriteAccountSpnW(ptr long wstr long ptr)
 @ stub DsaopBind
 @ stub DsaopBindWithCred
 @ stub DsaopBindWithSpn

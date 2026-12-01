@@ -24,6 +24,9 @@
 #include "winerror.h"
 #include "winuser.h"
 #include "ntdsapi.h"
+#include "dsgetdc.h"
+#include "lmcons.h"
+#include "lmapibuf.h"
 #include "winternl.h"
 #include "inaddr.h"
 #include "in6addr.h"
@@ -61,6 +64,18 @@ DWORD WINAPI DsBindA(LPCSTR controller, LPCSTR domain, HANDLE *handle)
 DWORD WINAPI DsBindW(LPCWSTR controller, LPCWSTR domain, HANDLE *handle)
  {
     FIXME("(%s,%s, %p): stub!\n", debugstr_w(controller), debugstr_w(domain), handle);
+
+    if (!controller)
+    {
+        /* Like Windows, locate a directory service DC first; on a
+         * workgroup computer this fails with ERROR_NO_SUCH_DOMAIN. */
+        PDOMAIN_CONTROLLER_INFOW dc = NULL;
+        DWORD err = DsGetDcNameW(NULL, domain, NULL, NULL,
+                                 DS_DIRECTORY_SERVICE_REQUIRED | DS_RETURN_DNS_NAME, &dc);
+        if (err != ERROR_SUCCESS)
+            return err;
+        NetApiBufferFree(dc);
+    }
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
@@ -227,6 +242,159 @@ DWORD WINAPI DsGetSpnA(DS_SPN_NAME_TYPE ServType, LPCSTR Servlass, LPCSTR ServNa
             nInstanceNames, pInstanceNames, pInstancePorts, pSpn, pszSpn);
 
     return ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* ntdsapi.h declares these with NTDSAPI (dllimport); this is their definition. */
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Winconsistent-dllimport"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wattributes"
+#endif
+
+/***********************************************************************
+ *             DsGetSpnW (NTDSAPI.@)
+ *
+ * Builds SPNs from the local host name (or ServiceName) and optional
+ * instance names/ports, in the forms DsMakeSpnW produces:
+ * class/host[:port] for the host types, class/instance[:port]/service
+ * for the domain and service types.
+ */
+DWORD WINAPI DsGetSpnW(DS_SPN_NAME_TYPE ServiceType, LPCWSTR ServiceClass, LPCWSTR ServiceName,
+                       USHORT InstancePort, USHORT cInstanceNames, LPCWSTR *pInstanceNames,
+                       const USHORT *pInstancePorts, DWORD *pcSpn, LPWSTR **prpszSpn)
+{
+    WCHAR host[256];
+    LPCWSTR name = ServiceName;
+    LPWSTR *spns;
+    DWORD count, i, err = ERROR_SUCCESS;
+
+    TRACE("(%d,%s,%s,%u,%u,%p,%p,%p,%p)\n", ServiceType, debugstr_w(ServiceClass), debugstr_w(ServiceName),
+          InstancePort, cInstanceNames, pInstanceNames, pInstancePorts, pcSpn, prpszSpn);
+
+    if (!ServiceClass || !pcSpn || !prpszSpn || (cInstanceNames && !pInstanceNames))
+        return ERROR_INVALID_PARAMETER;
+    *pcSpn = 0;
+    *prpszSpn = NULL;
+
+    switch (ServiceType)
+    {
+        case DS_SPN_DNS_HOST:
+        case DS_SPN_DN_HOST:
+        case DS_SPN_NB_HOST:
+            if (!name)
+            {
+                DWORD len = sizeof(host) / sizeof(host[0]);
+                if (!GetComputerNameExW(ServiceType == DS_SPN_NB_HOST ? ComputerNameNetBIOS
+                                                                      : ComputerNameDnsFullyQualified,
+                                        host, &len))
+                    return GetLastError();
+                name = host;
+            }
+            break;
+        case DS_SPN_DOMAIN:
+        case DS_SPN_NB_DOMAIN:
+        case DS_SPN_SERVICE:
+            if (!name)
+                return ERROR_INVALID_PARAMETER;
+            break;
+        default:
+            return ERROR_INVALID_PARAMETER;
+    }
+
+    count = cInstanceNames ? cInstanceNames : 1;
+    spns = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * sizeof(LPWSTR));
+    if (!spns)
+        return ERROR_NOT_ENOUGH_MEMORY;
+
+    for (i = 0; i < count && err == ERROR_SUCCESS; i++)
+    {
+        BOOL host_type = (ServiceType == DS_SPN_DNS_HOST || ServiceType == DS_SPN_DN_HOST || ServiceType == DS_SPN_NB_HOST);
+        LPCWSTR inst = cInstanceNames ? pInstanceNames[i] : NULL;
+        USHORT port = (cInstanceNames && pInstancePorts) ? pInstancePorts[i] : InstancePort;
+        LPCWSTR svc = (inst && !host_type) ? name : (inst ? inst : name);
+        DWORD len = 0;
+
+        if (inst && host_type)
+            inst = NULL; /* class/instance[:port] */
+        else if (!inst && !host_type)
+            inst = NULL; /* class/service[:port] */
+
+        DsMakeSpnW(ServiceClass, svc, inst, port, NULL, &len, NULL);
+        spns[i] = HeapAlloc(GetProcessHeap(), 0, len * sizeof(WCHAR));
+        if (!spns[i])
+            err = ERROR_NOT_ENOUGH_MEMORY;
+        else
+            err = DsMakeSpnW(ServiceClass, svc, inst, port, NULL, &len, spns[i]);
+    }
+
+    if (err != ERROR_SUCCESS)
+    {
+        DsFreeSpnArrayW(count, spns);
+        return err;
+    }
+    *pcSpn = count;
+    *prpszSpn = spns;
+    return ERROR_SUCCESS;
+}
+
+/***********************************************************************
+ *             DsFreeSpnArrayW (NTDSAPI.@)
+ */
+void WINAPI DsFreeSpnArrayW(DWORD cSpn, LPWSTR *rpszSpn)
+{
+    DWORD i;
+    if (!rpszSpn) return;
+    for (i = 0; i < cSpn; i++)
+        HeapFree(GetProcessHeap(), 0, rpszSpn[i]);
+    HeapFree(GetProcessHeap(), 0, rpszSpn);
+}
+
+/***********************************************************************
+ *             DsFreeSpnArrayA (NTDSAPI.@)
+ */
+void WINAPI DsFreeSpnArrayA(DWORD cSpn, LPSTR *rpszSpn)
+{
+    DsFreeSpnArrayW(cSpn, (LPWSTR *)rpszSpn);
+}
+
+/***********************************************************************
+ *             DsUnBindW (NTDSAPI.@)
+ */
+DWORD WINAPI DsUnBindW(HANDLE *phDS)
+{
+    TRACE("(%p)\n", phDS);
+    return ERROR_SUCCESS;
+}
+
+/***********************************************************************
+ *             DsUnBindA (NTDSAPI.@)
+ */
+DWORD WINAPI DsUnBindA(HANDLE *phDS)
+{
+    return DsUnBindW(phDS);
+}
+
+/***********************************************************************
+ *             DsWriteAccountSpnW (NTDSAPI.@)
+ *
+ * DsBindW never hands out a directory handle (there is no directory
+ * service), so there is no account object to write to.
+ */
+DWORD WINAPI DsWriteAccountSpnW(HANDLE hDS, DS_SPN_WRITE_OP Operation, LPCWSTR pszAccount,
+                                DWORD cSpn, LPCWSTR *rpszSpn)
+{
+    FIXME("(%p,%d,%s,%lu,%p): no directory service\n", hDS, Operation, debugstr_w(pszAccount), cSpn, rpszSpn);
+    return hDS ? ERROR_NO_SUCH_DOMAIN : ERROR_INVALID_PARAMETER;
+}
+
+/***********************************************************************
+ *             DsWriteAccountSpnA (NTDSAPI.@)
+ */
+DWORD WINAPI DsWriteAccountSpnA(HANDLE hDS, DS_SPN_WRITE_OP Operation, LPCSTR pszAccount,
+                                DWORD cSpn, LPCSTR *rpszSpn)
+{
+    FIXME("(%p,%d,%s,%lu,%p): no directory service\n", hDS, Operation, debugstr_a(pszAccount), cSpn, rpszSpn);
+    return hDS ? ERROR_NO_SUCH_DOMAIN : ERROR_INVALID_PARAMETER;
 }
 
 /***********************************************************************
