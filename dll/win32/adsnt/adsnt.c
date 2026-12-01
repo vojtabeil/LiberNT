@@ -44,6 +44,8 @@ typedef struct
     OBJECT_TYPE type;
     WCHAR name[UNLEN + 1];
     WCHAR container[MAX_COMPUTERNAME_LENGTH + 1];
+    BOOL pending;       /* made by IADsContainer::Create, not yet written by SetInfo */
+    BSTR description;   /* a Description put in the property cache, written by SetInfo */
 } ADS_OBJECT;
 
 typedef struct
@@ -215,7 +217,10 @@ static ULONG WINAPI object_Release(IADsGroup *iface)
     LONG ref = InterlockedDecrement(&object->ref);
 
     if (!ref)
+    {
+        SysFreeString(object->description);
         HeapFree(GetProcessHeap(), 0, object);
+    }
     return ref;
 }
 
@@ -323,6 +328,29 @@ static HRESULT WINAPI object_GetInfo(IADsGroup *iface)
 
 static HRESULT WINAPI object_SetInfo(IADsGroup *iface)
 {
+    ADS_OBJECT *object = impl_from_IADsGroup(iface);
+    NET_API_STATUS status;
+
+    if (object->pending)
+    {
+        LOCALGROUP_INFO_1 info = { object->name, object->description };
+
+        /* Only groups are created; IADsContainer::Create refuses the other classes */
+        status = NetLocalGroupAdd(NULL, 1, (LPBYTE)&info, NULL);
+        if (status != NERR_Success)
+            return status_to_hresult(status);
+        object->pending = FALSE;
+    }
+    else if (object->description && object->type == ObjectGroup)
+    {
+        LOCALGROUP_INFO_1002 info = { object->description };
+
+        status = NetLocalGroupSetInfo(NULL, object->name, 1002, (LPBYTE)&info, NULL);
+        if (status != NERR_Success)
+            return status_to_hresult(status);
+    }
+    SysFreeString(object->description);
+    object->description = NULL;
     return S_OK;
 }
 
@@ -339,6 +367,11 @@ static HRESULT WINAPI object_Get(IADsGroup *iface, BSTR name, VARIANT *prop)
     if (name && !lstrcmpiW(name, L"Description") && object->type == ObjectGroup)
     {
         V_VT(prop) = VT_BSTR;
+        if (object->description || object->pending)
+        {
+            V_BSTR(prop) = SysAllocString(object->description ? object->description : L"");
+            return V_BSTR(prop) ? S_OK : E_OUTOFMEMORY;
+        }
         return IADsGroup_get_Description(iface, &V_BSTR(prop));
     }
 
@@ -348,7 +381,24 @@ static HRESULT WINAPI object_Get(IADsGroup *iface, BSTR name, VARIANT *prop)
 
 static HRESULT WINAPI object_Put(IADsGroup *iface, BSTR name, VARIANT prop)
 {
-    /* TODO: writing properties */
+    ADS_OBJECT *object = impl_from_IADsGroup(iface);
+    VARIANT value;
+    HRESULT hr;
+
+    /* The property cache: SetInfo writes it */
+    if (name && !lstrcmpiW(name, L"Description") && object->type == ObjectGroup)
+    {
+        VariantInit(&value);
+        hr = VariantChangeType(&value, &prop, 0, VT_BSTR);
+        if (FAILED(hr))
+            return hr;
+        SysFreeString(object->description);
+        object->description = V_BSTR(&value);
+        return S_OK;
+    }
+
+    /* TODO: the other properties of the WinNT schema */
+    FIXME("%s\n", debugstr_w(name));
     return E_NOTIMPL;
 }
 
@@ -607,11 +657,48 @@ static HRESULT WINAPI container_GetObject(IADsContainer *iface, BSTR cls, BSTR r
     return open_object(path, disp);
 }
 
+static const IADsContainerVtbl ContainerVtbl;
+
 static HRESULT WINAPI container_Create(IADsContainer *iface, BSTR cls, BSTR relative, IDispatch **disp)
 {
-    /* TODO: create a local user or group */
-    FIXME("%s %s %p\n", debugstr_w(cls), debugstr_w(relative), disp);
-    return E_NOTIMPL;
+    ADS_OBJECT *container = impl_from_IADsContainer(iface);
+    LOCALGROUP_INFO_0 *group = NULL;
+    ADS_OBJECT *object;
+
+    TRACE("%s %s %p\n", debugstr_w(cls), debugstr_w(relative), disp);
+
+    if (!disp)
+        return E_POINTER;
+    *disp = NULL;
+    if (!relative || !relative[0] || wcslen(relative) > GNLEN || wcspbrk(relative, L"/\\,"))
+        return E_ADS_BAD_PATHNAME;
+
+    /* TODO: users (NetUserAdd needs the password SetPassword gives) */
+    if (!cls || lstrcmpiW(cls, L"group"))
+    {
+        FIXME("class %s\n", debugstr_w(cls));
+        return E_NOTIMPL;
+    }
+    if (NetLocalGroupGetInfo(NULL, relative, 0, (LPBYTE *)&group) == NERR_Success)
+    {
+        NetApiBufferFree(group);
+        return E_ADS_OBJECT_EXISTS;
+    }
+
+    /* As in ADSI, the group comes into being when SetInfo commits it */
+    object = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*object));
+    if (!object)
+        return E_OUTOFMEMORY;
+    object->IADsGroup_iface.lpVtbl = &ObjectVtbl;
+    object->IADsContainer_iface.lpVtbl = &ContainerVtbl;
+    object->ref = 1;
+    object->type = ObjectGroup;
+    object->pending = TRUE;
+    lstrcpyW(object->container, container->container);
+    lstrcpyW(object->name, relative);
+
+    *disp = (IDispatch *)&object->IADsGroup_iface;
+    return S_OK;
 }
 
 static HRESULT WINAPI container_Delete(IADsContainer *iface, BSTR cls, BSTR relative)
