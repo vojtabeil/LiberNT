@@ -1727,13 +1727,46 @@ Cleanup:
     return Ret;
 }
 
+/*
+ * Open a subkey as the key object it is. RegOpenKeyEx maps some keys to predefined
+ * handles (Perflib\009 and Perflib\CurrentLanguage become HKEY_PERFORMANCE_TEXT and
+ * HKEY_PERFORMANCE_NLSTEXT, which carry no security), and inheritance has to reach the
+ * real key under them.
+ */
+static DWORD
+AccpOpenRegistryChild(HKEY Parent,
+                      PCWSTR Name,
+                      REGSAM Access,
+                      PHKEY Child)
+{
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING ChildName;
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    *Child = NULL;
+    RtlInitUnicodeString(&ChildName, Name);
+    InitializeObjectAttributes(&Attributes, &ChildName, OBJ_CASE_INSENSITIVE | OBJ_OPENLINK, Parent, NULL);
+    Status = NtOpenKey(&Handle, Access, &Attributes);
+    if (Status == STATUS_PREDEFINED_HANDLE)
+    {
+        /* An alias of a predefined handle (performance data): no security of its own */
+        if (Handle && !((ULONG_PTR)Handle & 0x80000000))
+            NtClose(Handle);
+        return ERROR_NOT_SUPPORTED;
+    }
+    if (!NT_SUCCESS(Status))
+        return RtlNtStatusToDosError(Status);
+    *Child = (HKEY)Handle;
+    return ERROR_SUCCESS;
+}
+
 static DWORD
 AccpOpenRegistryEnumeration(HKEY Key,
                             PHKEY Enumeration)
 {
-    *Enumeration = NULL;
-    return RegOpenKeyExW(Key, L"", REG_OPTION_OPEN_LINK,
-                         READ_CONTROL | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, Enumeration);
+    return AccpOpenRegistryChild(Key, L"", READ_CONTROL | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                                 Enumeration);
 }
 
 typedef struct _ACCP_SECURITY_KEY
@@ -1813,9 +1846,8 @@ AccpPropagateRegistrySecurity(HKEY KeyHandle,
         }
         ++Key->Index;
         SetSecurityAccessMask(Key->Information, &Access);
-        Ret = RegOpenKeyExW(Key->Handle, Name, REG_OPTION_OPEN_LINK, READ_CONTROL | Access,
-                            &ChildHandle);
-        if (Ret == ERROR_ACCESS_DENIED) continue;
+        Ret = AccpOpenRegistryChild(Key->Handle, Name, READ_CONTROL | Access, &ChildHandle);
+        if (Ret == ERROR_ACCESS_DENIED || Ret == ERROR_NOT_SUPPORTED) continue;
         if (Ret != ERROR_SUCCESS) break;
         Ret = AccpQueryRegistrySecurity(ChildHandle, Key->Information, &OldChild);
         if (Ret != ERROR_SUCCESS) break;
@@ -3810,8 +3842,8 @@ AccpTreeWalk(ACCP_TREE_CONTEXT *Context, PACCP_TREE_FRAME Root)
         Child->Previous = Frame;
         SetSecurityAccessMask(Context->Information, &Access);
         if (Context->Type == SE_REGISTRY_KEY)
-            Ret = RegOpenKeyExW(Frame->Enumeration, Name, REG_OPTION_OPEN_LINK,
-                                Access | READ_CONTROL, (PHKEY)&Child->Handle);
+            Ret = AccpOpenRegistryChild((HKEY)Frame->Enumeration, Name, Access | READ_CONTROL,
+                                        (PHKEY)&Child->Handle);
         else
         {
             UNICODE_STRING ChildName;
