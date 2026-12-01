@@ -80,6 +80,10 @@ static HRESULT WINAPI enum_class_object_QueryInterface(
     {
         *ppvObject = &ec->IEnumWbemClassObject_iface;
     }
+    else if ( IsEqualGUID( riid, &IID_IMarshal ) )
+    {
+        return wmi_query_marshal( (IUnknown *)iface, ppvObject );
+    }
     else if ( IsEqualGUID( riid, &IID_IClientSecurity ) )
     {
         *ppvObject = &client_security;
@@ -333,6 +337,10 @@ static HRESULT WINAPI class_object_QueryInterface(
          IsEqualGUID( riid, &IID_IUnknown ) )
     {
         *ppvObject = &co->IWbemClassObject_iface;
+    }
+    else if ( IsEqualGUID( riid, &IID_IMarshal ) )
+    {
+        return wmi_query_marshal( (IUnknown *)iface, ppvObject );
     }
     else if (IsEqualGUID( riid, &IID_IClientSecurity ))
     {

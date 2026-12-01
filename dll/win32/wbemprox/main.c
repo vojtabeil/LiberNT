@@ -33,6 +33,7 @@
 #include "wmirepo.h"
 #endif
 #include "wine/debug.h"
+#include "wmimarshal_ros.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wbemprox);
 

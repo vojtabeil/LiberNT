@@ -11,6 +11,8 @@
 #include <wbemprov.h>
 #include <stdio.h>
 
+HRESULT wmi_query_marshal(IUnknown *, void **);
+
 typedef struct _WMI_QUERY WMI_QUERY;
 
 typedef struct _WMI_BUFFER

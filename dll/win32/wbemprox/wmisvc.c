@@ -82,6 +82,8 @@ WmiEnum_QueryInterface(IEnumWbemClassObject *Iface, REFIID Iid, void **Result)
         IEnumWbemClassObject_AddRef(Iface);
         return S_OK;
     }
+    if (IsEqualGUID(Iid, &IID_IMarshal))
+        return wmi_query_marshal((IUnknown *)Iface, Result);
     *Result = NULL;
     return E_NOINTERFACE;
 }
@@ -231,6 +233,8 @@ WmiCallResult_QueryInterface(IWbemCallResult *Iface, REFIID Iid, void **Result)
         IWbemCallResult_AddRef(Iface);
         return S_OK;
     }
+    if (IsEqualGUID(Iid, &IID_IMarshal))
+        return wmi_query_marshal((IUnknown *)Iface, Result);
     *Result = NULL;
     return E_NOINTERFACE;
 }
@@ -344,6 +348,8 @@ WmiServices_QueryInterface(IWbemServices *Iface, REFIID Iid, void **Result)
         IWbemServices_AddRef(Iface);
         return S_OK;
     }
+    if (IsEqualGUID(Iid, &IID_IMarshal))
+        return wmi_query_marshal((IUnknown *)Iface, Result);
     *Result = NULL;
     return E_NOINTERFACE;
 }

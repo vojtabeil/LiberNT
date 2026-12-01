@@ -110,6 +110,10 @@ static HRESULT WINAPI keylist_QueryInterface(
     {
         *ppvObject = iface;
     }
+    else if (IsEqualGUID( riid, &IID_IMarshal ))
+    {
+        return wmi_query_marshal( (IUnknown *)iface, ppvObject );
+    }
     else
     {
         FIXME("interface %s not implemented\n", debugstr_guid(riid));
@@ -360,6 +364,10 @@ static HRESULT WINAPI path_QueryInterface(
          IsEqualGUID( riid, &IID_IUnknown ) )
     {
         *ppvObject = iface;
+    }
+    else if ( IsEqualGUID( riid, &IID_IMarshal ) )
+    {
+        return wmi_query_marshal( (IUnknown *)iface, ppvObject );
     }
     else
     {

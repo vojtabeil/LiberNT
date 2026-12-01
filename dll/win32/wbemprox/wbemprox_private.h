@@ -257,6 +257,9 @@ HRESULT create_signature( enum wbm_namespace ns, const WCHAR *, const WCHAR *, e
                           IWbemClassObject ** );
 
 HRESULT WbemLocator_create(LPVOID *, REFIID);
+#ifdef __REACTOS__
+HRESULT wmi_query_marshal(IUnknown *, void **);
+#endif
 HRESULT WbemServices_create(const WCHAR *, IWbemContext *, LPVOID *);
 HRESULT WbemContext_create(void **, REFIID);
 HRESULT create_class_object(enum wbm_namespace ns, const WCHAR *, IEnumWbemClassObject *, UINT,

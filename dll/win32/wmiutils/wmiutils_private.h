@@ -17,4 +17,5 @@
  */
 
 HRESULT WbemPath_create(LPVOID *);
+HRESULT wmi_query_marshal(IUnknown *, void **);
 HRESULT WbemStatusCodeText_create(LPVOID *);

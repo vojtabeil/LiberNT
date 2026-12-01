@@ -45,6 +45,8 @@ static HRESULT wbem_refresher_query_interface(struct wbem_refresher *refresher, 
         *obj = &refresher->IWbemRefresher_iface;
     else if (IsEqualGUID(iid, &IID_IWbemConfigureRefresher))
         *obj = &refresher->IWbemConfigureRefresher_iface;
+    else if (IsEqualGUID(iid, &IID_IMarshal))
+        return wmi_query_marshal((IUnknown *)&refresher->IWbemRefresher_iface, obj);
     else
     {
         *obj = NULL;

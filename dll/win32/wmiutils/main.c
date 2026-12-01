@@ -31,6 +31,7 @@
 
 #include "wine/debug.h"
 #include "wmiutils_private.h"
+#include "../wbemprox/wmimarshal_ros.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wmiutils);
 

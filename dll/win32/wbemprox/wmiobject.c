@@ -1223,6 +1223,8 @@ WmiObject_QueryInterface(IWbemClassObject *Iface, REFIID Iid, void **Result)
         IWbemClassObject_AddRef(Iface);
         return S_OK;
     }
+    if (IsEqualGUID(Iid, &IID_IMarshal))
+        return wmi_query_marshal((IUnknown *)Iface, Result);
     *Result = NULL;
     return E_NOINTERFACE;
 }
@@ -2085,6 +2087,8 @@ WmiQualifierSet_QueryInterface(IWbemQualifierSet *Iface, REFIID Iid, void **Resu
         IWbemQualifierSet_AddRef(Iface);
         return S_OK;
     }
+    if (IsEqualGUID(Iid, &IID_IMarshal))
+        return wmi_query_marshal((IUnknown *)Iface, Result);
     *Result = NULL;
     return E_NOINTERFACE;
 }

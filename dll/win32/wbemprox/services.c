@@ -304,6 +304,10 @@ static HRESULT WINAPI wbem_services_QueryInterface(
     {
         *ppvObject = &ws->IWbemServices_iface;
     }
+    else if ( IsEqualGUID( riid, &IID_IMarshal ) )
+    {
+        return wmi_query_marshal( (IUnknown *)iface, ppvObject );
+    }
     else if ( IsEqualGUID( riid, &IID_IClientSecurity ) )
     {
 #ifdef __REACTOS__
@@ -1271,6 +1275,10 @@ static HRESULT WINAPI wbem_context_QueryInterface(
          IsEqualGUID( riid, &IID_IUnknown ) )
     {
         *obj = iface;
+    }
+    else if ( IsEqualGUID( riid, &IID_IMarshal ) )
+    {
+        return wmi_query_marshal( (IUnknown *)iface, obj );
     }
     else
     {
