@@ -548,7 +548,11 @@ IopCreateDefaultDeviceSecurityDescriptor(
     }
     else
     {
-        Type = RestrictedPublic;
+        /* As on Windows, a named device of any other type that its driver did not secure
+         * (IoCreateDeviceSecure, registry Security) opens for read, write and execute to
+         * everyone; drivers that rely on that check access in their create dispatch
+         * (Message Queuing's mqac.sys is opened read/write by NETWORK SERVICE) */
+        Type = RestrictedPublicOpen;
     }
 
     Status = IopCreateSecurityDescriptorPerType(Type, &Source);
