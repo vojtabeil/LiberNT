@@ -142,6 +142,25 @@ static HRESULT parse_path(PCWSTR path, WCHAR *container, WCHAR *name, WCHAR *cls
     return S_OK;
 }
 
+/*
+ * WinNT://NT AUTHORITY/NETWORK SERVICE, WinNT://NT SERVICE/<service>, WinNT://BUILTIN/...:
+ * accounts of the well-known domains every computer has. Windows' provider accepts them
+ * where it accepts the local computer's accounts.
+ */
+static BOOL lookup_well_known(PCWSTR container, PCWSTR name, BYTE *sid, DWORD *sid_size, SID_NAME_USE *use)
+{
+    WCHAR account[DNLEN + UNLEN + 2] = {0};
+    WCHAR domain[DNLEN + 1];
+    DWORD domain_size = ARRAYSIZE(domain);
+
+    if (lstrcmpiW(container, L"NT AUTHORITY") && lstrcmpiW(container, L"NT SERVICE") &&
+        lstrcmpiW(container, L"BUILTIN"))
+        return FALSE;
+    _snwprintf(account, ARRAYSIZE(account) - 1, L"%s\\%s", container, name);
+    return LookupAccountNameW(NULL, account, sid, sid_size, domain, &domain_size, use) &&
+           !lstrcmpiW(domain, container);
+}
+
 /* A member is named by its WinNT path or by WinNT://S-1-... */
 static HRESULT member_sid(BSTR path, PSID *sid)
 {
@@ -161,14 +180,22 @@ static HRESULT member_sid(BSTR path, PSID *sid)
     }
 
     hr = parse_path(path, container, name, cls, ARRAYSIZE(cls));
-    if (FAILED(hr))
-        return hr;
-    if (!name[0])
-        return E_ADS_BAD_PATHNAME;
+    if (hr == HRESULT_FROM_WIN32(ERROR_BAD_NETPATH) && name[0] &&
+        lookup_well_known(container, name, buffer, &sid_size, &use))
+    {
+        hr = S_OK;
+    }
+    else
+    {
+        if (FAILED(hr))
+            return hr;
+        if (!name[0])
+            return E_ADS_BAD_PATHNAME;
 
-    _snwprintf(account, ARRAYSIZE(account) - 1, L"%s\\%s", container, name);
-    if (!LookupAccountNameW(NULL, account, buffer, &sid_size, domain, &domain_size, &use))
-        return HRESULT_FROM_WIN32(GetLastError());
+        _snwprintf(account, ARRAYSIZE(account) - 1, L"%s\\%s", container, name);
+        if (!LookupAccountNameW(NULL, account, buffer, &sid_size, domain, &domain_size, &use))
+            return HRESULT_FROM_WIN32(GetLastError());
+    }
 
     *sid = LocalAlloc(LMEM_FIXED, sid_size);
     if (!*sid)
@@ -786,6 +813,20 @@ static HRESULT open_object(PCWSTR path, IDispatch **disp)
 
     *disp = NULL;
     hr = parse_path(path, container, name, cls, ARRAYSIZE(cls));
+    if (hr == HRESULT_FROM_WIN32(ERROR_BAD_NETPATH) && name[0])
+    {
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+        DWORD sid_size = sizeof(sid);
+        SID_NAME_USE use;
+
+        /* An account of a well-known domain: it can be named, and added to a group */
+        if (!lookup_well_known(container, name, sid, &sid_size, &use))
+            return hr;
+        if (cls[0] && lstrcmpiW(cls, L"user") && lstrcmpiW(cls, L"group"))
+            return E_ADS_UNKNOWN_OBJECT;
+        type = ObjectUser;
+        goto create;
+    }
     if (FAILED(hr))
         return hr;
 
@@ -802,6 +843,7 @@ static HRESULT open_object(PCWSTR path, IDispatch **disp)
             return hr;
     }
 
+create:
     object = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*object));
     if (!object)
         return E_OUTOFMEMORY;

@@ -1764,15 +1764,23 @@ LsapIsServiceSid(PSID Sid)
            RtlEqualMemory(RtlIdentifierAuthoritySid(Sid), &NtAuthorityId, sizeof(NtAuthorityId));
 }
 
+/*
+ * The referenced domain of a service SID is named NT SERVICE, and its SID is the service
+ * SID without the last part. A caller of the RID-based LsaLookupNames rebuilds the SID
+ * as domain SID + RID, which then gives the whole service SID back.
+ */
 static NTSTATUS
-LsapAddServiceDomain(PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer, PULONG DomainIndex)
+LsapAddServiceDomain(PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer, PSID ServiceSid, PULONG DomainIndex)
 {
     UNICODE_STRING DomainName = RTL_CONSTANT_STRING(L"NT SERVICE");
-    PWELL_KNOWN_SID Domain = LsapLookupIsolatedWellKnownName(&DomainName);
+    PSID DomainSid = CreateDomainSidFromAccountSid(ServiceSid);
+    NTSTATUS Status;
 
-    if (Domain == NULL)
-        return STATUS_INTERNAL_ERROR;
-    return LsapAddDomainToDomainsList(DomainsBuffer, &Domain->AccountName, Domain->Sid, DomainIndex);
+    if (DomainSid == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = LsapAddDomainToDomainsList(DomainsBuffer, &DomainName, DomainSid, DomainIndex);
+    MIDL_user_free(DomainSid);
+    return Status;
 }
 
 static
@@ -1802,7 +1810,7 @@ LsapLookupServiceNames(DWORD Count,
         if (SidsBuffer[i].Sid == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
 
-        Status = LsapAddServiceDomain(DomainsBuffer, &DomainIndex);
+        Status = LsapAddServiceDomain(DomainsBuffer, SidsBuffer[i].Sid, &DomainIndex);
         if (!NT_SUCCESS(Status))
             return Status;
 
@@ -2456,7 +2464,7 @@ LsapLookupServiceSids(PLSAPR_SID_ENUM_BUFFER SidEnumBuffer,
             NamesBuffer[i].Name.Length = ServiceName.Length;
             NamesBuffer[i].Name.MaximumLength = ServiceName.MaximumLength;
 
-            Status = LsapAddServiceDomain(DomainsBuffer, &DomainIndex);
+            Status = LsapAddServiceDomain(DomainsBuffer, ServiceSid, &DomainIndex);
             if (!NT_SUCCESS(Status))
                 break;
             NamesBuffer[i].Use = SidTypeWellKnownGroup;
