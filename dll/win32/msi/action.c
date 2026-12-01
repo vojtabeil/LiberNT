@@ -1677,7 +1677,12 @@ static void disable_children( MSIFEATURE *feature, int level )
 
     LIST_FOR_EACH_ENTRY( fl, &feature->Children, FeatureList, entry )
     {
-        if (!is_feature_selected( feature, level ))
+        /* A parent above INSTALLLEVEL that is explicitly requested (ADDLOCAL and friends) is
+         * installed, so its children keep their own requests. SQL Server installs its
+         * Replication feature, a child of SQL_Engine_Core_Inst (level 100, INSTALLLEVEL 80),
+         * this way. */
+        if (!is_feature_selected( feature, level ) &&
+            (feature->ActionRequest == INSTALLSTATE_UNKNOWN || feature->ActionRequest == INSTALLSTATE_ABSENT))
         {
             TRACE("child %s (level %d request %d) follows disabled parent %s (level %d request %d)\n",
                   debugstr_w(fl->feature->Feature), fl->feature->Level, fl->feature->ActionRequest,
@@ -4203,7 +4208,14 @@ static UINT publish_product_properties(MSIPACKAGE *package, HKEY hkey)
 
     msi_reg_set_val_dword(hkey, L"Assignment", 0);
     msi_reg_set_val_dword(hkey, L"AdvertiseFlags", 0x184);
-    msi_reg_set_val_dword(hkey, INSTALLPROPERTY_INSTANCETYPEW, 0);
+    /* A multiple-instance install (MSINEWINSTANCE with an instance transform) is published with
+     * InstanceType 1 and its transforms, as on Windows. SQL Server setup reads them to find the
+     * instance transform slots already in use; without them a second instance reused slot 01. */
+    msi_reg_set_val_dword(hkey, INSTALLPROPERTY_INSTANCETYPEW,
+                          msi_get_property_int(package->db, L"MSINEWINSTANCE", 0) ? 1 : 0);
+    buffer = msi_dup_property(package->db, L"TRANSFORMS");
+    if (buffer && *buffer) msi_reg_set_val_str(hkey, INSTALLPROPERTY_TRANSFORMSW, buffer);
+    free(buffer);
     msi_reg_set_val_multi_str(hkey, L"Clients", L":\0");
 
     if (!(guids = msi_get_package_code(package->db))) return ERROR_OUTOFMEMORY;
