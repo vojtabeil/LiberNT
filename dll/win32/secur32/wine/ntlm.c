@@ -591,7 +591,14 @@ SECURITY_STATUS SEC_ENTRY ntlm_InitializeSecurityContextW(
     if (!bin)
         return SEC_E_INSUFFICIENT_MEMORY;
 
+#ifdef __REACTOS__
+    /* The first call may come with input buffers that carry no token, e.g. only the
+       SECBUFFER_CHANNEL_BINDINGS of a TLS channel (SQL Server clients do this) */
+    if((phContext == NULL) && (pInput == NULL || ntlm_GetTokenBufferIndex(pInput) == -1 ||
+       !pInput->pBuffers[ntlm_GetTokenBufferIndex(pInput)].cbBuffer))
+#else
     if((phContext == NULL) && (pInput == NULL))
+#endif
     {
         TRACE("First time in ISC()\n");
 
