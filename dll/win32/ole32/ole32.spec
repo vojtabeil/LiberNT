@@ -125,10 +125,10 @@
 @ stub CoVrfReleaseThreadState
 @ stdcall CoWaitForMultipleHandles(long long long ptr ptr) combase.CoWaitForMultipleHandles
 @ stub CoWaitForMultipleObjects
-@ stub ComPs_NdrDllCanUnloadNow
-@ stub ComPs_NdrDllGetClassObject
-@ stub ComPs_NdrDllRegisterProxy
-@ stub ComPs_NdrDllUnregisterProxy
+@ stdcall ComPs_NdrDllCanUnloadNow(ptr) rpcrt4.NdrDllCanUnloadNow
+@ stdcall ComPs_NdrDllGetClassObject(ptr ptr ptr ptr ptr ptr) rpcrt4.NdrDllGetClassObject
+@ stdcall ComPs_NdrDllRegisterProxy(ptr ptr ptr) rpcrt4.NdrDllRegisterProxy
+@ stdcall ComPs_NdrDllUnregisterProxy(ptr ptr ptr) rpcrt4.NdrDllUnregisterProxy
 @ stdcall CreateAntiMoniker(ptr)
 @ stdcall CreateBindCtx(long ptr)
 @ stdcall CreateClassMoniker(ptr ptr)
