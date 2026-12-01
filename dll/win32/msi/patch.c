@@ -122,7 +122,16 @@ static UINT check_transform_applicable( MSIPACKAGE *package, IStorage *transform
     static const UINT supported_flags =
         MSITRANSFORM_VALIDATE_PRODUCT  | MSITRANSFORM_VALIDATE_LANGUAGE |
         MSITRANSFORM_VALIDATE_PLATFORM | MSITRANSFORM_VALIDATE_MAJORVERSION |
-        MSITRANSFORM_VALIDATE_MINORVERSION | MSITRANSFORM_VALIDATE_UPGRADECODE;
+        MSITRANSFORM_VALIDATE_MINORVERSION | MSITRANSFORM_VALIDATE_UPGRADECODE |
+        MSITRANSFORM_VALIDATE_UPDATEVERSION | MSITRANSFORM_VALIDATE_NEWLESSBASEVERSION |
+        MSITRANSFORM_VALIDATE_NEWLESSEQUALBASEVERSION | MSITRANSFORM_VALIDATE_NEWEQUALBASEVERSION |
+        MSITRANSFORM_VALIDATE_NEWGREATEREQUALBASEVERSION | MSITRANSFORM_VALIDATE_NEWGREATERBASEVERSION;
+    static const UINT version_flags =
+        MSITRANSFORM_VALIDATE_MAJORVERSION | MSITRANSFORM_VALIDATE_MINORVERSION | MSITRANSFORM_VALIDATE_UPDATEVERSION;
+    static const UINT compare_flags =
+        MSITRANSFORM_VALIDATE_NEWLESSBASEVERSION | MSITRANSFORM_VALIDATE_NEWLESSEQUALBASEVERSION |
+        MSITRANSFORM_VALIDATE_NEWEQUALBASEVERSION | MSITRANSFORM_VALIDATE_NEWGREATEREQUALBASEVERSION |
+        MSITRANSFORM_VALIDATE_NEWGREATERBASEVERSION;
     MSISUMMARYINFO *si;
     UINT r, valid_flags = 0, wanted_flags = 0;
     WCHAR *template, *product, *p;
@@ -195,44 +204,42 @@ static UINT check_transform_applicable( MSIPACKAGE *package, IStorage *transform
         free( product_code_installed );
     }
     free( template );
-    if (wanted_flags & MSITRANSFORM_VALIDATE_MAJORVERSION)
+    if (wanted_flags & version_flags)
     {
-        WCHAR *product_version_installed = msi_dup_property( package->db, L"ProductVersion" );
-        DWORD major_installed, minor_installed, major, minor;
+        /*
+         * MAJOR/MINOR/UPDATEVERSION choose how many fields of ProductVersion are compared (the
+         * deepest flag wins); the NEW*BASEVERSION flags choose the comparison, equality when none
+         * is set. SQL Server's instance transforms ask for MINOR|UPDATEVERSION.
+         */
+        WCHAR *installed = msi_dup_property( package->db, L"ProductVersion" );
+        unsigned int cur[3] = {0}, base[3] = {0}, depth, i;
+        int cmp = 0;
+        BOOL ok;
 
-        if (!product_version_installed)
+        if (!installed)
         {
             free_transform_desc( desc );
             msiobj_release( &si->hdr );
             return ERROR_INSTALL_PACKAGE_INVALID;
         }
-        msi_parse_version_string( product_version_installed, &major_installed, &minor_installed );
-        msi_parse_version_string( desc->version_from, &major, &minor );
+        swscanf( installed, L"%u.%u.%u", &cur[0], &cur[1], &cur[2] );
+        swscanf( desc->version_from, L"%u.%u.%u", &base[0], &base[1], &base[2] );
+        free( installed );
 
-        if (major_installed == major)
+        depth = (wanted_flags & MSITRANSFORM_VALIDATE_UPDATEVERSION) ? 3 :
+                (wanted_flags & MSITRANSFORM_VALIDATE_MINORVERSION) ? 2 : 1;
+        for (i = 0; i < depth && !cmp; i++)
+            cmp = cur[i] < base[i] ? -1 : cur[i] > base[i] ? 1 : 0;
+
+        switch (wanted_flags & compare_flags)
         {
-            valid_flags |= MSITRANSFORM_VALIDATE_MAJORVERSION;
-            wanted_flags &= ~MSITRANSFORM_VALIDATE_MINORVERSION;
+        case MSITRANSFORM_VALIDATE_NEWLESSBASEVERSION:         ok = cmp < 0; break;
+        case MSITRANSFORM_VALIDATE_NEWLESSEQUALBASEVERSION:    ok = cmp <= 0; break;
+        case MSITRANSFORM_VALIDATE_NEWGREATEREQUALBASEVERSION: ok = cmp >= 0; break;
+        case MSITRANSFORM_VALIDATE_NEWGREATERBASEVERSION:      ok = cmp > 0; break;
+        default:                                               ok = cmp == 0; break;
         }
-        free( product_version_installed );
-    }
-    else if (wanted_flags & MSITRANSFORM_VALIDATE_MINORVERSION)
-    {
-        WCHAR *product_version_installed = msi_dup_property( package->db, L"ProductVersion" );
-        DWORD major_installed, minor_installed, major, minor;
-
-        if (!product_version_installed)
-        {
-            free_transform_desc( desc );
-            msiobj_release( &si->hdr );
-            return ERROR_INSTALL_PACKAGE_INVALID;
-        }
-        msi_parse_version_string( product_version_installed, &major_installed, &minor_installed );
-        msi_parse_version_string( desc->version_from, &major, &minor );
-
-        if (major_installed == major && minor_installed == minor)
-            valid_flags |= MSITRANSFORM_VALIDATE_MINORVERSION;
-        free( product_version_installed );
+        if (ok) valid_flags |= wanted_flags & (version_flags | compare_flags);
     }
     if (wanted_flags & MSITRANSFORM_VALIDATE_UPGRADECODE)
     {
