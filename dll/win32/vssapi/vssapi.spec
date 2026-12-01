@@ -205,8 +205,8 @@
 @ stdcall CreateVssBackupComponentsInternal(ptr)
 @ stub CreateVssExamineWriterMetadataInternal
 @ stub CreateVssExpressWriterInternal
-@ stub CreateWriter
-@ stub CreateWriterEx
+@ stdcall CreateWriter(ptr ptr)
+@ stdcall CreateWriterEx(ptr ptr)
 @ stdcall -private DllCanUnloadNow()
 @ stub -private DllGetClassObject
 @ stub GetProviderMgmtInterface
