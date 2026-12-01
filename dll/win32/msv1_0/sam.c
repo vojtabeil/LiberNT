@@ -567,6 +567,43 @@ GetNtAuthorityDomainSid(
 }
 
 
+NTSYSAPI NTSTATUS NTAPI RtlCreateServiceSid(PUNICODE_STRING ServiceName, PSID ServiceSid, PULONG ServiceSidLength);
+
+/*
+ * A virtual service account, NT SERVICE\<service>: its SID is the service SID
+ * S-1-5-80-<hash>. The token code appends a RID to a domain SID, so the account domain
+ * is S-1-5-80 with the first four hash parts and the last part is the "RID".
+ */
+static
+NTSTATUS
+GetServiceAccountSid(
+    _In_ PUNICODE_STRING ServiceName,
+    _Out_ PRPC_SID *DomainSid,
+    _Out_ PULONG Rid)
+{
+    SID_IDENTIFIER_AUTHORITY NtAuthority = {SECURITY_NT_AUTHORITY};
+    ULONG Buffer[(sizeof(SID) + SECURITY_SERVICE_ID_RID_COUNT * sizeof(ULONG)) / sizeof(ULONG)];
+    ULONG Length = sizeof(Buffer);
+    PSID ServiceSid = (PSID)Buffer;
+    NTSTATUS Status;
+    UCHAR i;
+
+    Status = RtlCreateServiceSid(ServiceName, ServiceSid, &Length);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    *DomainSid = RtlAllocateHeap(RtlGetProcessHeap(), 0, RtlLengthRequiredSid(SECURITY_SERVICE_ID_RID_COUNT - 1));
+    if (*DomainSid == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlInitializeSid(*DomainSid, &NtAuthority, SECURITY_SERVICE_ID_RID_COUNT - 1);
+    for (i = 0; i < SECURITY_SERVICE_ID_RID_COUNT - 1; i++)
+        *RtlSubAuthoritySid(*DomainSid, i) = *RtlSubAuthoritySid(ServiceSid, i);
+    *Rid = *RtlSubAuthoritySid(ServiceSid, SECURITY_SERVICE_ID_RID_COUNT - 1);
+    return STATUS_SUCCESS;
+}
+
+
 NTSTATUS
 SamValidateUser(
     _In_ SECURITY_LOGON_TYPE LogonType,
@@ -584,6 +621,7 @@ SamValidateUser(
     static const UNICODE_STRING NtAuthorityU = RTL_CONSTANT_STRING(L"NT AUTHORITY");
     static const UNICODE_STRING LocalServiceU = RTL_CONSTANT_STRING(L"LocalService");
     static const UNICODE_STRING NetworkServiceU = RTL_CONSTANT_STRING(L"NetworkService");
+    static const UNICODE_STRING NtServiceU = RTL_CONSTANT_STRING(L"NT SERVICE");
 
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -641,6 +679,33 @@ SamValidateUser(
         {
             return STATUS_NO_SUCH_USER;
         }
+    }
+    else if (RtlEqualUnicodeString(LogonDomain, &NtServiceU, TRUE))
+    {
+        ULONG Rid;
+
+        TRACE("SpecialAccount: NT SERVICE\\%wZ\n", LogonUserName);
+
+        /* Only the service control manager (a TCB caller) logs a service on as itself */
+        if (LogonType != Service || !LogonPwdData->TrustedClient || LogonUserName->Length == 0)
+            return STATUS_LOGON_FAILURE;
+
+        *SpecialAccount = TRUE;
+        Status = GetServiceAccountSid(LogonUserName, AccountDomainSidPtr, &Rid);
+        if (!NT_SUCCESS(Status))
+        {
+            ERR("GetServiceAccountSid() failed (Status 0x%08lx)\n", Status);
+            return Status;
+        }
+
+        *UserInfoPtr = RtlAllocateHeap(RtlGetProcessHeap(),
+                                       HEAP_ZERO_MEMORY,
+                                       sizeof(SAMPR_USER_ALL_INFORMATION));
+        if (*UserInfoPtr == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        (*UserInfoPtr)->All.UserId = Rid;
+        (*UserInfoPtr)->All.PrimaryGroupId = Rid;
     }
     else
     {

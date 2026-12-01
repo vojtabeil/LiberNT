@@ -762,6 +762,26 @@ LsapInitSids(VOID)
                       NULL);
     }
 
+    /* NT SERVICE domain (S-1-5-80) and NT SERVICE\ALL SERVICES (S-1-5-80-0) */
+    SubAuthorities[0] = SECURITY_SERVICE_ID_BASE_RID;
+    LsapCreateSid(&NtAuthority,
+                  1,
+                  SubAuthorities,
+                  L"NT SERVICE",
+                  L"NT SERVICE",
+                  SidTypeDomain,
+                  NULL);
+
+    SubAuthorities[0] = SECURITY_SERVICE_ID_BASE_RID;
+    SubAuthorities[1] = 0;
+    LsapCreateSid(&NtAuthority,
+                  2,
+                  SubAuthorities,
+                  L"ALL SERVICES",
+                  L"NT SERVICE",
+                  SidTypeWellKnownGroup,
+                  NULL);
+
     /* FIXME: Add more well known sids */
 
     return STATUS_SUCCESS;
@@ -1691,6 +1711,110 @@ done:
 }
 
 
+/*
+ * Service SIDs: NT SERVICE\<name> is S-1-5-80- followed by the SHA-1 of the upper-case
+ * service name, as RtlCreateServiceSid computes it. As on Windows, a name maps only when
+ * that service is installed; a SID maps back to the installed service that hashes to it.
+ */
+NTSYSAPI NTSTATUS NTAPI RtlCreateServiceSid(PUNICODE_STRING ServiceName, PSID ServiceSid, PULONG ServiceSidLength);
+
+#define LSAP_SERVICES_KEY L"SYSTEM\\CurrentControlSet\\Services"
+#define LSAP_SERVICE_SID_LENGTH (sizeof(SID) + (SECURITY_SERVICE_ID_RID_COUNT - 1) * sizeof(ULONG))
+
+static BOOLEAN
+LsapServiceExists(PCUNICODE_STRING ServiceName)
+{
+    WCHAR KeyName[ARRAYSIZE(LSAP_SERVICES_KEY) + 1 + 256] = {0};
+    HKEY hKey;
+
+    if (ServiceName->Length == 0 || ServiceName->Length / sizeof(WCHAR) > 256)
+        return FALSE;
+    _snwprintf(KeyName, ARRAYSIZE(KeyName) - 1, L"%s\\%.*s", LSAP_SERVICES_KEY,
+             (int)(ServiceName->Length / sizeof(WCHAR)), ServiceName->Buffer);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, KeyName, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        return FALSE;
+    RegCloseKey(hKey);
+    return TRUE;
+}
+
+static PSID
+LsapCreateServiceSid(PCUNICODE_STRING ServiceName)
+{
+    ULONG Length = LSAP_SERVICE_SID_LENGTH;
+    PSID Sid = MIDL_user_allocate(Length);
+
+    if (Sid == NULL)
+        return NULL;
+    if (!NT_SUCCESS(RtlCreateServiceSid((PUNICODE_STRING)ServiceName, Sid, &Length)))
+    {
+        MIDL_user_free(Sid);
+        return NULL;
+    }
+    return Sid;
+}
+
+static BOOLEAN
+LsapIsServiceSid(PSID Sid)
+{
+    static SID_IDENTIFIER_AUTHORITY NtAuthorityId = {SECURITY_NT_AUTHORITY};
+
+    return RtlValidSid(Sid) &&
+           *RtlSubAuthorityCountSid(Sid) == SECURITY_SERVICE_ID_RID_COUNT &&
+           *RtlSubAuthoritySid(Sid, 0) == SECURITY_SERVICE_ID_BASE_RID &&
+           RtlEqualMemory(RtlIdentifierAuthoritySid(Sid), &NtAuthorityId, sizeof(NtAuthorityId));
+}
+
+static NTSTATUS
+LsapAddServiceDomain(PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer, PULONG DomainIndex)
+{
+    UNICODE_STRING DomainName = RTL_CONSTANT_STRING(L"NT SERVICE");
+    PWELL_KNOWN_SID Domain = LsapLookupIsolatedWellKnownName(&DomainName);
+
+    if (Domain == NULL)
+        return STATUS_INTERNAL_ERROR;
+    return LsapAddDomainToDomainsList(DomainsBuffer, &Domain->AccountName, Domain->Sid, DomainIndex);
+}
+
+static
+NTSTATUS
+LsapLookupServiceNames(DWORD Count,
+                       PRPC_UNICODE_STRING DomainNames,
+                       PRPC_UNICODE_STRING AccountNames,
+                       PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer,
+                       PLSAPR_TRANSLATED_SID_EX2 SidsBuffer,
+                       PULONG Mapped)
+{
+    UNICODE_STRING ServiceDomain = RTL_CONSTANT_STRING(L"NT SERVICE");
+    ULONG DomainIndex;
+    ULONG i;
+    NTSTATUS Status;
+
+    for (i = 0; i < Count; i++)
+    {
+        if (SidsBuffer[i].Use != SidTypeUnknown)
+            continue;
+        if (!RtlEqualUnicodeString((PUNICODE_STRING)&DomainNames[i], &ServiceDomain, TRUE))
+            continue;
+        if (!LsapServiceExists((PCUNICODE_STRING)&AccountNames[i]))
+            continue;
+
+        SidsBuffer[i].Sid = LsapCreateServiceSid((PCUNICODE_STRING)&AccountNames[i]);
+        if (SidsBuffer[i].Sid == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        Status = LsapAddServiceDomain(DomainsBuffer, &DomainIndex);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        SidsBuffer[i].Use = SidTypeWellKnownGroup;
+        SidsBuffer[i].DomainIndex = DomainIndex;
+        SidsBuffer[i].Flags = 0;
+        (*Mapped)++;
+    }
+    return STATUS_SUCCESS;
+}
+
+
 static
 NTSTATUS
 LsapLookupBuiltinNames(DWORD Count,
@@ -2028,6 +2152,21 @@ LsapLookupNames(DWORD Count,
     if (Mapped == Count)
         goto done;
 
+    Status = LsapLookupServiceNames(Count,
+                                    DomainNames,
+                                    AccountNames,
+                                    DomainsBuffer,
+                                    SidsBuffer,
+                                    &Mapped);
+    if (!NT_SUCCESS(Status))
+    {
+        TRACE("LsapLookupServiceNames failed! (Status %lx)\n", Status);
+        goto done;
+    }
+
+    if (Mapped == Count)
+        goto done;
+
     Status = LsapLookupBuiltinNames(Count,
                                     DomainNames,
                                     AccountNames,
@@ -2261,6 +2400,76 @@ LsapLookupWellKnownSids(PLSAPR_SID_ENUM_BUFFER SidEnumBuffer,
     }
 
 done:
+    return Status;
+}
+
+
+static NTSTATUS
+LsapLookupServiceSids(PLSAPR_SID_ENUM_BUFFER SidEnumBuffer,
+                      PLSAPR_TRANSLATED_NAME_EX NamesBuffer,
+                      PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer,
+                      PULONG Mapped)
+{
+    WCHAR Name[257];
+    HKEY hServices;
+    DWORD Index, NameLength;
+    ULONG i, DomainIndex;
+    BOOLEAN Pending = FALSE;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    for (i = 0; i < SidEnumBuffer->Entries; i++)
+    {
+        if (NamesBuffer[i].Use == SidTypeUnknown && LsapIsServiceSid(SidEnumBuffer->SidInfo[i].Sid))
+            Pending = TRUE;
+    }
+    if (!Pending)
+        return STATUS_SUCCESS;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, LSAP_SERVICES_KEY, 0, KEY_ENUMERATE_SUB_KEYS, &hServices) != ERROR_SUCCESS)
+        return STATUS_SUCCESS;
+
+    for (Index = 0; ; Index++)
+    {
+        UNICODE_STRING ServiceName;
+        PSID ServiceSid;
+
+        NameLength = ARRAYSIZE(Name);
+        if (RegEnumKeyExW(hServices, Index, Name, &NameLength, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+            break;
+        RtlInitUnicodeString(&ServiceName, Name);
+        ServiceSid = LsapCreateServiceSid(&ServiceName);
+        if (ServiceSid == NULL)
+            continue;
+
+        for (i = 0; i < SidEnumBuffer->Entries; i++)
+        {
+            if (NamesBuffer[i].Use != SidTypeUnknown || !RtlEqualSid(SidEnumBuffer->SidInfo[i].Sid, ServiceSid))
+                continue;
+
+            NamesBuffer[i].Name.Buffer = MIDL_user_allocate(ServiceName.MaximumLength);
+            if (NamesBuffer[i].Name.Buffer == NULL)
+            {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            RtlCopyMemory(NamesBuffer[i].Name.Buffer, ServiceName.Buffer, ServiceName.MaximumLength);
+            NamesBuffer[i].Name.Length = ServiceName.Length;
+            NamesBuffer[i].Name.MaximumLength = ServiceName.MaximumLength;
+
+            Status = LsapAddServiceDomain(DomainsBuffer, &DomainIndex);
+            if (!NT_SUCCESS(Status))
+                break;
+            NamesBuffer[i].Use = SidTypeWellKnownGroup;
+            NamesBuffer[i].DomainIndex = DomainIndex;
+            NamesBuffer[i].Flags = 0;
+            (*Mapped)++;
+        }
+        MIDL_user_free(ServiceSid);
+        if (!NT_SUCCESS(Status))
+            break;
+    }
+
+    RegCloseKey(hServices);
     return Status;
 }
 
@@ -2605,6 +2814,17 @@ LsapLookupSids(PLSAPR_SID_ENUM_BUFFER SidEnumBuffer,
     if (!NT_SUCCESS(Status) &&
         Status != STATUS_NONE_MAPPED &&
         Status != STATUS_SOME_NOT_MAPPED)
+        goto done;
+
+    if (Mapped == SidEnumBuffer->Entries)
+        goto done;
+
+    /* Look-up service SIDs */
+    Status = LsapLookupServiceSids(SidEnumBuffer,
+                                   NamesBuffer,
+                                   DomainsBuffer,
+                                   &Mapped);
+    if (!NT_SUCCESS(Status))
         goto done;
 
     if (Mapped == SidEnumBuffer->Entries)
