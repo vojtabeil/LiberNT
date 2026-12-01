@@ -67,6 +67,15 @@ static BOOLEAN MiMemoryEventReady;
 
 static PKEVENT MiLowMemoryCondition;
 static PKEVENT MiHighMemoryCondition;
+
+/* The pool condition events of Windows. The pools here have no fixed maximum: they grow
+ * from the same available memory as everything else, so a pool is low exactly when that
+ * memory is low and high when it is high. Services wait on them to shed load (the Message
+ * Queuing service opens LowPagedPoolCondition at startup and stops without it). */
+static PKEVENT MiLowPagedPoolCondition;
+static PKEVENT MiHighPagedPoolCondition;
+static PKEVENT MiLowNonPagedPoolCondition;
+static PKEVENT MiHighNonPagedPoolCondition;
 static ULONG64 MiLowMemoryPages;
 static ULONG64 MiHighMemoryPages;
 
@@ -169,32 +178,48 @@ MiMemoryNotificationInitialize(VOID)
 
     MiLowMemoryCondition = MiCreateConditionEvent(L"\\KernelObjects\\LowMemoryCondition", Sd);
     MiHighMemoryCondition = MiCreateConditionEvent(L"\\KernelObjects\\HighMemoryCondition", Sd);
+    MiLowPagedPoolCondition = MiCreateConditionEvent(L"\\KernelObjects\\LowPagedPoolCondition", Sd);
+    MiHighPagedPoolCondition = MiCreateConditionEvent(L"\\KernelObjects\\HighPagedPoolCondition", Sd);
+    MiLowNonPagedPoolCondition = MiCreateConditionEvent(L"\\KernelObjects\\LowNonPagedPoolCondition", Sd);
+    MiHighNonPagedPoolCondition = MiCreateConditionEvent(L"\\KernelObjects\\HighNonPagedPoolCondition", Sd);
     ExFreePoolWithTag(Sd, MI_CORE_TAG);
+}
+
+static
+VOID
+MiSetConditionPair(
+    _In_opt_ PKEVENT Low,
+    _In_opt_ PKEVENT High,
+    _In_ ULONG64 AvailablePages)
+{
+    if (Low == NULL || High == NULL)
+        return;
+
+    if (AvailablePages <= MiLowMemoryPages)
+    {
+        KeClearEvent(High);
+        KeSetEvent(Low, 0, FALSE);
+        return;
+    }
+
+    if (AvailablePages >= MiHighMemoryPages)
+    {
+        KeClearEvent(Low);
+        KeSetEvent(High, 0, FALSE);
+        return;
+    }
+
+    KeClearEvent(Low);
+    KeClearEvent(High);
 }
 
 VOID
 MiUpdateMemoryNotification(
     _In_ ULONG64 AvailablePages)
 {
-    if (MiLowMemoryCondition == NULL || MiHighMemoryCondition == NULL)
-        return;
-
-    if (AvailablePages <= MiLowMemoryPages)
-    {
-        KeClearEvent(MiHighMemoryCondition);
-        KeSetEvent(MiLowMemoryCondition, 0, FALSE);
-        return;
-    }
-
-    if (AvailablePages >= MiHighMemoryPages)
-    {
-        KeClearEvent(MiLowMemoryCondition);
-        KeSetEvent(MiHighMemoryCondition, 0, FALSE);
-        return;
-    }
-
-    KeClearEvent(MiLowMemoryCondition);
-    KeClearEvent(MiHighMemoryCondition);
+    MiSetConditionPair(MiLowMemoryCondition, MiHighMemoryCondition, AvailablePages);
+    MiSetConditionPair(MiLowPagedPoolCondition, MiHighPagedPoolCondition, AvailablePages);
+    MiSetConditionPair(MiLowNonPagedPoolCondition, MiHighNonPagedPoolCondition, AvailablePages);
 }
 
 
