@@ -2109,8 +2109,13 @@ AccRewriteSetHandleRights(HANDLE handle,
 
         case SE_SERVICE:
         {
+            /* A service has no parent and no children, so the protection flags have nothing
+               to act on; the SCM accepts only the owner, group, DACL and SACL bits */
             if (!SetServiceObjectSecurity((SC_HANDLE)handle,
-                                          SecurityInfo,
+                                          SecurityInfo & ~(PROTECTED_DACL_SECURITY_INFORMATION |
+                                                           PROTECTED_SACL_SECURITY_INFORMATION |
+                                                           UNPROTECTED_DACL_SECURITY_INFORMATION |
+                                                           UNPROTECTED_SACL_SECURITY_INFORMATION),
                                           pSecurityDescriptor))
             {
                 Ret = GetLastError();
