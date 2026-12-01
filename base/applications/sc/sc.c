@@ -350,6 +350,28 @@ ScControl(LPCTSTR Server,       // remote machine name
         else
             EnumDependUsage();
     }
+    else if (!lstrcmpi(Command, _T("qsidtype")))
+    {
+        if (ArgCount > 0)
+            QuerySidType(*ServiceArgs);
+        else
+            QuerySidTypeUsage();
+    }
+    else if (!lstrcmpi(Command, _T("sidtype")))
+    {
+        SetSidType(ServiceArgs, ArgCount);
+    }
+    else if (!lstrcmpi(Command, _T("qprivs")))
+    {
+        if (ArgCount > 0)
+            QueryPrivs(*ServiceArgs);
+        else
+            QueryPrivsUsage();
+    }
+    else if (!lstrcmpi(Command, _T("privs")))
+    {
+        SetPrivs(ServiceArgs, ArgCount);
+    }
     else
     {
         MainUsage();

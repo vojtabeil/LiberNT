@@ -32,6 +32,7 @@ typedef struct
     LPCTSTR lpPassword;
 
     BOOL bTagId;
+    BOOL bDelayedAutoStart;
 } SERVICE_CREATE_INFO, *LPSERVICE_CREATE_INFO;
 
 
@@ -58,6 +59,10 @@ BOOL SetTriggerInfo(LPCTSTR *ServiceArgs, INT ArgCount);
 BOOL GetDisplayName(LPCTSTR ServiceName);
 BOOL GetKeyName(LPCTSTR ServiceName);
 BOOL EnumDepend(LPCTSTR ServiceName);
+BOOL QuerySidType(LPCTSTR ServiceName);
+BOOL SetSidType(LPCTSTR *ServiceArgs, INT ArgCount);
+BOOL QueryPrivs(LPCTSTR ServiceName);
+BOOL SetPrivs(LPCTSTR *ServiceArgs, INT ArgCount);
 
 /* print and error functions */
 VOID PrintService(LPCTSTR ServiceName, LPCTSTR DisplayName, LPSERVICE_STATUS_PROCESS pStatus, BOOL bExtended);
@@ -104,5 +109,9 @@ VOID SetTriggerInfoUsage(VOID);
 VOID GetDisplayNameUsage(VOID);
 VOID GetKeyNameUsage(VOID);
 VOID EnumDependUsage(VOID);
+VOID QuerySidTypeUsage(VOID);
+VOID SetSidTypeUsage(VOID);
+VOID QueryPrivsUsage(VOID);
+VOID SetPrivsUsage(VOID);
 
 #endif /* _SC_PCH_ */

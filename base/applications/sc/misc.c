@@ -91,6 +91,12 @@ ParseCreateConfigArguments(
             if (i == sizeof(TypeOpts) / sizeof(TypeOpts[0]))
                 break;
         }
+        else if (!lstrcmpi(ServiceArgs[ArgIndex], _T("start=")) &&
+                 !lstrcmpi(ServiceArgs[ArgIndex + 1], _T("delayed-auto")))
+        {
+            lpServiceInfo->dwStartType = SERVICE_AUTO_START;
+            lpServiceInfo->bDelayedAutoStart = TRUE;
+        }
         else if (!lstrcmpi(ServiceArgs[ArgIndex], _T("start=")))
         {
             for (i = 0; i < sizeof(StartOpts) / sizeof(StartOpts[0]); i++)

@@ -16,6 +16,7 @@ list(APPEND SOURCE
     sc.c
     sdset.c
     sdshow.c
+    sidpriv.c
     start.c
     trigger.c
     usage.c
