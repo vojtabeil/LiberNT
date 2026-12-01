@@ -51,6 +51,7 @@ list(APPEND SOURCE
     ldr/verifier.c
     rtl/barrier.c
     rtl/exit.c
+    rtl/feature.c
     rtl/mui.c
     rtl/nls.c
     rtl/placeholder.c
