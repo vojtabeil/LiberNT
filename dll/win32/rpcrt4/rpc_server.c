@@ -204,6 +204,7 @@ static RpcPktHdr *handle_bind_error(RpcConnection *conn, RPC_STATUS error)
 
 #ifdef __REACTOS__
 #define MGMT_IS_SERVER_LISTENING_OPNUM 2
+#define MGMT_INQ_PRINC_NAME_OPNUM 4
 
 static const RPC_SYNTAX_IDENTIFIER mgmt_syntax =
     {{0xafa8bd80, 0x7d8a, 0x11c9, {0xbe, 0xf4, 0x08, 0x00, 0x2b, 0x10, 0x29, 0x89}}, {1, 0}};
@@ -225,11 +226,69 @@ static BOOL is_std_listening(void)
   return listening;
 }
 
-static RPC_STATUS process_mgmt_request(RpcConnection *conn, RpcPktRequestHdr *hdr)
+static char *find_registered_principal(ULONG authn_svc);
+
+/*
+ * rpc__mgmt_inq_princ_name([in] unsigned32 authn_proto, [in] unsigned32 princ_name_size,
+ *                          [out, string, size_is(princ_name_size)] char princ_name[],
+ *                          [out] error_status_t *status)
+ * The principal is the one the server registered with RpcServerRegisterAuthInfo.
+ */
+static RPC_STATUS process_mgmt_inq_princ_name(RpcConnection *conn, RPC_MESSAGE *msg)
+{
+  RpcPktHdr *response;
+  ULONG authn_svc, max_size, count = 0, length, *reply;
+  RPC_STATUS status, result = RPC_S_OK;
+  char *principal = NULL;
+
+  if (msg->BufferLength < 2 * sizeof(ULONG))
+    return RPC_S_PROTOCOL_ERROR;
+  authn_svc = ((ULONG *)msg->Buffer)[0];
+  max_size = ((ULONG *)msg->Buffer)[1];
+
+  principal = find_registered_principal(authn_svc);
+  if (!principal)
+    result = RPC_S_UNKNOWN_AUTHN_SERVICE;
+  else if (strlen(principal) + 1 > max_size)
+    result = RPC_S_BUFFER_TOO_SMALL;
+  else
+    count = strlen(principal) + 1;
+
+  /* conformant varying string: max count, offset, actual count, chars; then the status */
+  length = 3 * sizeof(ULONG) + ((count + 3) & ~3) + sizeof(ULONG);
+  reply = calloc(1, length);
+  if (!reply)
+  {
+    free(principal);
+    return RPC_S_OUT_OF_RESOURCES;
+  }
+  reply[0] = max_size;
+  reply[1] = 0;
+  reply[2] = count;
+  if (count) memcpy(reply + 3, principal, count);
+  *(ULONG *)((char *)reply + length - sizeof(ULONG)) = result;
+  free(principal);
+
+  response = RPCRT4_BuildResponseHeader(NDR_LOCAL_DATA_REPRESENTATION, length);
+  if (!response)
+  {
+    free(reply);
+    return RPC_S_OUT_OF_RESOURCES;
+  }
+  status = RPCRT4_Send(conn, response, reply, length);
+  free(response);
+  free(reply);
+  return status;
+}
+
+static RPC_STATUS process_mgmt_request(RpcConnection *conn, RpcPktRequestHdr *hdr, RPC_MESSAGE *msg)
 {
   RpcPktHdr *response;
   ULONG reply[2];
   RPC_STATUS status;
+
+  if (hdr->opnum == MGMT_INQ_PRINC_NAME_OPNUM)
+    return process_mgmt_inq_princ_name(conn, msg);
 
   if (hdr->opnum != MGMT_IS_SERVER_LISTENING_OPNUM)
   {
@@ -456,7 +515,7 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
 
 #ifdef __REACTOS__
   if (is_mgmt_syntax(&conn->ActiveInterface))
-    return process_mgmt_request(conn, hdr);
+    return process_mgmt_request(conn, hdr, msg);
 #endif
 
   if (hdr->common.flags & RPC_FLG_OBJECT_UUID) {
@@ -2216,9 +2275,13 @@ RPC_STATUS RPC_ENTRY RpcServerInqDefaultPrincNameW(ULONG AuthnSvc, RPC_WSTR *Pri
 {
     ULONG len = 0;
 
-    FIXME("%lu, %p\n", AuthnSvc, PrincName);
+    TRACE("%lu, %p\n", AuthnSvc, PrincName);
 
-    if (AuthnSvc != RPC_C_AUTHN_WINNT) return RPC_S_UNKNOWN_AUTHN_SERVICE;
+    /* The Windows-integrated packages name a server by the account it runs as. Negotiate and
+       Kerberos fall back to that account on a workgroup machine, as NTLM does. */
+    if (AuthnSvc != RPC_C_AUTHN_WINNT && AuthnSvc != RPC_C_AUTHN_GSS_NEGOTIATE &&
+        AuthnSvc != RPC_C_AUTHN_GSS_KERBEROS && AuthnSvc != RPC_C_AUTHN_DEFAULT)
+        return RPC_S_UNKNOWN_AUTHN_SERVICE;
 
     GetUserNameExW( NameSamCompatible, NULL, &len );
     if (GetLastError() != ERROR_MORE_DATA) return RPC_S_INTERNAL_ERROR;
@@ -2415,6 +2478,116 @@ RPC_STATUS WINAPI RpcMgmtEpEltInqBegin(RPC_BINDING_HANDLE Binding, ULONG Inquiry
 }
 
 #ifdef __REACTOS__
+/* The principal registered for a package; Negotiate also serves its NTLM and Kerberos parts */
+static char *find_registered_principal(ULONG authn_svc)
+{
+  struct rpc_server_registered_auth_info *auth_info, *found = NULL;
+  char *principal = NULL;
+
+  EnterCriticalSection(&server_auth_info_cs);
+  LIST_FOR_EACH_ENTRY(auth_info, &server_registered_auth_info, struct rpc_server_registered_auth_info, entry)
+  {
+    if (auth_info->auth_type == authn_svc)
+    {
+      found = auth_info;
+      break;
+    }
+    if (auth_info->auth_type == RPC_C_AUTHN_GSS_NEGOTIATE &&
+        (authn_svc == RPC_C_AUTHN_WINNT || authn_svc == RPC_C_AUTHN_GSS_KERBEROS) && !found)
+      found = auth_info;
+  }
+  if (found && found->principal)
+    principal = RPCRT4_strdupWtoA(found->principal);
+  LeaveCriticalSection(&server_auth_info_cs);
+  return principal;
+}
+
+static RPC_STATUS mgmt_inq_princ_name(RPC_BINDING_HANDLE Binding, ULONG AuthnSvc, char **name)
+{
+  static const RPC_CLIENT_INTERFACE mgmt_client_if =
+  {
+    sizeof(RPC_CLIENT_INTERFACE),
+    {{0xafa8bd80, 0x7d8a, 0x11c9, {0xbe, 0xf4, 0x08, 0x00, 0x2b, 0x10, 0x29, 0x89}}, {1, 0}},
+    {{0x8a885d04, 0x1ceb, 0x11c9, {0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60}}, {2, 0}},
+  };
+  RPC_MESSAGE msg;
+  RPC_STATUS status;
+  ULONG count, padded;
+  const ULONG *reply;
+
+  *name = NULL;
+  memset(&msg, 0, sizeof(msg));
+  msg.Handle = Binding;
+  msg.RpcInterfaceInformation = (void *)&mgmt_client_if;
+  msg.ProcNum = MGMT_INQ_PRINC_NAME_OPNUM;
+  msg.BufferLength = 2 * sizeof(ULONG);
+  status = I_RpcGetBuffer(&msg);
+  if (status != RPC_S_OK)
+    return status;
+  ((ULONG *)msg.Buffer)[0] = AuthnSvc;
+  ((ULONG *)msg.Buffer)[1] = 1024;
+
+  status = I_RpcSendReceive(&msg);
+  if (status == RPC_S_OK)
+  {
+    reply = msg.Buffer;
+    if (msg.BufferLength < 4 * sizeof(ULONG))
+      status = RPC_X_BAD_STUB_DATA;
+    else
+    {
+      count = reply[2];
+      padded = (count + 3) & ~3;
+      if (reply[1] != 0 || count > 1024 || msg.BufferLength < 3 * sizeof(ULONG) + padded + sizeof(ULONG))
+        status = RPC_X_BAD_STUB_DATA;
+      else if ((status = *(const ULONG *)((const char *)msg.Buffer + 3 * sizeof(ULONG) + padded)) == RPC_S_OK)
+      {
+        if (!count || ((const char *)(reply + 3))[count - 1])
+          status = RPC_X_BAD_STUB_DATA;
+        else if (!(*name = malloc(count)))
+          status = RPC_S_OUT_OF_MEMORY;
+        else
+          memcpy(*name, reply + 3, count);
+      }
+    }
+  }
+  I_RpcFreeBuffer(&msg);
+  return status;
+}
+
+/***********************************************************************
+ *             RpcMgmtInqServerPrincNameA (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcMgmtInqServerPrincNameA(RPC_BINDING_HANDLE Binding, ULONG AuthnSvc, RPC_CSTR *ServerPrincName)
+{
+  char *name;
+  RPC_STATUS status;
+
+  TRACE("(%p,%lu,%p)\n", Binding, AuthnSvc, ServerPrincName);
+  if (!ServerPrincName) return RPC_S_INVALID_ARG;
+  *ServerPrincName = NULL;
+  status = mgmt_inq_princ_name(Binding, AuthnSvc, &name);
+  if (status == RPC_S_OK) *ServerPrincName = (RPC_CSTR)name;
+  return status;
+}
+
+/***********************************************************************
+ *             RpcMgmtInqServerPrincNameW (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcMgmtInqServerPrincNameW(RPC_BINDING_HANDLE Binding, ULONG AuthnSvc, RPC_WSTR *ServerPrincName)
+{
+  char *name;
+  RPC_STATUS status;
+
+  TRACE("(%p,%lu,%p)\n", Binding, AuthnSvc, ServerPrincName);
+  if (!ServerPrincName) return RPC_S_INVALID_ARG;
+  *ServerPrincName = NULL;
+  status = mgmt_inq_princ_name(Binding, AuthnSvc, &name);
+  if (status != RPC_S_OK) return status;
+  *ServerPrincName = RPCRT4_strdupAtoW(name);
+  free(name);
+  return *ServerPrincName ? RPC_S_OK : RPC_S_OUT_OF_MEMORY;
+}
+
 static RPC_STATUS mgmt_is_server_listening(RPC_BINDING_HANDLE Binding)
 {
   static const RPC_CLIENT_INTERFACE mgmt_client_if =
