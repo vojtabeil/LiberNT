@@ -224,6 +224,7 @@ struct driver_attribute
     UINT32 id;
     void  *value;
     UINT32 len;
+    BOOL   by_value; /* integer attribute: value is the attribute value itself */
 };
 
 struct connection
