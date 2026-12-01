@@ -598,10 +598,11 @@ ScControlService(PACTIVE_SERVICE lpService,
 
 static BOOL
 ScServiceDispatcher(HANDLE hPipe,
-                    PSCM_CONTROL_PACKET ControlPacket,
+                    PSCM_CONTROL_PACKET BasePacket,
                     DWORD dwBufferSize,
                     PBOOL Accepted)
 {
+    PSCM_CONTROL_PACKET ControlPacket;
     DWORD Count;
     BOOL bResult;
     BOOL bRunning = TRUE;
@@ -611,22 +612,57 @@ ScServiceDispatcher(HANDLE hPipe,
     DWORD dwError;
 
     TRACE("ScServiceDispatcher(%p %p %lu)\n",
-          hPipe, ControlPacket, dwBufferSize);
+          hPipe, BasePacket, dwBufferSize);
 
-    if (ControlPacket == NULL || dwBufferSize < sizeof(SCM_CONTROL_PACKET))
+    if (BasePacket == NULL || dwBufferSize < sizeof(SCM_CONTROL_PACKET))
         return FALSE;
 
     while (bRunning)
     {
         /* Read command from the control pipe */
+        ControlPacket = BasePacket;
         bResult = ReadFile(hPipe,
                            ControlPacket,
                            dwBufferSize,
                            &Count,
                            NULL);
+
+        /* A start command with long arguments does not fit the base buffer */
+        if (bResult == FALSE && GetLastError() == ERROR_MORE_DATA)
+        {
+            DWORD dwSize = dwBufferSize;
+            DWORD dwMore;
+            PSCM_CONTROL_PACKET NewPacket;
+
+            ControlPacket = RtlAllocateHeap(RtlGetProcessHeap(), 0, dwSize);
+            if (ControlPacket == NULL)
+                return FALSE;
+            memcpy(ControlPacket, BasePacket, Count);
+
+            while (bResult == FALSE && GetLastError() == ERROR_MORE_DATA)
+            {
+                dwSize += 4096;
+                NewPacket = RtlReAllocateHeap(RtlGetProcessHeap(), 0, ControlPacket, dwSize);
+                if (NewPacket == NULL)
+                {
+                    RtlFreeHeap(RtlGetProcessHeap(), 0, ControlPacket);
+                    return FALSE;
+                }
+                ControlPacket = NewPacket;
+                bResult = ReadFile(hPipe,
+                                   (PBYTE)ControlPacket + Count,
+                                   dwSize - Count,
+                                   &dwMore,
+                                   NULL);
+                Count += dwMore;
+            }
+        }
+
         if (bResult == FALSE)
         {
             ERR("Pipe read failed (Error: %lu)\n", GetLastError());
+            if (ControlPacket != BasePacket)
+                RtlFreeHeap(RtlGetProcessHeap(), 0, ControlPacket);
             return FALSE;
         }
         *Accepted = TRUE;
@@ -674,6 +710,9 @@ ScServiceDispatcher(HANDLE hPipe,
                 dwError = ERROR_SERVICE_NOT_IN_EXE;
             }
         }
+
+        if (ControlPacket != BasePacket)
+            RtlFreeHeap(RtlGetProcessHeap(), 0, ControlPacket);
 
         ReplyPacket.dwError = dwError;
 
