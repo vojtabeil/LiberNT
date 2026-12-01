@@ -449,6 +449,21 @@ static WINECRYPT_CERTSTORE *CRYPT_MemOpenStore(HCRYPTPROV hCryptProv,
     return (WINECRYPT_CERTSTORE*)store;
 }
 
+/* The system stores Windows predefines: they open even before anything was put into them */
+static BOOL CRYPT_IsPredefinedSystemStore(LPCWSTR name)
+{
+    static const WCHAR *const predefined[] = {
+        L"MY", L"Root", L"Trust", L"CA", L"UserDS", L"TrustedPublisher", L"Disallowed",
+        L"AuthRoot", L"TrustedPeople", L"ClientAuthIssuer", L"SmartCardRoot", L"REQUEST",
+        L"AddressBook", L"TrustedDevices", L"Remote Desktop",
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(predefined); i++)
+        if (!lstrcmpiW(name, predefined[i])) return TRUE;
+    return FALSE;
+}
+
 static WINECRYPT_CERTSTORE *CRYPT_SysRegOpenStoreW(HCRYPTPROV hCryptProv,
  DWORD dwFlags, const void *pvPara)
 {
@@ -457,6 +472,7 @@ static WINECRYPT_CERTSTORE *CRYPT_SysRegOpenStoreW(HCRYPTPROV hCryptProv,
     WINECRYPT_CERTSTORE *store = NULL;
     HKEY root;
     LPCWSTR base;
+    WCHAR *serviceBase = NULL;
 
     TRACE("(%Id, %08lx, %s)\n", hCryptProv, dwFlags,
      debugstr_w(pvPara));
@@ -488,17 +504,33 @@ static WINECRYPT_CERTSTORE *CRYPT_SysRegOpenStoreW(HCRYPTPROV hCryptProv,
          debugstr_w(storeName));
         return NULL;
     case CERT_SYSTEM_STORE_SERVICES:
-        /* hklm\Software\Microsoft\Cryptography\Services\servicename\
-         * SystemCertificates
-         */
-        FIXME("CERT_SYSTEM_STORE_SERVICES, %s: stub\n",
-         debugstr_w(storeName));
-        return NULL;
     case CERT_SYSTEM_STORE_USERS:
-        /* hku\user sid\Software\Microsoft\SystemCertificates */
-        FIXME("CERT_SYSTEM_STORE_USERS, %s: stub\n",
-         debugstr_w(storeName));
-        return NULL;
+    {
+        /* "servicename\store": hklm\Software\Microsoft\Cryptography\Services\servicename\SystemCertificates\store
+         * "user sid\store":    hku\user sid\Software\Microsoft\SystemCertificates\store
+         */
+        BOOL services = (dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) == CERT_SYSTEM_STORE_SERVICES;
+        LPCWSTR prefix = services ? L"Software\\Microsoft\\Cryptography\\Services\\" : L"";
+        LPCWSTR suffix = services ? L"\\SystemCertificates" : L"\\Software\\Microsoft\\SystemCertificates";
+        LPCWSTR sep = wcschr(storeName, '\\');
+        size_t len;
+
+        if (!sep || sep == storeName || !sep[1])
+        {
+            SetLastError(E_INVALIDARG);
+            return NULL;
+        }
+        len = lstrlenW(prefix) + (sep - storeName) + lstrlenW(suffix) + 1;
+        if (!(serviceBase = CryptMemAlloc(len * sizeof(WCHAR))))
+            return NULL;
+        lstrcpyW(serviceBase, prefix);
+        lstrcpynW(serviceBase + lstrlenW(serviceBase), storeName, (int)(sep - storeName) + 1);
+        lstrcatW(serviceBase, suffix);
+        root = services ? HKEY_LOCAL_MACHINE : HKEY_USERS;
+        base = serviceBase;
+        storeName = sep + 1;
+        break;
+    }
     case CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY:
         root = HKEY_CURRENT_USER;
         base = CERT_GROUP_POLICY_SYSTEM_STORE_REGPATH;
@@ -534,7 +566,23 @@ static WINECRYPT_CERTSTORE *CRYPT_SysRegOpenStoreW(HCRYPTPROV hCryptProv,
 
         wsprintfW(storePath, L"%s\\%s", base, storeName);
         if (dwFlags & CERT_STORE_OPEN_EXISTING_FLAG)
+        {
             rc = RegOpenKeyExW(root, storePath, 0, sam, &key);
+            /* a predefined system store exists before its key does */
+            if (rc == ERROR_FILE_NOT_FOUND && CRYPT_IsPredefinedSystemStore(storeName))
+            {
+                /* create the key if the caller may; otherwise (read-only, or a service account that
+                 * cannot create keys there) the store is empty */
+                if ((dwFlags & CERT_STORE_READONLY_FLAG) ||
+                    RegCreateKeyExW(root, storePath, 0, NULL, 0, sam, NULL, &key, NULL) != ERROR_SUCCESS)
+                {
+                    CryptMemFree(storePath);
+                    CryptMemFree(serviceBase);
+                    return CRYPT_MemOpenStore(hCryptProv, dwFlags & ~CERT_STORE_OPEN_EXISTING_FLAG, NULL);
+                }
+                rc = ERROR_SUCCESS;
+            }
+        }
         else
         {
             DWORD disp;
@@ -557,6 +605,7 @@ static WINECRYPT_CERTSTORE *CRYPT_SysRegOpenStoreW(HCRYPTPROV hCryptProv,
             SetLastError(rc);
         CryptMemFree(storePath);
     }
+    CryptMemFree(serviceBase);
     return store;
 }
 
