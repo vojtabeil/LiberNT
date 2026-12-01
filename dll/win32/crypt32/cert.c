@@ -26,6 +26,11 @@
 #include "winternl.h"
 #define CRYPT_OID_INFO_HAS_EXTRA_FIELDS
 #include "wincrypt.h"
+#ifdef __REACTOS__
+#include "bcrypt.h"
+#include "ncrypt.h"
+#include "ntsecapi.h"
+#endif
 #include "snmp.h"
 #include "bcrypt.h"
 #include "winnls.h"
@@ -956,6 +961,40 @@ static BOOL CRYPT_AcquirePrivateKeyFromProvInfo(PCCERT_CONTEXT pCert, DWORD dwFl
         else
             SetLastError(CRYPT_E_NO_KEY_PROPERTY);
     }
+#ifdef __REACTOS__
+    /* dwProvType 0 names a CNG key storage provider: open the key with NCrypt */
+    if (ret && !info->dwProvType)
+    {
+        typedef SECURITY_STATUS (WINAPI *PFN_OPEN_PROV)(NCRYPT_PROV_HANDLE *, LPCWSTR, DWORD);
+        typedef SECURITY_STATUS (WINAPI *PFN_OPEN_KEY)(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE *, LPCWSTR, DWORD, DWORD);
+        typedef SECURITY_STATUS (WINAPI *PFN_FREE)(NCRYPT_HANDLE);
+        HMODULE ncrypt = GetModuleHandleW(L"ncrypt.dll");
+        PFN_OPEN_PROV open_prov; PFN_OPEN_KEY open_key; PFN_FREE free_object;
+        NCRYPT_PROV_HANDLE provider = 0; NCRYPT_KEY_HANDLE key = 0; SECURITY_STATUS status;
+
+        if (!ncrypt) ncrypt = LoadLibraryW(L"ncrypt.dll");
+        open_prov = ncrypt ? (PFN_OPEN_PROV)GetProcAddress(ncrypt, "NCryptOpenStorageProvider") : NULL;
+        open_key = ncrypt ? (PFN_OPEN_KEY)GetProcAddress(ncrypt, "NCryptOpenKey") : NULL;
+        free_object = ncrypt ? (PFN_FREE)GetProcAddress(ncrypt, "NCryptFreeObject") : NULL;
+        if (!open_prov || !open_key || !free_object) status = NTE_PROVIDER_DLL_FAIL;
+        else if (!(status = open_prov(&provider, info->pwszProvName ? info->pwszProvName : MS_KEY_STORAGE_PROVIDER, 0)))
+        {
+            status = open_key(provider, &key, info->pwszContainerName, 0,
+                              (info->dwFlags & NCRYPT_MACHINE_KEY_FLAG) |
+                              ((dwFlags & CRYPT_ACQUIRE_SILENT_FLAG) ? NCRYPT_SILENT_FLAG : 0));
+            free_object(provider);
+        }
+        if (allocated) CryptMemFree(info);
+        if (status)
+        {
+            SetLastError(status);
+            return FALSE;
+        }
+        *phCryptProv = key;
+        *pdwKeySpec = CERT_NCRYPT_KEY_SPEC;
+        return TRUE;
+    }
+#endif
     if (ret)
     {
         ret = CryptAcquireContextW(phCryptProv, info->pwszContainerName, info->pwszProvName, info->dwProvType, flags);
@@ -3797,6 +3836,175 @@ static HCRYPTPROV CRYPT_CreateKeyProv(void)
     return hProv;
 }
 
+#ifdef __REACTOS__
+/*
+ * CertCreateSelfSignCertificate with a CNG key (an NCRYPT_KEY_HANDLE instead of an HCRYPTPROV,
+ * as HCRYPTPROV_OR_NCRYPT_KEY_HANDLE allows). The public key comes from NCryptExportKey and the
+ * signature from NCryptSignHash (PKCS#1 v1.5). ncrypt imports crypt32, so it is loaded on use.
+ */
+typedef BOOL (WINAPI *PFN_NCRYPT_IS_KEY)(NCRYPT_KEY_HANDLE);
+typedef SECURITY_STATUS (WINAPI *PFN_NCRYPT_EXPORT)(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, LPCWSTR, NCryptBufferDesc *,
+                                                     PBYTE, DWORD, DWORD *, DWORD);
+typedef SECURITY_STATUS (WINAPI *PFN_NCRYPT_SIGN)(NCRYPT_KEY_HANDLE, VOID *, PBYTE, DWORD, PBYTE, DWORD, DWORD *, DWORD);
+typedef NTSTATUS (WINAPI *PFN_BCRYPT_HASH)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, PUCHAR, ULONG, PUCHAR, ULONG);
+
+static HMODULE cng_module(const WCHAR *name)
+{
+    HMODULE module = GetModuleHandleW(name);
+    return module ? module : LoadLibraryW(name);
+}
+
+static BOOL CRYPT_IsNCryptKey(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle)
+{
+    PFN_NCRYPT_IS_KEY is_key;
+    HMODULE ncrypt = cng_module(L"ncrypt.dll");
+
+    if (!handle || !ncrypt) return FALSE;
+    is_key = (PFN_NCRYPT_IS_KEY)GetProcAddress(ncrypt, "NCryptIsKeyHandle");
+    return is_key && is_key(handle);
+}
+
+/* The DER RSAPublicKey of a BCRYPT_RSAPUBLIC_BLOB, through the CryptoAPI public key blob */
+static BOOL CRYPT_EncodeCngRsaPublicKey(const BCRYPT_RSAKEY_BLOB *rsa, BYTE **encoded, DWORD *size)
+{
+    const BYTE *exponent = (const BYTE *)(rsa + 1), *modulus = exponent + rsa->cbPublicExp;
+    DWORD blob_size = sizeof(BLOBHEADER) + sizeof(RSAPUBKEY) + rsa->cbModulus, pubexp = 0, i;
+    BLOBHEADER *hdr;
+    RSAPUBKEY *pub;
+    BYTE *blob, *mod;
+    BOOL ret;
+
+    if (rsa->cbPublicExp > sizeof(DWORD) || !(blob = CryptMemAlloc(blob_size))) return FALSE;
+    for (i = 0; i < rsa->cbPublicExp; i++) pubexp = (pubexp << 8) | exponent[i];
+    hdr = (BLOBHEADER *)blob;
+    hdr->bType = PUBLICKEYBLOB;
+    hdr->bVersion = CUR_BLOB_VERSION;
+    hdr->reserved = 0;
+    hdr->aiKeyAlg = CALG_RSA_KEYX;
+    pub = (RSAPUBKEY *)(hdr + 1);
+    pub->magic = 0x31415352; /* RSA1 */
+    pub->bitlen = rsa->BitLength;
+    pub->pubexp = pubexp;
+    mod = (BYTE *)(pub + 1);
+    for (i = 0; i < rsa->cbModulus; i++) mod[i] = modulus[rsa->cbModulus - 1 - i];
+    ret = CryptEncodeObjectEx(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, blob, CRYPT_ENCODE_ALLOC_FLAG, NULL,
+                              encoded, size);
+    CryptMemFree(blob);
+    return ret;
+}
+
+static const WCHAR *CRYPT_CngHashForSignature(const char *oid)
+{
+    if (!strcmp(oid, szOID_RSA_SHA1RSA)) return BCRYPT_SHA1_ALGORITHM;
+    if (!strcmp(oid, szOID_RSA_SHA256RSA)) return BCRYPT_SHA256_ALGORITHM;
+    if (!strcmp(oid, szOID_RSA_SHA384RSA)) return BCRYPT_SHA384_ALGORITHM;
+    if (!strcmp(oid, szOID_RSA_SHA512RSA)) return BCRYPT_SHA512_ALGORITHM;
+    if (!strcmp(oid, szOID_RSA_MD5RSA)) return BCRYPT_MD5_ALGORITHM;
+    return NULL;
+}
+
+static BCRYPT_ALG_HANDLE CRYPT_CngHashHandle(const WCHAR *alg)
+{
+    if (!wcscmp(alg, BCRYPT_SHA1_ALGORITHM)) return BCRYPT_SHA1_ALG_HANDLE;
+    if (!wcscmp(alg, BCRYPT_SHA256_ALGORITHM)) return BCRYPT_SHA256_ALG_HANDLE;
+    if (!wcscmp(alg, BCRYPT_SHA384_ALGORITHM)) return BCRYPT_SHA384_ALG_HANDLE;
+    if (!wcscmp(alg, BCRYPT_SHA512_ALGORITHM)) return BCRYPT_SHA512_ALG_HANDLE;
+    return BCRYPT_MD5_ALG_HANDLE;
+}
+
+static PCCERT_CONTEXT CRYPT_CreateSelfSignCertificateCng(NCRYPT_KEY_HANDLE key,
+ PCERT_NAME_BLOB pSubjectIssuerBlob, DWORD dwFlags, PCRYPT_KEY_PROV_INFO pKeyProvInfo,
+ PCRYPT_ALGORITHM_IDENTIFIER pSignatureAlgorithm, PSYSTEMTIME pStartTime, PSYSTEMTIME pEndTime,
+ PCERT_EXTENSIONS pExtensions)
+{
+    static CHAR rsa_oid[] = szOID_RSA_RSA;
+    static BYTE null_params[] = { 0x05, 0x00 };
+    HMODULE ncrypt = cng_module(L"ncrypt.dll"), bcrypt = cng_module(L"bcrypt.dll");
+    PFN_NCRYPT_EXPORT export_key = ncrypt ? (PFN_NCRYPT_EXPORT)GetProcAddress(ncrypt, "NCryptExportKey") : NULL;
+    PFN_NCRYPT_SIGN sign_hash = ncrypt ? (PFN_NCRYPT_SIGN)GetProcAddress(ncrypt, "NCryptSignHash") : NULL;
+    PFN_BCRYPT_HASH hash_data = bcrypt ? (PFN_BCRYPT_HASH)GetProcAddress(bcrypt, "BCryptHash") : NULL;
+    PCCERT_CONTEXT context = NULL;
+    CERT_PUBLIC_KEY_INFO pubKey = { { 0 } };
+    BCRYPT_RSAKEY_BLOB *rsa = NULL;
+    BCRYPT_PKCS1_PADDING_INFO padding;
+    CERT_INFO info = { 0 };
+    CRYPT_DER_BLOB blob = { 0, NULL };
+    CERT_SIGNED_CONTENT_INFO signedInfo;
+    BYTE serial[16], digest[64], *encodedKey = NULL, *sig = NULL, *signedCert = NULL;
+    CRYPT_DATA_BLOB serialBlob = { sizeof(serial), serial };
+    DWORD size = 0, keySize = 0, sigSize = 0, signedSize = 0, digestSize;
+    const WCHAR *hashAlg;
+
+    if (!export_key || !sign_hash || !hash_data)
+    {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return NULL;
+    }
+    if (export_key(key, 0, BCRYPT_RSAPUBLIC_BLOB, NULL, NULL, 0, &size, 0) ||
+        !(rsa = CryptMemAlloc(size)) ||
+        export_key(key, 0, BCRYPT_RSAPUBLIC_BLOB, NULL, (BYTE *)rsa, size, &size, 0) ||
+        !CRYPT_EncodeCngRsaPublicKey(rsa, &encodedKey, &keySize))
+    {
+        SetLastError(NTE_BAD_KEY);
+        goto end;
+    }
+    pubKey.Algorithm.pszObjId = rsa_oid;
+    pubKey.Algorithm.Parameters.cbData = sizeof(null_params);
+    pubKey.Algorithm.Parameters.pbData = null_params;
+    pubKey.PublicKey.cbData = keySize;
+    pubKey.PublicKey.pbData = encodedKey;
+
+    if (!RtlGenRandom(serial, sizeof(serial))) goto end;
+    serial[sizeof(serial) - 1] &= 0x7f; /* serial is little-endian: keep it positive */
+    CRYPT_MakeCertInfo(&info, &serialBlob, pSubjectIssuerBlob, pSignatureAlgorithm, pStartTime, pEndTime,
+                       &pubKey, pExtensions);
+    if (!(hashAlg = CRYPT_CngHashForSignature(info.SignatureAlgorithm.pszObjId)))
+    {
+        SetLastError(NTE_BAD_ALGID);
+        goto end;
+    }
+    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &info, CRYPT_ENCODE_ALLOC_FLAG, NULL,
+                             &blob.pbData, &blob.cbData))
+        goto end;
+    digestSize = !wcscmp(hashAlg, BCRYPT_SHA1_ALGORITHM) ? 20 : !wcscmp(hashAlg, BCRYPT_SHA256_ALGORITHM) ? 32 :
+                 !wcscmp(hashAlg, BCRYPT_SHA384_ALGORITHM) ? 48 : !wcscmp(hashAlg, BCRYPT_SHA512_ALGORITHM) ? 64 : 16;
+    if (hash_data(CRYPT_CngHashHandle(hashAlg), NULL, 0, blob.pbData, blob.cbData, digest, digestSize))
+        goto end;
+    padding.pszAlgId = hashAlg;
+    if (sign_hash(key, &padding, digest, digestSize, NULL, 0, &sigSize, BCRYPT_PAD_PKCS1) ||
+        !(sig = CryptMemAlloc(sigSize)) ||
+        sign_hash(key, &padding, digest, digestSize, sig, sigSize, &sigSize, BCRYPT_PAD_PKCS1))
+    {
+        SetLastError(NTE_BAD_SIGNATURE);
+        goto end;
+    }
+    if (!(dwFlags & CERT_CREATE_SELFSIGN_NO_SIGN))
+    {
+        /* CNG signatures are big-endian, as the certificate wants them */
+        signedInfo.ToBeSigned = blob;
+        signedInfo.SignatureAlgorithm = info.SignatureAlgorithm;
+        signedInfo.Signature.cbData = sigSize;
+        signedInfo.Signature.pbData = sig;
+        signedInfo.Signature.cUnusedBits = 0;
+        if (CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CERT, &signedInfo, CRYPT_ENCODE_ALLOC_FLAG, NULL,
+                                &signedCert, &signedSize))
+            context = CertCreateCertificateContext(X509_ASN_ENCODING, signedCert, signedSize);
+    }
+    else
+        context = CertCreateCertificateContext(X509_ASN_ENCODING, blob.pbData, blob.cbData);
+    if (context && pKeyProvInfo && !(dwFlags & CERT_CREATE_SELFSIGN_NO_KEY_INFO))
+        CertSetCertificateContextProperty(context, CERT_KEY_PROV_INFO_PROP_ID, 0, pKeyProvInfo);
+
+end:
+    if (signedCert) LocalFree(signedCert);
+    if (blob.pbData) LocalFree(blob.pbData);
+    if (encodedKey) LocalFree(encodedKey);
+    CryptMemFree(sig);
+    CryptMemFree(rsa);
+    return context;
+}
+#endif
+
 PCCERT_CONTEXT WINAPI CertCreateSelfSignCertificate(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE hProv,
  PCERT_NAME_BLOB pSubjectIssuerBlob, DWORD dwFlags,
  PCRYPT_KEY_PROV_INFO pKeyProvInfo,
@@ -3818,6 +4026,11 @@ PCCERT_CONTEXT WINAPI CertCreateSelfSignCertificate(HCRYPTPROV_OR_NCRYPT_KEY_HAN
         return NULL;
     }
 
+#ifdef __REACTOS__
+    if (CRYPT_IsNCryptKey(hProv))
+        return CRYPT_CreateSelfSignCertificateCng(hProv, pSubjectIssuerBlob, dwFlags, pKeyProvInfo,
+                                                  pSignatureAlgorithm, pStartTime, pEndTime, pExtensions);
+#endif
     dwKeySpec = pKeyProvInfo ? pKeyProvInfo->dwKeySpec : AT_SIGNATURE;
     if (!hProv)
     {
