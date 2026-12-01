@@ -50,11 +50,43 @@ const struct reg_type_rels type_rels[] =
     {REG_MULTI_SZ,            L"REG_MULTI_SZ"},
 };
 
+/* the standard handle the next message goes to: errors go to stderr, as on Windows */
+static DWORD output_handle = STD_OUTPUT_HANDLE;
+
+static BOOL is_error_message(unsigned int id)
+{
+    switch (id)
+    {
+    case STRING_INVALID_SYNTAX:
+    case STRING_ACCESS_DENIED:
+    case STRING_KEY_NONEXIST:
+    case STRING_VALUE_NONEXIST:
+    case STRING_INVALID_KEY:
+    case STRING_NO_REMOTE:
+    case STRING_INVALID_SYSTEM_KEY:
+    case STRING_INVALID_OPTION:
+    case STRING_MISSING_NUMBER:
+    case STRING_MISSING_HEXDATA:
+    case STRING_INVALID_STRING:
+    case STRING_UNHANDLED_TYPE:
+    case STRING_UNSUPPORTED_TYPE:
+    case STRING_INVALID_CMDLINE:
+    case STRING_COPY_SRC_DEST_SAME:
+    case STRING_VALUEALL_FAILED:
+    case STRING_ESCAPE_SEQUENCE:
+    case STRING_KEY_IMPORT_FAILED:
+    case STRING_FILE_NOT_FOUND:
+        return TRUE;
+    }
+    return FALSE;
+}
+
 void output_writeconsole(const WCHAR *str, DWORD wlen)
 {
     DWORD count;
+    HANDLE handle = GetStdHandle(output_handle);
 
-    if (!WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), str, wlen, &count, NULL))
+    if (!WriteConsoleW(handle, str, wlen, &count, NULL))
     {
         DWORD len;
         char  *msgA;
@@ -66,7 +98,7 @@ void output_writeconsole(const WCHAR *str, DWORD wlen)
         msgA = malloc(len);
 
         WideCharToMultiByte(GetOEMCP(), 0, str, wlen, msgA, len, NULL, NULL);
-        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), msgA, len, &count, FALSE);
+        WriteFile(handle, msgA, len, &count, FALSE);
         free(msgA);
     }
 }
@@ -106,7 +138,9 @@ void WINAPIV output_message(unsigned int id, ...)
     LoadStringW(GetModuleHandleW(NULL), id, fmt, len);
 
     va_start(va_args, id);
+    if (is_error_message(id)) output_handle = STD_ERROR_HANDLE;
     output_formatstring(fmt, va_args);
+    output_handle = STD_OUTPUT_HANDLE;
     va_end(va_args);
 
     free(fmt);
