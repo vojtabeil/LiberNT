@@ -6373,6 +6373,20 @@ HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Controls Folder\Device\shellex\P
 HKLM,"SOFTWARE\Microsoft\Ole","EnableDCOM",0x00000000,"Y"
 HKLM,"SOFTWARE\Microsoft\Ole","EnableRemoteConnect",0x00000000,"N"
 
+; MSDTC: the Distributed Transaction Coordinator configuration that Windows always has and its
+; clients and installers read (SQL Server Setup grants its service read access to this key).
+; LiberNT has no DTC service, so every network DTC access is off, as on a default client.
+HKLM,"SOFTWARE\Microsoft\MSDTC","AllowOnlySecureRpcCalls",0x00010001,1
+HKLM,"SOFTWARE\Microsoft\MSDTC","FallbackToUnsecureRPCIfNecessary",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC","TurnOffRpcSecurity",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","NetworkDtcAccess",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","NetworkDtcAccessAdmin",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","NetworkDtcAccessClients",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","NetworkDtcAccessInbound",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","NetworkDtcAccessOutbound",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","NetworkDtcAccessTransactions",0x00010001,0
+HKLM,"SOFTWARE\Microsoft\MSDTC\Security","XaTransactions",0x00010001,0
+
 ; SvcHost services
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SvcHost",,0x00000012
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SvcHost","DcomLaunch",0x00010000,"DcomLaunch","PlugPlay"
