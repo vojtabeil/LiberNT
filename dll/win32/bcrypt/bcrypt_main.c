@@ -1451,6 +1451,12 @@ static NTSTATUS get_key_property( const struct key *key, const WCHAR *prop, UCHA
         DWORD value = is_symmetric_key (key ) ? key->s.block_size * 8 : key->a.bitlen;
         return get_dword_property( buf, size, ret_size, value );
     }
+    if (!wcscmp( prop, BCRYPT_KEY_LENGTH ))
+    {
+        /* size of this key in bits, for every key type (SQL Server asks its symmetric keys) */
+        DWORD value = is_symmetric_key( key ) ? key->s.secret_len * 8 : key->a.bitlen;
+        return get_dword_property( buf, size, ret_size, value );
+    }
 
     switch (key->alg_id)
     {
@@ -3883,7 +3889,7 @@ static NTSTATUS import_key_pair( const struct algorithm *alg, const WCHAR *type,
     {
         status = import_rsa_key( alg->id, input, input_len, &key );
     }
-    else if (!wcscmp( type, LEGACY_RSAPRIVATE_BLOB ))
+    else if (!wcscmp( type, LEGACY_RSAPRIVATE_BLOB ) || !wcscmp( type, LEGACY_RSAPUBLIC_BLOB ))
     {
         status = import_legacy_rsa_key( alg->id, input, input_len, &key );
     }
@@ -4493,22 +4499,28 @@ NTSTATUS WINAPI BCryptDeriveKeyCapi( BCRYPT_HASH_HANDLE handle, BCRYPT_ALG_HANDL
 {
     struct hash *hash = get_hash_object( handle );
     UCHAR buf[MAX_HASH_OUTPUT_BYTES * 2];
+    BOOL expand = FALSE;
 
     TRACE( "%p, %p, %p, %lu, %#lx\n", handle, halg, key, keylen, flags );
 
-    if (!key || !keylen || keylen > hash->len * 2) return STATUS_INVALID_PARAMETER;
     if (!hash) return STATUS_INVALID_HANDLE;
+    if (!key || !keylen || keylen > hash->len * 2) return STATUS_INVALID_PARAMETER;
     if (halg)
     {
-        FIXME( "algorithm handle not supported\n" );
-        return STATUS_NOT_IMPLEMENTED;
+        /* Like CryptDeriveKey: for a 3DES or AES target the key always comes from the
+         * ipad/opad expansion, unless the hash is SHA-2 and already long enough. */
+        const struct algorithm *target = get_alg_object( halg );
+        if (!target) return STATUS_INVALID_HANDLE;
+        if ((target->id == ALG_ID_3DES || target->id == ALG_ID_3DES_112 || target->id == ALG_ID_AES) &&
+            hash->alg_id != ALG_ID_SHA256 && hash->alg_id != ALG_ID_SHA384 && hash->alg_id != ALG_ID_SHA512)
+            expand = TRUE;
     }
     if (hash->flags & HASH_FLAG_FINISHED) return STATUS_INVALID_HANDLE;
     if (!(hash->flags & HASH_FLAG_REUSABLE)) hash->flags |= HASH_FLAG_FINISHED;
 
     finish_hash( hash, buf );
 
-    if (hash->len < keylen)
+    if (hash->len < keylen || expand)
     {
         UCHAR pad1[HMAC_PAD_LEN], pad2[HMAC_PAD_LEN];
         ULONG i;
