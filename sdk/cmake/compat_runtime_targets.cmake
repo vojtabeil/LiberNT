@@ -463,6 +463,7 @@ set(COMPAT_RUNTIME_MODULES
     xaudio2_9
     xinputuap
     xmllite
+    sqloledb
     xolehlp
     zipfldr)
 
