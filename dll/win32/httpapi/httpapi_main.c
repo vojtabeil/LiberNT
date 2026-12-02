@@ -22,7 +22,12 @@
 #include "wine/http.h"
 #include "winsvc.h"
 #include "winternl.h"
+#include "sddl.h"
 #include "wine/debug.h"
+
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
 #include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
@@ -118,6 +123,130 @@ static ULONG open_http_parameters(REGSAM access, HKEY *key)
                            0, NULL, 0, access, NULL, key, NULL);
 }
 
+/*
+ * URL reservations (HttpServiceConfigUrlAclInfo), kept as on Windows in the HTTP service's
+ * Parameters\UrlAclInfo key: one value per URL prefix, the security descriptor as SDDL.
+ * Reporting Services and netsh http reserve their URLs this way.
+ */
+static ULONG open_urlacl(REGSAM access, HKEY *key)
+{
+    return RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\UrlAclInfo",
+                           0, NULL, 0, access, NULL, key, NULL);
+}
+
+static ULONG urlacl_set(const HTTP_SERVICE_CONFIG_URLACL_SET *set, ULONG length)
+{
+    PSECURITY_DESCRIPTOR sd;
+    HKEY key;
+    ULONG ret;
+
+    if (!set)
+        return ERROR_NOACCESS;
+    if (length < sizeof(*set))
+        return ERROR_INSUFFICIENT_BUFFER;
+    if (!set->KeyDesc.pUrlPrefix || !set->ParamDesc.pStringSecurityDescriptor)
+        return ERROR_INVALID_PARAMETER;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(set->ParamDesc.pStringSecurityDescriptor,
+                                                              SDDL_REVISION_1, &sd, NULL))
+        return ERROR_INVALID_PARAMETER;
+    LocalFree(sd);
+    if ((ret = open_urlacl(KEY_QUERY_VALUE | KEY_SET_VALUE, &key)))
+        return ret;
+    if (!RegQueryValueExW(key, set->KeyDesc.pUrlPrefix, NULL, NULL, NULL, NULL))
+        ret = ERROR_ALREADY_EXISTS;
+    else
+        ret = RegSetValueExW(key, set->KeyDesc.pUrlPrefix, 0, REG_SZ,
+                             (const BYTE *)set->ParamDesc.pStringSecurityDescriptor,
+                             (lstrlenW(set->ParamDesc.pStringSecurityDescriptor) + 1) * sizeof(WCHAR));
+    RegCloseKey(key);
+    return ret;
+}
+
+static ULONG urlacl_delete(const HTTP_SERVICE_CONFIG_URLACL_SET *set, ULONG length)
+{
+    HKEY key;
+    ULONG ret;
+
+    if (!set)
+        return ERROR_NOACCESS;
+    if (length < sizeof(set->KeyDesc))
+        return ERROR_INSUFFICIENT_BUFFER;
+    if (!set->KeyDesc.pUrlPrefix)
+        return ERROR_INVALID_PARAMETER;
+    if ((ret = open_urlacl(KEY_SET_VALUE, &key)))
+        return ret;
+    ret = RegDeleteValueW(key, set->KeyDesc.pUrlPrefix);
+    RegCloseKey(key);
+    return ret == ERROR_FILE_NOT_FOUND ? ERROR_FILE_NOT_FOUND : ret;
+}
+
+static ULONG urlacl_query(const HTTP_SERVICE_CONFIG_URLACL_QUERY *query, ULONG query_len,
+                          void *buffer, ULONG buffer_len, ULONG *data_len)
+{
+    WCHAR url[2048], *sddl = NULL;
+    DWORD url_len = ARRAY_SIZE(url), sddl_size = 0, type;
+    HTTP_SERVICE_CONFIG_URLACL_SET *out = buffer;
+    ULONG needed, ret;
+    HKEY key;
+
+    if (data_len)
+        *data_len = 0;
+    if (!query || query_len < sizeof(*query))
+        return ERROR_INVALID_PARAMETER;
+    if ((ret = open_urlacl(KEY_QUERY_VALUE, &key)))
+        return ret;
+    if (query->QueryDesc == HttpServiceConfigQueryExact)
+    {
+        if (!query->KeyDesc.pUrlPrefix || lstrlenW(query->KeyDesc.pUrlPrefix) >= ARRAY_SIZE(url))
+            ret = ERROR_INVALID_PARAMETER;
+        else
+        {
+            lstrcpyW(url, query->KeyDesc.pUrlPrefix);
+            ret = RegQueryValueExW(key, url, NULL, &type, NULL, &sddl_size);
+        }
+    }
+    else if (query->QueryDesc == HttpServiceConfigQueryNext)
+    {
+        ret = RegEnumValueW(key, query->dwToken, url, &url_len, NULL, &type, NULL, &sddl_size);
+        if (ret == ERROR_NO_MORE_ITEMS)
+            ret = ERROR_NO_MORE_ITEMS;
+    }
+    else
+        ret = ERROR_INVALID_PARAMETER;
+    if (!ret && type != REG_SZ)
+        ret = ERROR_FILE_NOT_FOUND;
+    if (!ret && !(sddl = HeapAlloc(GetProcessHeap(), 0, sddl_size + sizeof(WCHAR))))
+        ret = ERROR_NOT_ENOUGH_MEMORY;
+    if (!ret)
+    {
+        ret = RegQueryValueExW(key, url, NULL, NULL, (BYTE *)sddl, &sddl_size);
+        sddl[sddl_size / sizeof(WCHAR)] = 0;
+    }
+    RegCloseKey(key);
+    if (ret)
+    {
+        HeapFree(GetProcessHeap(), 0, sddl);
+        return ret;
+    }
+
+    needed = sizeof(*out) + (lstrlenW(url) + 1) * sizeof(WCHAR) + (lstrlenW(sddl) + 1) * sizeof(WCHAR);
+    if (data_len)
+        *data_len = needed;
+    if (!buffer || buffer_len < needed)
+        ret = ERROR_INSUFFICIENT_BUFFER;
+    else
+    {
+        WCHAR *p = (WCHAR *)(out + 1);
+        out->KeyDesc.pUrlPrefix = p;
+        lstrcpyW(p, url);
+        p += lstrlenW(url) + 1;
+        out->ParamDesc.pStringSecurityDescriptor = p;
+        lstrcpyW(p, sddl);
+    }
+    HeapFree(GetProcessHeap(), 0, sddl);
+    return ret;
+}
+
 /***********************************************************************
  *        HttpDeleteServiceConfiguration     (HTTPAPI.@)
  *
@@ -145,6 +274,8 @@ ULONG WINAPI HttpDeleteServiceConfiguration( HANDLE handle, HTTP_SERVICE_CONFIG_
     TRACE("handle %p, type %d, config %p, length %lu, overlapped %p.\n",
           handle, type, config, length, overlapped);
 
+    if (type == HttpServiceConfigUrlAclInfo && !handle && !overlapped)
+        return urlacl_delete(config, length);
     if (type != HttpServiceConfigTimeout)
     {
         FIXME("Unhandled configuration type %d.\n", type);
@@ -197,6 +328,18 @@ ULONG WINAPI HttpQueryServiceConfiguration( HANDLE handle, HTTP_SERVICE_CONFIG_I
     TRACE("handle %p, type %d, query %p, query_len %lu, buffer %p, buffer_len %lu, data_len %p, overlapped %p.\n",
           handle, type, query, query_len, buffer, buffer_len, data_len, overlapped);
 
+    if (type == HttpServiceConfigUrlAclInfo && !handle && !overlapped)
+        return urlacl_query(query, query_len, buffer, buffer_len, data_len);
+    if ((type == HttpServiceConfigSSLCertInfo || type == HttpServiceConfigSslSniCertInfo) && !handle && !overlapped)
+    {
+        /* No certificate bindings are kept: an exact query finds none, an enumeration ends at once */
+        const HTTP_SERVICE_CONFIG_SSL_QUERY *ssl = query;
+        if (data_len)
+            *data_len = 0;
+        if (!ssl || query_len < sizeof(*ssl))
+            return ERROR_INVALID_PARAMETER;
+        return ssl->QueryDesc == HttpServiceConfigQueryNext ? ERROR_NO_MORE_ITEMS : ERROR_FILE_NOT_FOUND;
+    }
     if (type != HttpServiceConfigTimeout)
     {
         FIXME("Unhandled configuration type %d.\n", type);
@@ -257,6 +400,8 @@ ULONG WINAPI HttpSetServiceConfiguration( HANDLE handle, HTTP_SERVICE_CONFIG_ID 
     TRACE("handle %p, type %d, config %p, length %lu, overlapped %p.\n",
           handle, type, config, length, overlapped);
 
+    if (type == HttpServiceConfigUrlAclInfo && !handle && !overlapped)
+        return urlacl_set(config, length);
     if (type != HttpServiceConfigTimeout)
     {
         FIXME("Unhandled configuration type %d.\n", type);
