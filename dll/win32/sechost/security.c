@@ -449,6 +449,34 @@ static BOOL print_acl(ACL *pacl, WCHAR **pwptr, ULONG *plen, SECURITY_DESCRIPTOR
     if (pacl == NULL)
         return TRUE;
 
+#ifdef __REACTOS__
+    /* Windows prints an ACL whatever its revision: .NET's RawAcl(0, n), which SQL Server Reporting
+       Services setup uses for its URL reservations, makes ACLs of revision 0. Only the layout is
+       checked: every ACE lies within the ACL. */
+    {
+        const BYTE *end = (const BYTE *)pacl + pacl->AclSize;
+        const ACE_HEADER *ace = (const ACE_HEADER *)(pacl + 1);
+
+        if (pacl->AclSize < sizeof(ACL))
+        {
+            SetLastError(ERROR_INVALID_ACL);
+            return FALSE;
+        }
+        count = pacl->AceCount;
+        for (i = 0; i < count; i++)
+        {
+            if ((const BYTE *)ace + sizeof(*ace) > end || ace->AceSize < sizeof(*ace) ||
+                (const BYTE *)ace + ace->AceSize > end)
+            {
+                SetLastError(ERROR_INVALID_ACL);
+                return FALSE;
+            }
+            if (!print_ace((void *)ace, pwptr, plen))
+                return FALSE;
+            ace = (const ACE_HEADER *)((const BYTE *)ace + ace->AceSize);
+        }
+    }
+#else
     if (!IsValidAcl(pacl))
         return FALSE;
 
@@ -461,6 +489,7 @@ static BOOL print_acl(ACL *pacl, WCHAR **pwptr, ULONG *plen, SECURITY_DESCRIPTOR
         if (!print_ace(ace, pwptr, plen))
             return FALSE;
     }
+#endif
 
     return TRUE;
 }
