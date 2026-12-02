@@ -2886,6 +2886,118 @@ ScmIsDeferredDuringSetup(
 }
 
 
+/*
+ * Whether a service should wait for its dependencies before it is started at boot: one of them is
+ * still starting, or is itself an automatic service that has not been started yet.
+ */
+static
+BOOL
+ScmAutoStartDependenciesPending(
+    _In_ PSERVICE Service)
+{
+    PSERVICE Dependency;
+    LPWSTR lpServices = NULL;
+    LPWSTR lpName;
+    HKEY hServiceKey;
+    BOOL bPending = FALSE;
+
+    if (ScmOpenServiceKey(Service->lpServiceName, KEY_READ, &hServiceKey) != ERROR_SUCCESS)
+        return FALSE;
+    ScmReadString(hServiceKey, L"DependOnService", &lpServices);
+    RegCloseKey(hServiceKey);
+    if (lpServices == NULL)
+        return FALSE;
+
+    for (lpName = lpServices; *lpName != UNICODE_NULL; lpName += wcslen(lpName) + 1)
+    {
+        Dependency = ScmGetServiceEntryByName(lpName);
+        if (Dependency == NULL || Dependency == Service)
+            continue;
+        if (Dependency->Status.dwCurrentState == SERVICE_START_PENDING ||
+            (Dependency->Status.dwCurrentState == SERVICE_STOPPED &&
+             Dependency->dwStartType == SERVICE_AUTO_START &&
+             Dependency->ServiceVisited == FALSE))
+        {
+            bPending = TRUE;
+            break;
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, lpServices);
+    return bPending;
+}
+
+
+/*
+ * Start the automatic services of one kind (InGroup: members of a group that does not exist;
+ * otherwise: members of no group). As on Windows, a service whose dependencies are still starting
+ * does not hold up the others: it is passed over and started once they have started, so the
+ * services it needs (SQL Server, for one) are not starved while it waits.
+ */
+static
+VOID
+ScmAutoStartUngroupedServices(
+    _In_ BOOL InGroup)
+{
+    PLIST_ENTRY ServiceEntry;
+    PSERVICE CurrentService;
+    BOOL bDeferred, bStarted, bForce = FALSE;
+    ULONGLONG Deadline = 0;
+    ULONGLONG Now;
+
+    for (;;)
+    {
+        bDeferred = FALSE;
+        bStarted = FALSE;
+
+        ServiceEntry = ServiceListHead.Flink;
+        while (ServiceEntry != &ServiceListHead)
+        {
+            CurrentService = CONTAINING_RECORD(ServiceEntry, SERVICE, ServiceListEntry);
+            ServiceEntry = ServiceEntry->Flink;
+
+            if (((CurrentService->lpGroup != NULL) != InGroup) ||
+                (CurrentService->dwStartType != SERVICE_AUTO_START) ||
+                (CurrentService->ServiceVisited != FALSE))
+                continue;
+
+            if (!bForce && ScmAutoStartDependenciesPending(CurrentService))
+            {
+                bDeferred = TRUE;
+                continue;
+            }
+
+            CurrentService->ServiceVisited = TRUE;
+            ScmLoadService(CurrentService, 0, NULL);
+            bStarted = TRUE;
+        }
+
+        if (!bDeferred)
+            break;
+        if (bStarted)
+        {
+            Deadline = 0;
+            continue;
+        }
+
+        /* Every service left waits for one that is starting: wait for changes, at most the pipe timeout in all */
+        Now = GetTickCount64();
+        if (Deadline == 0)
+            Deadline = Now + PipeTimeout;
+        if (Now >= Deadline)
+        {
+            /* Not started in time: start the rest, each waiting for its dependencies as before */
+            DPRINT1("Automatic services still wait for their dependencies after %lu ms\n", PipeTimeout);
+            bForce = TRUE;
+            continue;
+        }
+        EnterCriticalSection(&ScmStatusChangeLock);
+        SleepConditionVariableCS(&ScmStatusChanged, &ScmStatusChangeLock, (DWORD)(Deadline - Now));
+        LeaveCriticalSection(&ScmStatusChangeLock);
+    }
+}
+
+
 VOID
 ScmAutoStartServices(VOID)
 {
@@ -2998,38 +3110,10 @@ ScmAutoStartServices(VOID)
     }
 
     /* Start all services which are members of any non-existing group */
-    ServiceEntry = ServiceListHead.Flink;
-    while (ServiceEntry != &ServiceListHead)
-    {
-        CurrentService = CONTAINING_RECORD(ServiceEntry, SERVICE, ServiceListEntry);
-
-        if ((CurrentService->lpGroup != NULL) &&
-            (CurrentService->dwStartType == SERVICE_AUTO_START) &&
-            (CurrentService->ServiceVisited == FALSE))
-        {
-            CurrentService->ServiceVisited = TRUE;
-            ScmLoadService(CurrentService, 0, NULL);
-        }
-
-        ServiceEntry = ServiceEntry->Flink;
-    }
+    ScmAutoStartUngroupedServices(TRUE);
 
     /* Start all services which are not a member of any group */
-    ServiceEntry = ServiceListHead.Flink;
-    while (ServiceEntry != &ServiceListHead)
-    {
-        CurrentService = CONTAINING_RECORD(ServiceEntry, SERVICE, ServiceListEntry);
-
-        if ((CurrentService->lpGroup == NULL) &&
-            (CurrentService->dwStartType == SERVICE_AUTO_START) &&
-            (CurrentService->ServiceVisited == FALSE))
-        {
-            CurrentService->ServiceVisited = TRUE;
-            ScmLoadService(CurrentService, 0, NULL);
-        }
-
-        ServiceEntry = ServiceEntry->Flink;
-    }
+    ScmAutoStartUngroupedServices(FALSE);
 
     /* Clear 'ServiceVisited' flag again */
     ServiceEntry = ServiceListHead.Flink;
