@@ -111,6 +111,7 @@ set(WOW64_I386_EXECUTABLES
     runonce
     sc
     schtasks
+    powercfg_cmd
     sdbinst
     secedit
     shutdown
