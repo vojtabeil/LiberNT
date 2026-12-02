@@ -109,6 +109,9 @@ static void MSI_CloseSummaryInfo( MSIOBJECTHDR *arg )
 
     for( i = 0; i < MSI_MAX_PROPS; i++ )
         free_prop( &si->property[i] );
+#ifdef __REACTOS__
+    if (si->storage)
+#endif
     IStorage_Release( si->storage );
 }
 
@@ -674,6 +677,17 @@ UINT WINAPI MsiGetSummaryInformationW( MSIHANDLE hDatabase, const WCHAR *szDatab
             ret = ERROR_SUCCESS;
     }
 
+#ifdef __REACTOS__
+    /* A summary opened read-only by path has everything it needs in memory and can never be
+     * persisted. Windows lets the file go at once - installers read a patch's targets and then
+     * delete or replace the file while the handle (or a script's COM object) is still alive - so
+     * do not keep the storage, and with it the file, open for the lifetime of the handle */
+    if (ret == ERROR_SUCCESS && !uiUpdateCount && szDatabase && szDatabase[0])
+    {
+        IStorage_Release( si->storage );
+        si->storage = NULL;
+    }
+#endif
     if (ret == ERROR_SUCCESS)
     {
         *pHandle = alloc_msihandle( &si->hdr );
@@ -1096,6 +1110,10 @@ UINT msi_suminfo_persist( MSISUMMARYINFO *si )
     DWORD grfMode;
     HRESULT r;
 
+#ifdef __REACTOS__
+    if (!si->storage)
+        return ERROR_FUNCTION_FAILED;
+#endif
     grfMode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
     r = IStorage_CreateStream( si->storage, L"\5SummaryInformation", grfMode, 0, 0, &stm );
     if( SUCCEEDED(r) )
