@@ -1191,6 +1191,54 @@ GetPreinstallUserName(
     return UserName[0] != UNICODE_NULL;
 }
 
+/*
+ * The machine ID Windows setup writes for its usage-data client, a braced GUID in
+ * SOFTWARE\Microsoft\SQMClient, in the 64-bit and 32-bit registry views. Installers
+ * read it, such as the setup of SQL Server Reporting Services, which fails without it.
+ */
+static VOID
+CreateSqmMachineId(VOID)
+{
+    static const REGSAM Views[] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+    WCHAR MachineId[40];
+    RPC_WSTR UuidString;
+    UUID Uuid;
+    HKEY hKey;
+    LONG Error;
+    ULONG i;
+
+    if (UuidCreate(&Uuid) != RPC_S_OK || UuidToStringW(&Uuid, &UuidString) != RPC_S_OK)
+        return;
+    StringCchPrintfW(MachineId, ARRAYSIZE(MachineId), L"{%s}", (PCWSTR)UuidString);
+    RpcStringFreeW(&UuidString);
+    CharUpperW(MachineId);
+
+    for (i = 0; i < ARRAYSIZE(Views); i++)
+    {
+        Error = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                                L"SOFTWARE\\Microsoft\\SQMClient",
+                                0,
+                                NULL,
+                                0,
+                                KEY_QUERY_VALUE | KEY_SET_VALUE | Views[i],
+                                NULL,
+                                &hKey,
+                                NULL);
+        if (Error != ERROR_SUCCESS)
+            continue;
+        if (RegQueryValueExW(hKey, L"MachineId", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND)
+            Error = RegSetValueExW(hKey,
+                                   L"MachineId",
+                                   0,
+                                   REG_SZ,
+                                   (PBYTE)MachineId,
+                                   (DWORD)((wcslen(MachineId) + 1) * sizeof(WCHAR)));
+        if (Error != ERROR_SUCCESS)
+            DPRINT1("Cannot create the SQM machine ID (error %ld)\n", Error);
+        RegCloseKey(hKey);
+    }
+}
+
 VOID
 CreateMachineGuid(VOID)
 {
@@ -1231,6 +1279,8 @@ CreateMachineGuid(VOID)
         DPRINT1("Cannot create the machine GUID (error %ld)\n", Error);
 
     RegCloseKey(hKey);
+
+    CreateSqmMachineId();
 }
 
 #define SYSTEM_ID_SEED_BYTES 32
