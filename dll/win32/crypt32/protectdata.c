@@ -41,6 +41,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "wincrypt.h"
 #include "wine/debug.h"
 
@@ -500,7 +501,8 @@ BOOL valid_protect_data(const struct protect_data_t *pInfo)
         ERR("count0 != 0x0001 !\n");
         status=FALSE;
     }
-    if (pInfo->null0 != 0x0000)
+    /* null0 is where Windows keeps the flags of the blob: CRYPTPROTECT_LOCAL_MACHINE */
+    if (pInfo->null0 & ~CRYPTPROTECT_LOCAL_MACHINE)
     {
         ERR("null0 != 0x0000 !\n");
         status=FALSE;
@@ -701,9 +703,37 @@ BOOL hash_matches_blob(HCRYPTHASH hHash, const DATA_BLOB *two)
 }
 
 /* create an encryption key from a given salt and optional entropy */
+#ifdef __REACTOS__
+/* The machine a CRYPTPROTECT_LOCAL_MACHINE blob belongs to: its MachineGuid, which setup creates */
+static char *get_machine_identity(DWORD *len)
+{
+    HKEY key;
+    DWORD type, size = 0;
+    char *id = NULL;
+
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0,
+                      KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key))
+        return NULL;
+    if (!RegQueryValueExA(key, "MachineGuid", NULL, &type, NULL, &size) && type == REG_SZ && size &&
+        (id = CryptMemAlloc(size)) &&
+        RegQueryValueExA(key, "MachineGuid", NULL, &type, (BYTE *)id, &size))
+    {
+        CryptMemFree(id);
+        id = NULL;
+    }
+    RegCloseKey(key);
+    *len = size;
+    return id;
+}
+#endif
+
 static
 BOOL load_encryption_key(HCRYPTPROV hProv, DWORD key_len, const DATA_BLOB *salt,
-                         const DATA_BLOB *pOptionalEntropy, HCRYPTKEY *phKey)
+                         const DATA_BLOB *pOptionalEntropy,
+#ifdef __REACTOS__
+                         BOOL machine,
+#endif
+                         HCRYPTKEY *phKey)
 {
     BOOL rc = TRUE;
     HCRYPTHASH hSaltHash;
@@ -722,6 +752,13 @@ BOOL load_encryption_key(HCRYPTPROV hProv, DWORD key_len, const DATA_BLOB *salt,
     /* This should be the "logon credentials" instead of username */
     dwError=GetLastError();
     dwUsernameLen = 0;
+#ifdef __REACTOS__
+    /* CRYPTPROTECT_LOCAL_MACHINE: any user of this machine can decrypt, so the key is the
+       machine's, not the user's */
+    if (machine)
+        szUsername = get_machine_identity(&dwUsernameLen);
+    else
+#endif
     if (!GetUserNameA(NULL, &dwUsernameLen) &&
         GetLastError() == ERROR_INSUFFICIENT_BUFFER && dwUsernameLen &&
         (szUsername = CryptMemAlloc(dwUsernameLen)))
@@ -867,8 +904,17 @@ BOOL WINAPI CryptProtectData(DATA_BLOB* pDataIn,
         goto free_context;
     }
 
+#ifdef __REACTOS__
+    /* record the scope where Windows does, in the flags of the blob */
+    protect_data.null0 = dwFlags & CRYPTPROTECT_LOCAL_MACHINE;
+#endif
+
     /* load key */
-    if (!load_encryption_key(hProv,protect_data.cipher_key_len,&protect_data.salt,pOptionalEntropy,&hKey))
+    if (!load_encryption_key(hProv,protect_data.cipher_key_len,&protect_data.salt,pOptionalEntropy,
+#ifdef __REACTOS__
+                             protect_data.null0 != 0,
+#endif
+                             &hKey))
     {
         goto free_protect_data;
     }
@@ -1047,7 +1093,11 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
     }
 
     /* load key */
-    if (!load_encryption_key(hProv,protect_data.cipher_key_len,&protect_data.salt,pOptionalEntropy,&hKey))
+    if (!load_encryption_key(hProv,protect_data.cipher_key_len,&protect_data.salt,pOptionalEntropy,
+#ifdef __REACTOS__
+                             (protect_data.null0 & CRYPTPROTECT_LOCAL_MACHINE) != 0,
+#endif
+                             &hKey))
     {
         goto free_context;
     }
