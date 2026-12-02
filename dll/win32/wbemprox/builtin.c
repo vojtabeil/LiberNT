@@ -598,6 +598,23 @@ static const struct column col_qualifier[] =
     { L"StringValue",  CIM_STRING },
     { L"BoolValue",    CIM_BOOLEAN },
 };
+static const struct column col_product[] =
+{
+    { L"Caption",           CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Description",       CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"IdentifyingNumber", CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"InstallDate",       CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"InstallLocation",   CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"InstallSource",     CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"InstallState",      CIM_SINT16 },
+    { L"Language",          CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"LocalPackage",      CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Name",              CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"PackageCode",       CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"PackageName",       CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Vendor",            CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"Version",           CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+};
 static const struct column col_quickfixengineering[] =
 {
     { L"Caption",  CIM_STRING },
@@ -629,6 +646,7 @@ static const struct column col_service[] =
     { L"State",         CIM_STRING },
     { L"SystemName",    CIM_STRING|COL_FLAG_DYNAMIC },
     /* methods */
+    { L"Change",        CIM_FLAG_ARRAY|COL_FLAG_METHOD },
     { L"PauseService",  CIM_FLAG_ARRAY|COL_FLAG_METHOD },
     { L"ResumeService", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
     { L"StartService",  CIM_FLAG_ARRAY|COL_FLAG_METHOD },
@@ -1406,6 +1424,23 @@ struct record_qualifier
     const WCHAR *strvalue;
     int          boolvalue;
 };
+struct record_product
+{
+    const WCHAR *caption;
+    const WCHAR *description;
+    const WCHAR *identifyingnumber;
+    const WCHAR *installdate;
+    const WCHAR *installlocation;
+    const WCHAR *installsource;
+    INT16        installstate;
+    const WCHAR *language;
+    const WCHAR *localpackage;
+    const WCHAR *name;
+    const WCHAR *packagecode;
+    const WCHAR *packagename;
+    const WCHAR *vendor;
+    const WCHAR *version;
+};
 struct record_quickfixengineering
 {
     const WCHAR *caption;
@@ -1437,6 +1472,7 @@ struct record_service
     const WCHAR *state;
     const WCHAR *systemname;
     /* methods */
+    class_method *change;
     class_method *pause_service;
     class_method *resume_service;
     class_method *start_service;
@@ -1789,6 +1825,18 @@ static const struct record_param data_param[] =
     { L"Win32_Process", L"GetOwner", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Process", L"GetOwner", -1, L"User", CIM_STRING },
     { L"Win32_Process", L"GetOwner", -1, L"Domain", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"DisplayName", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"PathName", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"ServiceType", CIM_UINT8 },
+    { L"Win32_Service", L"Change", 1, L"ErrorControl", CIM_UINT8 },
+    { L"Win32_Service", L"Change", 1, L"StartMode", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"DesktopInteract", CIM_BOOLEAN },
+    { L"Win32_Service", L"Change", 1, L"StartName", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"StartPassword", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"LoadOrderGroup", CIM_STRING },
+    { L"Win32_Service", L"Change", 1, L"LoadOrderGroupDependencies", CIM_STRING|CIM_FLAG_ARRAY },
+    { L"Win32_Service", L"Change", 1, L"ServiceDependencies", CIM_STRING|CIM_FLAG_ARRAY },
+    { L"Win32_Service", L"Change", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"PauseService", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"ResumeService", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"StartService", -1, L"ReturnValue", CIM_UINT32 },
@@ -1806,7 +1854,18 @@ static const struct record_physicalmedia data_physicalmedia[] =
 static const struct record_qualifier data_qualifier[] =
 {
     { L"__WIN32_PROCESS_GETOWNER_OUT", L"User", CIM_SINT32, FLAVOR_ID, L"ID", 0 },
-    { L"__WIN32_PROCESS_GETOWNER_OUT", L"Domain", CIM_SINT32, FLAVOR_ID, L"ID", 1 }
+    { L"__WIN32_PROCESS_GETOWNER_OUT", L"Domain", CIM_SINT32, FLAVOR_ID, L"ID", 1 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"DisplayName", CIM_SINT32, FLAVOR_ID, L"ID", 0 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"PathName", CIM_SINT32, FLAVOR_ID, L"ID", 1 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"ServiceType", CIM_SINT32, FLAVOR_ID, L"ID", 2 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"ErrorControl", CIM_SINT32, FLAVOR_ID, L"ID", 3 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"StartMode", CIM_SINT32, FLAVOR_ID, L"ID", 4 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"DesktopInteract", CIM_SINT32, FLAVOR_ID, L"ID", 5 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"StartName", CIM_SINT32, FLAVOR_ID, L"ID", 6 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"StartPassword", CIM_SINT32, FLAVOR_ID, L"ID", 7 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"LoadOrderGroup", CIM_SINT32, FLAVOR_ID, L"ID", 8 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"LoadOrderGroupDependencies", CIM_SINT32, FLAVOR_ID, L"ID", 9 },
+    { L"__WIN32_SERVICE_CHANGE_IN", L"ServiceDependencies", CIM_SINT32, FLAVOR_ID, L"ID", 10 }
 };
 
 static const struct record_quickfixengineering data_quickfixengineering[] =
@@ -6762,6 +6821,88 @@ done:
     return config;
 }
 
+/* Win32_Product: the products Windows Installer has installed, read through msi.dll as the
+   Windows provider does. Installers ask it for the version of a product (SQL Server Reporting
+   Services setup does, for its log header). */
+typedef UINT (WINAPI *MSIENUMPRODUCTSW)( DWORD, WCHAR * );
+typedef UINT (WINAPI *MSIGETPRODUCTINFOW)( const WCHAR *, const WCHAR *, WCHAR *, DWORD * );
+typedef INT  (WINAPI *MSIQUERYPRODUCTSTATEW)( const WCHAR * );
+
+static WCHAR *get_product_info( MSIGETPRODUCTINFOW get_info, const WCHAR *product, const WCHAR *property )
+{
+    DWORD len = 0;
+    WCHAR *ret;
+
+    if (get_info( product, property, NULL, &len ) != ERROR_SUCCESS) return NULL;
+    if (!(ret = malloc( ++len * sizeof(WCHAR) ))) return NULL;
+    if (get_info( product, property, ret, &len ) != ERROR_SUCCESS)
+    {
+        free( ret );
+        return NULL;
+    }
+    return ret;
+}
+
+static enum fill_status fill_product( struct table *table, const struct expr *cond )
+{
+    struct record_product *rec;
+    MSIENUMPRODUCTSW enum_products;
+    MSIGETPRODUCTINFOW get_info;
+    MSIQUERYPRODUCTSTATEW query_state;
+    WCHAR product[39];
+    enum fill_status status = FILL_STATUS_UNFILTERED;
+    UINT index, row = 0, offset = 0, count = 0;
+    HMODULE msi;
+
+    if (!(msi = LoadLibraryW( L"msi.dll" ))) return FILL_STATUS_FAILED;
+    enum_products = (MSIENUMPRODUCTSW)GetProcAddress( msi, "MsiEnumProductsW" );
+    get_info = (MSIGETPRODUCTINFOW)GetProcAddress( msi, "MsiGetProductInfoW" );
+    query_state = (MSIQUERYPRODUCTSTATEW)GetProcAddress( msi, "MsiQueryProductStateW" );
+    if (!enum_products || !get_info || !query_state)
+    {
+        FreeLibrary( msi );
+        return FILL_STATUS_FAILED;
+    }
+
+    while (enum_products( count, product ) == ERROR_SUCCESS) count++;
+    if (!resize_table( table, count, sizeof(*rec) ))
+    {
+        FreeLibrary( msi );
+        return FILL_STATUS_FAILED;
+    }
+
+    for (index = 0; index < count && enum_products( index, product ) == ERROR_SUCCESS; index++)
+    {
+        rec = (struct record_product *)(table->data + offset);
+        rec->name              = get_product_info( get_info, product, L"ProductName" );
+        rec->caption           = rec->name ? wcsdup( rec->name ) : NULL;
+        rec->description       = rec->name ? wcsdup( rec->name ) : NULL;
+        rec->identifyingnumber = wcsdup( product );
+        rec->installdate       = get_product_info( get_info, product, L"InstallDate" );
+        rec->installlocation   = get_product_info( get_info, product, L"InstallLocation" );
+        rec->installsource     = get_product_info( get_info, product, L"InstallSource" );
+        rec->installstate      = (INT16)query_state( product );
+        rec->language          = get_product_info( get_info, product, L"Language" );
+        rec->localpackage      = get_product_info( get_info, product, L"LocalPackage" );
+        rec->packagecode       = get_product_info( get_info, product, L"PackageCode" );
+        rec->packagename       = get_product_info( get_info, product, L"PackageName" );
+        rec->vendor            = get_product_info( get_info, product, L"Publisher" );
+        rec->version           = get_product_info( get_info, product, L"VersionString" );
+        if (!match_row( table, row, cond, &status ))
+        {
+            free_row_values( table, row );
+            continue;
+        }
+        offset += sizeof(*rec);
+        row++;
+    }
+
+    TRACE("created %u rows\n", row);
+    table->num_rows = row;
+    FreeLibrary( msi );
+    return status;
+}
+
 static enum fill_status fill_service( struct table *table, const struct expr *cond )
 {
     struct record_service *rec;
@@ -6817,6 +6958,7 @@ static enum fill_status fill_service( struct table *table, const struct expr *co
         rec->startmode      = get_service_startmode( config->dwStartType );
         rec->state          = get_service_state( status->dwCurrentState );
         rec->systemname     = wcsdup( sysnameW );
+        rec->change         = service_change;
         rec->pause_service  = service_pause_service;
         rec->resume_service = service_resume_service;
         rec->start_service  = service_start_service;
@@ -8034,6 +8176,7 @@ static struct table cimv2_builtin_classes[] =
     { L"Win32_Printer", C(col_printer), 0, 0, NULL, fill_printer },
     { L"Win32_Process", C(col_process), 0, 0, NULL, fill_process },
     { L"Win32_Processor", C(col_processor), 0, 0, NULL, fill_processor },
+    { L"Win32_Product", C(col_product), 0, 0, NULL, fill_product },
     { L"Win32_QuickFixEngineering", C(col_quickfixengineering), D(data_quickfixengineering) },
     { L"Win32_SID", C(col_sid), 0, 0, NULL, fill_sid },
     { L"Win32_Service", C(col_service), 0, 0, NULL, fill_service },
