@@ -6020,8 +6020,37 @@ static enum fill_status fill_printer( struct table *table, const struct expr *co
 
 static WCHAR *get_cmdline( DWORD process_id )
 {
+    UNICODE_STRING *str;
+    HANDLE process;
+    NTSTATUS status;
+    ULONG size = 512, needed = 0;
+    WCHAR *ret = NULL;
+
     if (process_id == GetCurrentProcessId()) return wcsdup( GetCommandLineW() );
-    return NULL; /* FIXME handle different process case */
+
+    /* Another process: its command line as the kernel keeps it, which needs no more
+     * than the query right that Windows asks for here (ProcessCommandLineInformation) */
+    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id ))) return NULL;
+    for (;;)
+    {
+        if (!(str = malloc( size ))) break;
+        status = NtQueryInformationProcess( process, 60 /* ProcessCommandLineInformation */, str, size, &needed );
+        if (status == STATUS_INFO_LENGTH_MISMATCH && needed > size)
+        {
+            free( str );
+            size = needed;
+            continue;
+        }
+        if (!status && (ret = malloc( str->Length + sizeof(WCHAR) )))
+        {
+            memcpy( ret, str->Buffer, str->Length );
+            ret[str->Length / sizeof(WCHAR)] = 0;
+        }
+        free( str );
+        break;
+    }
+    CloseHandle( process );
+    return ret;
 }
 
 static WCHAR *get_executablepath( DWORD process_id )
