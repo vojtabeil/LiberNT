@@ -887,6 +887,300 @@ WmiDecoupledEventProviderCreate(void **Object, REFIID Iid)
     return WmiRegistrarCreate(Object, Iid, TRUE);
 }
 
+/*
+ * In-process COM providers: a __Win32Provider whose CLSID names a COM server and that is not
+ * registered as decoupled is loaded into the process that asks, initialized once with
+ * IWbemProviderInit, and called through IWbemServices. Windows hosts these in WmiPrvSE and calls
+ * them through COM with the client as the caller; here the caller is this process itself, so the
+ * calls carry a call context whose client is this process: a provider that impersonates its
+ * client (CoImpersonateClient) impersonates the process's own token.
+ */
+
+typedef struct _WMI_COM_PROVIDER
+{
+    struct _WMI_COM_PROVIDER *Next;
+    WCHAR *Key;
+    IWbemServices *Provider;
+    IWbemContext *Context;
+} WMI_COM_PROVIDER;
+
+static WMI_COM_PROVIDER *WmiComProviders;
+static SRWLOCK WmiComProvidersLock = SRWLOCK_INIT;
+
+typedef struct _WMI_SELF_SECURITY
+{
+    IServerSecurity IServerSecurity_iface;
+    BOOL Impersonating;
+} WMI_SELF_SECURITY;
+
+static inline WMI_SELF_SECURITY *
+WmiSelfSecurityFromIface(IServerSecurity *Iface)
+{
+    return CONTAINING_RECORD(Iface, WMI_SELF_SECURITY, IServerSecurity_iface);
+}
+
+static HRESULT WINAPI
+WmiSelfSecurity_QueryInterface(IServerSecurity *Iface, REFIID Iid, void **Result)
+{
+    if (IsEqualIID(Iid, &IID_IUnknown) || IsEqualIID(Iid, &IID_IServerSecurity))
+    {
+        *Result = Iface;
+        return S_OK;
+    }
+    *Result = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI
+WmiSelfSecurity_AddRef(IServerSecurity *Iface)
+{
+    return 2; /* lives on the stack of the call it belongs to */
+}
+
+static ULONG WINAPI
+WmiSelfSecurity_Release(IServerSecurity *Iface)
+{
+    return 1;
+}
+
+static HRESULT WINAPI
+WmiSelfSecurity_QueryBlanket(IServerSecurity *Iface, DWORD *AuthnSvc, DWORD *AuthzSvc, OLECHAR **ServerPrincName,
+                             DWORD *AuthnLevel, DWORD *ImpLevel, void **Privs, DWORD *Capabilities)
+{
+    if (AuthnSvc) *AuthnSvc = RPC_C_AUTHN_WINNT;
+    if (AuthzSvc) *AuthzSvc = RPC_C_AUTHZ_NONE;
+    if (ServerPrincName) *ServerPrincName = NULL;
+    if (AuthnLevel) *AuthnLevel = RPC_C_AUTHN_LEVEL_PKT_PRIVACY;
+    if (ImpLevel) *ImpLevel = RPC_C_IMP_LEVEL_IMPERSONATE;
+    if (Privs) *Privs = NULL;
+    if (Capabilities) *Capabilities = EOAC_NONE;
+    return S_OK;
+}
+
+static HRESULT WINAPI
+WmiSelfSecurity_ImpersonateClient(IServerSecurity *Iface)
+{
+    WMI_SELF_SECURITY *Security = WmiSelfSecurityFromIface(Iface);
+
+    if (!Security->Impersonating && !ImpersonateSelf(SecurityImpersonation))
+        return HRESULT_FROM_WIN32(GetLastError());
+    Security->Impersonating = TRUE;
+    return S_OK;
+}
+
+static HRESULT WINAPI
+WmiSelfSecurity_RevertToSelf(IServerSecurity *Iface)
+{
+    WMI_SELF_SECURITY *Security = WmiSelfSecurityFromIface(Iface);
+
+    if (Security->Impersonating)
+        RevertToSelf();
+    Security->Impersonating = FALSE;
+    return S_OK;
+}
+
+static BOOL WINAPI
+WmiSelfSecurity_IsImpersonating(IServerSecurity *Iface)
+{
+    return WmiSelfSecurityFromIface(Iface)->Impersonating;
+}
+
+static const IServerSecurityVtbl WmiSelfSecurityVtbl =
+{
+    WmiSelfSecurity_QueryInterface,
+    WmiSelfSecurity_AddRef,
+    WmiSelfSecurity_Release,
+    WmiSelfSecurity_QueryBlanket,
+    WmiSelfSecurity_ImpersonateClient,
+    WmiSelfSecurity_RevertToSelf,
+    WmiSelfSecurity_IsImpersonating
+};
+
+static void
+WmiCallContextEnter(WMI_SELF_SECURITY *Security, IUnknown **Previous)
+{
+    Security->IServerSecurity_iface.lpVtbl = &WmiSelfSecurityVtbl;
+    Security->Impersonating = FALSE;
+    *Previous = NULL;
+    CoSwitchCallContext((IUnknown *)&Security->IServerSecurity_iface, Previous);
+}
+
+static void
+WmiCallContextLeave(WMI_SELF_SECURITY *Security, IUnknown *Previous)
+{
+    IUnknown *Ours;
+
+    if (Security->Impersonating)
+        RevertToSelf();
+    CoSwitchCallContext(Previous, &Ours);
+}
+
+static HRESULT
+WmiComProviderLoad(const WCHAR *Namespace, const WCHAR *Name, const WCHAR *Key, WMI_COM_PROVIDER **Result)
+{
+    IWbemClassObject *Registration = NULL;
+    IWbemProviderInit *Init = NULL;
+    IWbemServices *Services = NULL;
+    WMI_COLLECTOR *Collector = NULL;
+    WMI_COM_PROVIDER *Entry = NULL;
+    WMI_SELF_SECURITY Security;
+    IUnknown *Unknown = NULL, *Previous;
+    WCHAR *Scope = NULL;
+    VARIANT Value;
+    CLSID Clsid;
+    HRESULT hr;
+
+    VariantInit(&Value);
+    hr = WmiFindProviderRegistration(Namespace, Name, &Registration);
+    if (hr == WBEM_E_NOT_FOUND || hr == WBEM_E_INVALID_CLASS)
+        hr = WBEM_E_PROVIDER_NOT_FOUND;
+    if (SUCCEEDED(hr) && (FAILED(IWbemClassObject_Get(Registration, L"CLSID", 0, &Value, NULL, NULL)) ||
+                          V_VT(&Value) != VT_BSTR || FAILED(CLSIDFromString(V_BSTR(&Value), &Clsid))))
+        hr = WBEM_E_PROVIDER_NOT_FOUND;
+    if (SUCCEEDED(hr))
+        hr = CoCreateInstance(&Clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&Unknown);
+    if (FAILED(hr) && hr != WBEM_E_PROVIDER_NOT_FOUND)
+        hr = WBEM_E_PROVIDER_LOAD_FAILURE;
+    if (SUCCEEDED(hr) && !(Entry = calloc(1, sizeof(*Entry))))
+        hr = WBEM_E_OUT_OF_MEMORY;
+    if (SUCCEEDED(hr) && (!(Entry->Key = _wcsdup(Key)) || !(Scope = WmiFullNamespace(Namespace))))
+        hr = WBEM_E_OUT_OF_MEMORY;
+    if (SUCCEEDED(hr) && FAILED(IUnknown_QueryInterface(Unknown, &IID_IWbemServices, (void **)&Entry->Provider)))
+        hr = WBEM_E_PROVIDER_NOT_CAPABLE;
+    if (SUCCEEDED(hr))
+        hr = CoCreateInstance(&CLSID_WbemContext, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemContext,
+                              (void **)&Entry->Context);
+    if (SUCCEEDED(hr) && SUCCEEDED(IUnknown_QueryInterface(Unknown, &IID_IWbemProviderInit, (void **)&Init)))
+    {
+        hr = WmiRepoServicesCreate(Namespace, &Services);
+        if (SUCCEEDED(hr) && !(Collector = WmiCollectorCreate()))
+            hr = WBEM_E_OUT_OF_MEMORY;
+        if (SUCCEEDED(hr))
+        {
+            WmiCallContextEnter(&Security, &Previous);
+            hr = IWbemProviderInit_Initialize(Init, NULL, 0, Scope, NULL, Services, Entry->Context,
+                                              &Collector->IWbemProviderInitSink_iface);
+            hr = WmiCollectorWait(Collector, hr);
+            WmiCallContextLeave(&Security, Previous);
+        }
+    }
+    if (FAILED(hr) && Entry)
+    {
+        if (Entry->Provider)
+            IWbemServices_Release(Entry->Provider);
+        if (Entry->Context)
+            IWbemContext_Release(Entry->Context);
+        free(Entry->Key);
+        free(Entry);
+        Entry = NULL;
+    }
+    *Result = Entry;
+    if (Collector)
+        WmiCollectorRelease(Collector);
+    if (Services)
+        IWbemServices_Release(Services);
+    if (Init)
+        IWbemProviderInit_Release(Init);
+    if (Unknown)
+        IUnknown_Release(Unknown);
+    if (Registration)
+        IWbemClassObject_Release(Registration);
+    VariantClear(&Value);
+    free(Scope);
+    return hr;
+}
+
+static HRESULT
+WmiComProviderGet(const WCHAR *Namespace, const WCHAR *Name, WMI_COM_PROVIDER **Result)
+{
+    WMI_COM_PROVIDER *Entry;
+    WCHAR *Key = WmiRegistrationKey(Namespace, Name);
+    HRESULT hr = S_OK;
+
+    if (!Key)
+        return WBEM_E_OUT_OF_MEMORY;
+    /* Loading and initializing runs under the lock: a provider is initialized once per process */
+    AcquireSRWLockExclusive(&WmiComProvidersLock);
+    for (Entry = WmiComProviders; Entry; Entry = Entry->Next)
+        if (!_wcsicmp(Entry->Key, Key))
+            break;
+    if (!Entry)
+    {
+        hr = WmiComProviderLoad(Namespace, Name, Key, &Entry);
+        if (SUCCEEDED(hr))
+        {
+            Entry->Next = WmiComProviders;
+            WmiComProviders = Entry;
+        }
+    }
+    ReleaseSRWLockExclusive(&WmiComProvidersLock);
+    free(Key);
+    *Result = Entry;
+    return hr;
+}
+
+static HRESULT
+WmiComProviderRequest(const WCHAR *Namespace, const WCHAR *ProviderName, IWbemClassObject *Class,
+                      WMI_PROVIDER_OPERATION Operation, const WCHAR *Path, const WCHAR *Method,
+                      IWbemClassObject *InParams, ULONG *Count, IWbemClassObject ***Objects)
+{
+    WMI_COM_PROVIDER *Provider;
+    WMI_COLLECTOR *Collector;
+    WMI_SELF_SECURITY Security;
+    IUnknown *Previous;
+    BSTR ClassString = NULL, PathString = NULL, MethodString = NULL;
+    ULONG Index;
+    HRESULT hr;
+
+    hr = WmiComProviderGet(Namespace, ProviderName, &Provider);
+    if (FAILED(hr))
+        return hr;
+    if (!(Collector = WmiCollectorCreate()))
+        return WBEM_E_OUT_OF_MEMORY;
+    ClassString = SysAllocString(WmiObjectClassName(Class));
+    PathString = Path ? SysAllocString(Path) : NULL;
+    MethodString = Method ? SysAllocString(Method) : NULL;
+    WmiCallContextEnter(&Security, &Previous);
+    switch (Operation)
+    {
+    case WmiOperationEnumerate:
+        hr = IWbemServices_CreateInstanceEnumAsync(Provider->Provider, ClassString, 0, Provider->Context,
+                                                   &Collector->IWbemObjectSink_iface);
+        break;
+    case WmiOperationGetObject:
+        hr = IWbemServices_GetObjectAsync(Provider->Provider, PathString, 0, Provider->Context,
+                                          &Collector->IWbemObjectSink_iface);
+        break;
+    case WmiOperationExecMethod:
+        hr = IWbemServices_ExecMethodAsync(Provider->Provider, PathString, MethodString, 0, Provider->Context,
+                                           InParams, &Collector->IWbemObjectSink_iface);
+        break;
+    default:
+        hr = WBEM_E_INVALID_OPERATION;
+        break;
+    }
+    hr = WmiCollectorWait(Collector, hr);
+    WmiCallContextLeave(&Security, Previous);
+    if (SUCCEEDED(hr) && Collector->Count && !(*Objects = calloc(Collector->Count, sizeof(**Objects))))
+        hr = WBEM_E_OUT_OF_MEMORY;
+    if (SUCCEEDED(hr))
+    {
+        EnterCriticalSection(&Collector->Lock);
+        for (Index = 0; Index < Collector->Count; Index++)
+        {
+            (*Objects)[Index] = Collector->Objects[Index];
+            IWbemClassObject_AddRef((*Objects)[Index]);
+        }
+        *Count = Collector->Count;
+        LeaveCriticalSection(&Collector->Lock);
+    }
+    WmiCollectorRelease(Collector);
+    SysFreeString(ClassString);
+    SysFreeString(PathString);
+    SysFreeString(MethodString);
+    return hr;
+}
+
 /* Client process: send a request to the provider registered for a class */
 
 BOOL
@@ -952,6 +1246,30 @@ WmiProviderRequest(const WCHAR *Namespace, IWbemClassObject *Class, WMI_PROVIDER
     *Count = 0;
     *Objects = NULL;
     hr = WmiFindRegistration(Namespace, Class, PipeName, sizeof(PipeName));
+    if (hr == WBEM_E_PROVIDER_NOT_FOUND)
+    {
+        VARIANT Provider;
+
+        /* not decoupled: a COM provider loaded into this process */
+        VariantInit(&Provider);
+        if (SUCCEEDED(WmiObjectGetClassQualifier(Class, L"provider", &Provider)) && V_VT(&Provider) == VT_BSTR)
+            hr = WmiComProviderRequest(Namespace, V_BSTR(&Provider), Class, Operation, Path, Method, InParams,
+                                       Count, Objects);
+        VariantClear(&Provider);
+        if (SUCCEEDED(hr))
+        {
+            WCHAR Computer[MAX_COMPUTERNAME_LENGTH + 1];
+            DWORD Length = ARRAYSIZE(Computer);
+            WCHAR *Full = WmiFullNamespace(Namespace);
+
+            if (!GetComputerNameW(Computer, &Length))
+                wcscpy(Computer, L".");
+            for (Index = 0; Full && Index < *Count; Index++)
+                WmiObjectSetLocation((*Objects)[Index], Computer, Full);
+            free(Full);
+        }
+        return hr;
+    }
     if (FAILED(hr))
         return hr;
     for (Index = 0; Index < 3; Index++)
