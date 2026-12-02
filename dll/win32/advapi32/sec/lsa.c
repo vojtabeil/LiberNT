@@ -903,6 +903,103 @@ LsaLookupNames(IN LSA_HANDLE PolicyHandle,
  */
 NTSTATUS
 WINAPI
+LsaManageSidNameMapping(IN LSA_SID_NAME_MAPPING_OPERATION_TYPE OperationType,
+                        IN PLSA_SID_NAME_MAPPING_OPERATION_INPUT OperationInput,
+                        OUT PLSA_SID_NAME_MAPPING_OPERATION_OUTPUT *OperationOutput)
+{
+    LSA_OBJECT_ATTRIBUTES ObjectAttributes;
+    LSAPR_SID_NAME_MAPPING_ENTRY Single;
+    PLSAPR_SID_NAME_MAPPING_ENTRY Entries = &Single;
+    PLSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT Output;
+    LSA_HANDLE PolicyHandle;
+    DWORD Count = 1, ErrorCode = LsaSidNameMappingOperation_NonMappingError, i;
+    NTSTATUS Status;
+
+    TRACE("LsaManageSidNameMapping(%d %p %p)\n", OperationType, OperationInput, OperationOutput);
+
+    if (OperationInput == NULL || OperationOutput == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *OperationOutput = NULL;
+
+    RtlZeroMemory(&Single, sizeof(Single));
+    switch (OperationType)
+    {
+        case LsaSidNameMappingOperation_Add:
+            Single.DomainName = *(PRPC_UNICODE_STRING)&OperationInput->AddInput.DomainName;
+            Single.AccountName = *(PRPC_UNICODE_STRING)&OperationInput->AddInput.AccountName;
+            Single.Sid = (PRPC_SID)OperationInput->AddInput.Sid;
+            Single.Flags = OperationInput->AddInput.Flags;
+            break;
+
+        case LsaSidNameMappingOperation_Remove:
+            Single.DomainName = *(PRPC_UNICODE_STRING)&OperationInput->RemoveInput.DomainName;
+            Single.AccountName = *(PRPC_UNICODE_STRING)&OperationInput->RemoveInput.AccountName;
+            break;
+
+        case LsaSidNameMappingOperation_AddMultiple:
+            Count = OperationInput->AddMultipleInput.Count;
+            if (Count == 0 || OperationInput->AddMultipleInput.Mappings == NULL)
+                return STATUS_INVALID_PARAMETER;
+            Entries = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Count * sizeof(*Entries));
+            if (Entries == NULL)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            for (i = 0; i < Count; i++)
+            {
+                PLSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT Add = &OperationInput->AddMultipleInput.Mappings[i];
+
+                Entries[i].DomainName = *(PRPC_UNICODE_STRING)&Add->DomainName;
+                Entries[i].AccountName = *(PRPC_UNICODE_STRING)&Add->AccountName;
+                Entries[i].Sid = (PRPC_SID)Add->Sid;
+                Entries[i].Flags = Add->Flags;
+            }
+            break;
+
+        default:
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(&ObjectAttributes, sizeof(ObjectAttributes));
+    ObjectAttributes.Length = sizeof(ObjectAttributes);
+    Status = LsaOpenPolicy(NULL, &ObjectAttributes, POLICY_LOOKUP_NAMES, &PolicyHandle);
+    if (NT_SUCCESS(Status))
+    {
+        RpcTryExcept
+        {
+            Status = LsarManageSidNameMapping((LSAPR_HANDLE)PolicyHandle,
+                                              OperationType,
+                                              Count,
+                                              Entries,
+                                              &ErrorCode);
+        }
+        RpcExcept(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = I_RpcMapWin32Status(RpcExceptionCode());
+        }
+        RpcEndExcept;
+
+        LsaClose(PolicyHandle);
+    }
+
+    if (Entries != &Single)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Entries);
+
+    /* The caller frees the output with LsaFreeMemory */
+    Output = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Output));
+    if (Output != NULL)
+    {
+        Output->ErrorCode = ErrorCode;
+        *OperationOutput = (PLSA_SID_NAME_MAPPING_OPERATION_OUTPUT)Output;
+    }
+
+    return Status;
+}
+
+
+/*
+ * @implemented
+ */
+NTSTATUS
+WINAPI
 LsaLookupNames2(IN LSA_HANDLE PolicyHandle,
                 IN ULONG Flags,
                 IN ULONG Count,

@@ -203,6 +203,12 @@ DsSetupInit(VOID);
 NTSTATUS
 LsapInitSids(VOID);
 
+NTSTATUS
+LsapManageSidNameMapping(DWORD OperationType,
+                         DWORD Count,
+                         PLSAPR_SID_NAME_MAPPING_ENTRY Entries,
+                         DWORD *ErrorCode);
+
 ULONG
 LsapGetRelativeIdFromSid(PSID Sid);
 

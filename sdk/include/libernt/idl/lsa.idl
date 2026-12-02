@@ -1300,6 +1300,23 @@ cpp_quote("#if _WIN32_WINNT >= 0x0501")
     LsarAdtReportSecurityEvent(
         [in] handle_t hBinding); /* FIXME */
 
+    /* Function 82: LiberNT, the server side of LsaManageSidNameMapping */
+    typedef struct _LSAPR_SID_NAME_MAPPING_ENTRY {
+        RPC_UNICODE_STRING DomainName;
+        RPC_UNICODE_STRING AccountName;
+        [unique] PRPC_SID Sid;
+        DWORD Flags;
+    } LSAPR_SID_NAME_MAPPING_ENTRY, *PLSAPR_SID_NAME_MAPPING_ENTRY;
+
+    NTSTATUS
+    __stdcall
+    LsarManageSidNameMapping(
+        [in] LSAPR_HANDLE PolicyHandle,
+        [in] DWORD OperationType,
+        [in, range(1, 1024)] DWORD Count,
+        [in, size_is(Count)] PLSAPR_SID_NAME_MAPPING_ENTRY Entries,
+        [out] DWORD *ErrorCode);
+
 cpp_quote("#endif /* _WIN32_WINNT >= 0x0501 */")
 cpp_quote("#endif /* _WIN32_WINNT >= 0x0500 */")
 cpp_quote("#endif /* _WIN32_WINNT >= 0x0351 */")

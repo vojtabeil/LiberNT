@@ -84,6 +84,9 @@ PSID LsapBatchSid = NULL;
 PSID LsapInteractiveSid = NULL;
 PSID LsapRemoteInteractiveSid = NULL;
 PSID LsapServiceSid = NULL;
+
+/* Run-time SID/name mappings lock (LsaManageSidNameMapping, see below) */
+static RTL_CRITICAL_SECTION LsapSidNameMappingLock;
 PSID LsapLocalSystemSid = NULL;
 PSID LsapAdministratorsSid = NULL;
 
@@ -205,6 +208,8 @@ LsapInitSids(VOID)
         { SECURITY_MANDATORY_SYSTEM_RID, IDS_SYSTEM_MANDATORY_LEVEL },
         { SECURITY_MANDATORY_PROTECTED_PROCESS_RID, IDS_PROTECTED_PROCESS_MANDATORY_LEVEL },
     };
+
+    RtlInitializeCriticalSection(&LsapSidNameMappingLock);
 
     InitializeListHead(&WellKnownSidListHead);
 
@@ -1712,6 +1717,367 @@ done:
 
 
 /*
+ * SID/name mappings that services register at run time with LsaManageSidNameMapping, for
+ * example the web server's IIS APPPOOL\<pool> virtual accounts (S-1-5-82-...). As on Windows
+ * they live in memory only, and their owner registers them again after every start. A domain
+ * is registered first (its SID is S-1-5-x, x between SECURITY_MIN_BASE_RID and
+ * SECURITY_MAX_BASE_RID), then accounts whose SIDs start with the domain SID.
+ */
+typedef struct _LSAP_SID_NAME_MAPPING
+{
+    LIST_ENTRY ListEntry;
+    UNICODE_STRING DomainName;
+    UNICODE_STRING AccountName; /* empty for the domain itself */
+    PSID Sid;
+} LSAP_SID_NAME_MAPPING, *PLSAP_SID_NAME_MAPPING;
+
+static LIST_ENTRY LsapSidNameMappings = {&LsapSidNameMappings, &LsapSidNameMappings};
+static RTL_CRITICAL_SECTION LsapSidNameMappingLock;
+
+static PLSAP_SID_NAME_MAPPING
+LsapFindMappingByName(PCUNICODE_STRING DomainName, PCUNICODE_STRING AccountName)
+{
+    PLIST_ENTRY Entry;
+
+    for (Entry = LsapSidNameMappings.Flink; Entry != &LsapSidNameMappings; Entry = Entry->Flink)
+    {
+        PLSAP_SID_NAME_MAPPING Mapping = CONTAINING_RECORD(Entry, LSAP_SID_NAME_MAPPING, ListEntry);
+
+        if (!RtlEqualUnicodeString(&Mapping->DomainName, DomainName, TRUE))
+            continue;
+        if (AccountName == NULL || AccountName->Length == 0)
+        {
+            if (Mapping->AccountName.Length == 0)
+                return Mapping;
+        }
+        else if (RtlEqualUnicodeString(&Mapping->AccountName, AccountName, TRUE))
+        {
+            return Mapping;
+        }
+    }
+    return NULL;
+}
+
+static PLSAP_SID_NAME_MAPPING
+LsapFindMappingBySid(PSID Sid)
+{
+    PLIST_ENTRY Entry;
+
+    for (Entry = LsapSidNameMappings.Flink; Entry != &LsapSidNameMappings; Entry = Entry->Flink)
+    {
+        PLSAP_SID_NAME_MAPPING Mapping = CONTAINING_RECORD(Entry, LSAP_SID_NAME_MAPPING, ListEntry);
+
+        if (RtlEqualSid(Mapping->Sid, Sid))
+            return Mapping;
+    }
+    return NULL;
+}
+
+static BOOLEAN
+LsapIsMappingDomainSid(PSID Sid)
+{
+    static SID_IDENTIFIER_AUTHORITY NtAuthorityId = {SECURITY_NT_AUTHORITY};
+
+    return RtlValidSid(Sid) &&
+           *RtlSubAuthorityCountSid(Sid) == 1 &&
+           *RtlSubAuthoritySid(Sid, 0) >= SECURITY_MIN_BASE_RID &&
+           *RtlSubAuthoritySid(Sid, 0) <= SECURITY_MAX_BASE_RID &&
+           RtlEqualMemory(RtlIdentifierAuthoritySid(Sid), &NtAuthorityId, sizeof(NtAuthorityId));
+}
+
+static BOOLEAN
+LsapSidHasPrefix(PSID Sid, PSID Prefix)
+{
+    UCHAR i;
+
+    if (*RtlSubAuthorityCountSid(Sid) <= *RtlSubAuthorityCountSid(Prefix) ||
+        !RtlEqualMemory(RtlIdentifierAuthoritySid(Sid), RtlIdentifierAuthoritySid(Prefix), sizeof(SID_IDENTIFIER_AUTHORITY)))
+        return FALSE;
+    for (i = 0; i < *RtlSubAuthorityCountSid(Prefix); i++)
+    {
+        if (*RtlSubAuthoritySid(Sid, i) != *RtlSubAuthoritySid(Prefix, i))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN
+LsapCopyMappingString(PUNICODE_STRING Destination, PRPC_UNICODE_STRING Source)
+{
+    USHORT Length = Source->Buffer ? Source->Length : 0;
+
+    Destination->Buffer = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Length + sizeof(WCHAR));
+    if (Destination->Buffer == NULL)
+        return FALSE;
+    if (Length)
+        RtlCopyMemory(Destination->Buffer, Source->Buffer, Length);
+    Destination->Length = Length;
+    Destination->MaximumLength = Length + sizeof(WCHAR);
+    return TRUE;
+}
+
+static VOID
+LsapFreeMapping(PLSAP_SID_NAME_MAPPING Mapping)
+{
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Mapping->DomainName.Buffer);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Mapping->AccountName.Buffer);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Mapping->Sid);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Mapping);
+}
+
+static DWORD
+LsapAddSidNameMapping(PLSAPR_SID_NAME_MAPPING_ENTRY Input)
+{
+    UNICODE_STRING DomainName, AccountName;
+    PLSAP_SID_NAME_MAPPING Domain = NULL, Existing, Mapping;
+    PSID Sid = (PSID)Input->Sid;
+
+    if (Input->DomainName.Length == 0 || Input->DomainName.Buffer == NULL || Sid == NULL || !RtlValidSid(Sid))
+        return LsaSidNameMappingOperation_NonMappingError;
+
+    DomainName.Buffer = Input->DomainName.Buffer;
+    DomainName.Length = DomainName.MaximumLength = Input->DomainName.Length;
+    AccountName.Buffer = Input->AccountName.Buffer;
+    AccountName.Length = AccountName.MaximumLength = Input->AccountName.Buffer ? Input->AccountName.Length : 0;
+
+    if (AccountName.Length == 0)
+    {
+        if (!LsapIsMappingDomainSid(Sid))
+            return LsaSidNameMappingOperation_NonMappingError;
+    }
+    else
+    {
+        Domain = LsapFindMappingByName(&DomainName, NULL);
+        if (Domain == NULL)
+            return LsaSidNameMappingOperation_DomainNotFound;
+        if (!LsapSidHasPrefix(Sid, Domain->Sid))
+            return LsaSidNameMappingOperation_DomainSidPrefixMismatch;
+    }
+
+    /* Registering the same mapping again is accepted: its owner does so after every start */
+    Existing = LsapFindMappingByName(&DomainName, &AccountName);
+    if (Existing != NULL)
+        return RtlEqualSid(Existing->Sid, Sid) ? LsaSidNameMappingOperation_Success : LsaSidNameMappingOperation_NameCollision;
+    if (LsapFindMappingBySid(Sid) != NULL)
+        return LsaSidNameMappingOperation_SidCollision;
+
+    Mapping = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Mapping));
+    if (Mapping == NULL)
+        return LsaSidNameMappingOperation_NonMappingError;
+    Mapping->Sid = RtlAllocateHeap(RtlGetProcessHeap(), 0, RtlLengthSid(Sid));
+    if (Mapping->Sid == NULL ||
+        !LsapCopyMappingString(&Mapping->DomainName, &Input->DomainName) ||
+        !LsapCopyMappingString(&Mapping->AccountName, &Input->AccountName))
+    {
+        LsapFreeMapping(Mapping);
+        return LsaSidNameMappingOperation_NonMappingError;
+    }
+    RtlCopySid(RtlLengthSid(Sid), Mapping->Sid, Sid);
+    InsertTailList(&LsapSidNameMappings, &Mapping->ListEntry);
+
+    TRACE("Added mapping %wZ\\%wZ\n", &Mapping->DomainName, &Mapping->AccountName);
+    return LsaSidNameMappingOperation_Success;
+}
+
+static DWORD
+LsapRemoveSidNameMapping(PLSAPR_SID_NAME_MAPPING_ENTRY Input)
+{
+    UNICODE_STRING DomainName, AccountName;
+    PLSAP_SID_NAME_MAPPING Mapping;
+    PLIST_ENTRY Entry, Next;
+
+    DomainName.Buffer = Input->DomainName.Buffer;
+    DomainName.Length = DomainName.MaximumLength = Input->DomainName.Buffer ? Input->DomainName.Length : 0;
+    AccountName.Buffer = Input->AccountName.Buffer;
+    AccountName.Length = AccountName.MaximumLength = Input->AccountName.Buffer ? Input->AccountName.Length : 0;
+
+    Mapping = LsapFindMappingByName(&DomainName, &AccountName);
+    if (Mapping == NULL)
+        return LsaSidNameMappingOperation_MappingNotFound;
+
+    if (AccountName.Length == 0)
+    {
+        /* Removing a domain removes its accounts as well */
+        for (Entry = LsapSidNameMappings.Flink; Entry != &LsapSidNameMappings; Entry = Next)
+        {
+            PLSAP_SID_NAME_MAPPING Account = CONTAINING_RECORD(Entry, LSAP_SID_NAME_MAPPING, ListEntry);
+
+            Next = Entry->Flink;
+            if (Account != Mapping && RtlEqualUnicodeString(&Account->DomainName, &DomainName, TRUE))
+            {
+                RemoveEntryList(&Account->ListEntry);
+                LsapFreeMapping(Account);
+            }
+        }
+    }
+    RemoveEntryList(&Mapping->ListEntry);
+    LsapFreeMapping(Mapping);
+    return LsaSidNameMappingOperation_Success;
+}
+
+NTSTATUS
+LsapManageSidNameMapping(DWORD OperationType,
+                         DWORD Count,
+                         PLSAPR_SID_NAME_MAPPING_ENTRY Entries,
+                         DWORD *ErrorCode)
+{
+    DWORD i, Error = LsaSidNameMappingOperation_Success;
+
+    if (Entries == NULL || Count == 0 ||
+        (OperationType != LsaSidNameMappingOperation_AddMultiple && Count != 1))
+        return STATUS_INVALID_PARAMETER;
+
+    RtlEnterCriticalSection(&LsapSidNameMappingLock);
+    switch (OperationType)
+    {
+        case LsaSidNameMappingOperation_Add:
+        case LsaSidNameMappingOperation_AddMultiple:
+            for (i = 0; i < Count && Error == LsaSidNameMappingOperation_Success; i++)
+                Error = LsapAddSidNameMapping(&Entries[i]);
+            break;
+
+        case LsaSidNameMappingOperation_Remove:
+            Error = LsapRemoveSidNameMapping(&Entries[0]);
+            break;
+
+        default:
+            RtlLeaveCriticalSection(&LsapSidNameMappingLock);
+            return STATUS_INVALID_PARAMETER;
+    }
+    RtlLeaveCriticalSection(&LsapSidNameMappingLock);
+
+    *ErrorCode = Error;
+    switch (Error)
+    {
+        case LsaSidNameMappingOperation_Success:
+            return STATUS_SUCCESS;
+        case LsaSidNameMappingOperation_NameCollision:
+        case LsaSidNameMappingOperation_SidCollision:
+            return STATUS_OBJECT_NAME_COLLISION;
+        case LsaSidNameMappingOperation_DomainNotFound:
+        case LsaSidNameMappingOperation_MappingNotFound:
+            return STATUS_NOT_FOUND;
+        default:
+            return STATUS_INVALID_PARAMETER;
+    }
+}
+
+static NTSTATUS
+LsapAddMappingDomain(PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer, PLSAP_SID_NAME_MAPPING Mapping, PULONG DomainIndex)
+{
+    PLSAP_SID_NAME_MAPPING Domain = Mapping;
+
+    if (Mapping->AccountName.Length != 0)
+        Domain = LsapFindMappingByName(&Mapping->DomainName, NULL);
+    if (Domain == NULL)
+        return STATUS_NOT_FOUND;
+    return LsapAddDomainToDomainsList(DomainsBuffer, &Domain->DomainName, Domain->Sid, DomainIndex);
+}
+
+static NTSTATUS
+LsapLookupMappedNames(DWORD Count,
+                      PRPC_UNICODE_STRING DomainNames,
+                      PRPC_UNICODE_STRING AccountNames,
+                      PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer,
+                      PLSAPR_TRANSLATED_SID_EX2 SidsBuffer,
+                      PULONG Mapped)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG i, DomainIndex;
+
+    RtlEnterCriticalSection(&LsapSidNameMappingLock);
+    if (IsListEmpty(&LsapSidNameMappings))
+        goto done;
+
+    for (i = 0; i < Count; i++)
+    {
+        PLSAP_SID_NAME_MAPPING Mapping;
+
+        if (SidsBuffer[i].Use != SidTypeUnknown)
+            continue;
+
+        if (DomainNames[i].Length == 0)
+            /* An isolated name can be a mapped domain */
+            Mapping = LsapFindMappingByName((PCUNICODE_STRING)&AccountNames[i], NULL);
+        else
+            Mapping = AccountNames[i].Length ? LsapFindMappingByName((PCUNICODE_STRING)&DomainNames[i], (PCUNICODE_STRING)&AccountNames[i]) : NULL;
+        if (Mapping == NULL)
+            continue;
+
+        SidsBuffer[i].Sid = MIDL_user_allocate(RtlLengthSid(Mapping->Sid));
+        if (SidsBuffer[i].Sid == NULL)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+        RtlCopySid(RtlLengthSid(Mapping->Sid), SidsBuffer[i].Sid, Mapping->Sid);
+
+        Status = LsapAddMappingDomain(DomainsBuffer, Mapping, &DomainIndex);
+        if (!NT_SUCCESS(Status))
+            goto done;
+
+        SidsBuffer[i].Use = Mapping->AccountName.Length ? SidTypeWellKnownGroup : SidTypeDomain;
+        SidsBuffer[i].DomainIndex = DomainIndex;
+        SidsBuffer[i].Flags = 0;
+        (*Mapped)++;
+    }
+
+done:
+    RtlLeaveCriticalSection(&LsapSidNameMappingLock);
+    return Status;
+}
+
+static NTSTATUS
+LsapLookupMappedSids(PLSAPR_SID_ENUM_BUFFER SidEnumBuffer,
+                     PLSAPR_TRANSLATED_NAME_EX NamesBuffer,
+                     PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer,
+                     PULONG Mapped)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG i, DomainIndex;
+
+    RtlEnterCriticalSection(&LsapSidNameMappingLock);
+    if (IsListEmpty(&LsapSidNameMappings))
+        goto done;
+
+    for (i = 0; i < SidEnumBuffer->Entries; i++)
+    {
+        PLSAP_SID_NAME_MAPPING Mapping;
+        PUNICODE_STRING Name;
+
+        if (NamesBuffer[i].Use != SidTypeUnknown)
+            continue;
+        Mapping = LsapFindMappingBySid(SidEnumBuffer->SidInfo[i].Sid);
+        if (Mapping == NULL)
+            continue;
+
+        Name = Mapping->AccountName.Length ? &Mapping->AccountName : &Mapping->DomainName;
+        NamesBuffer[i].Name.Buffer = MIDL_user_allocate(Name->MaximumLength);
+        if (NamesBuffer[i].Name.Buffer == NULL)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+        RtlCopyMemory(NamesBuffer[i].Name.Buffer, Name->Buffer, Name->MaximumLength);
+        NamesBuffer[i].Name.Length = Name->Length;
+        NamesBuffer[i].Name.MaximumLength = Name->MaximumLength;
+
+        Status = LsapAddMappingDomain(DomainsBuffer, Mapping, &DomainIndex);
+        if (!NT_SUCCESS(Status))
+            goto done;
+
+        NamesBuffer[i].Use = Mapping->AccountName.Length ? SidTypeWellKnownGroup : SidTypeDomain;
+        NamesBuffer[i].DomainIndex = DomainIndex;
+        NamesBuffer[i].Flags = 0;
+        (*Mapped)++;
+    }
+
+done:
+    RtlLeaveCriticalSection(&LsapSidNameMappingLock);
+    return Status;
+}
+
+/*
  * Service SIDs: NT SERVICE\<name> is S-1-5-80- followed by the SHA-1 of the upper-case
  * service name, as RtlCreateServiceSid computes it. As on Windows, a name maps only when
  * that service is installed; a SID maps back to the installed service that hashes to it.
@@ -2169,6 +2535,21 @@ LsapLookupNames(DWORD Count,
     if (!NT_SUCCESS(Status))
     {
         TRACE("LsapLookupServiceNames failed! (Status %lx)\n", Status);
+        goto done;
+    }
+
+    if (Mapped == Count)
+        goto done;
+
+    Status = LsapLookupMappedNames(Count,
+                                   DomainNames,
+                                   AccountNames,
+                                   DomainsBuffer,
+                                   SidsBuffer,
+                                   &Mapped);
+    if (!NT_SUCCESS(Status))
+    {
+        TRACE("LsapLookupMappedNames failed! (Status %lx)\n", Status);
         goto done;
     }
 
@@ -2832,6 +3213,17 @@ LsapLookupSids(PLSAPR_SID_ENUM_BUFFER SidEnumBuffer,
                                    NamesBuffer,
                                    DomainsBuffer,
                                    &Mapped);
+    if (!NT_SUCCESS(Status))
+        goto done;
+
+    if (Mapped == SidEnumBuffer->Entries)
+        goto done;
+
+    /* Look-up SIDs mapped at run time (LsaManageSidNameMapping) */
+    Status = LsapLookupMappedSids(SidEnumBuffer,
+                                  NamesBuffer,
+                                  DomainsBuffer,
+                                  &Mapped);
     if (!NT_SUCCESS(Status))
         goto done;
 

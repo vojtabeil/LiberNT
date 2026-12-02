@@ -406,6 +406,7 @@
 @ stdcall LsaLookupSids(ptr long ptr ptr ptr)
 @ stdcall LsaNtStatusToWinError(long)
 @ stdcall LsaOpenAccount(ptr ptr long ptr)
+@ stdcall LsaManageSidNameMapping(long ptr ptr)
 @ stdcall LsaOpenPolicy(ptr ptr long ptr)
 @ stdcall LsaOpenPolicySce(ptr ptr long ptr)
 @ stdcall LsaOpenSecret(ptr ptr long ptr)
