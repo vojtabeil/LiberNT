@@ -1522,12 +1522,70 @@ static UINT HANDLE_CustomType50( MSIPACKAGE *package, const WCHAR *source, const
     return wait_process_handle( package, type, handle, action );
 }
 
+#ifdef __REACTOS__
+static BOOL is_executable_file( WCHAR *path, size_t len )
+{
+    DWORD attr = GetFileAttributesW( path );
+    const WCHAR *name;
+
+    if (attr != INVALID_FILE_ATTRIBUTES)
+        return !(attr & FILE_ATTRIBUTE_DIRECTORY);
+
+    name = wcsrchr( path, '\\' );
+    if (wcschr( name ? name : path, '.' )) return FALSE;
+
+    lstrcpyW( path + len, L".exe" );
+    attr = GetFileAttributesW( path );
+    path[len] = 0;
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static WCHAR *quote_executable( const WCHAR *cmd )
+{
+    const WCHAR *end;
+    size_t total, len = 0;
+    WCHAR *path, *ret;
+
+    if (cmd[0] == '"' || !(end = wcschr( cmd, ' ' ))) return NULL;
+
+    total = lstrlenW( cmd );
+    if (!(path = malloc( (total + 5) * sizeof(WCHAR) ))) return NULL;
+
+    memcpy( path, cmd, (end - cmd) * sizeof(WCHAR) );
+    path[end - cmd] = 0;
+    if (!is_executable_file( path, end - cmd ))
+    {
+        while (end)
+        {
+            end = wcschr( end + 1, ' ' );
+            len = end ? end - cmd : total;
+            memcpy( path, cmd, len * sizeof(WCHAR) );
+            path[len] = 0;
+            if (is_executable_file( path, len )) break;
+            len = 0;
+        }
+    }
+    free( path );
+    if (!len) return NULL;
+
+    if (!(ret = malloc( (total + 3) * sizeof(WCHAR) ))) return NULL;
+    ret[0] = '"';
+    memcpy( ret + 1, cmd, len * sizeof(WCHAR) );
+    ret[len + 1] = '"';
+    lstrcpyW( ret + len + 2, cmd + len );
+    return ret;
+}
+#endif
+
 static UINT HANDLE_CustomType34( MSIPACKAGE *package, const WCHAR *source, const WCHAR *target,
                                  INT type, const WCHAR *action )
 {
     const WCHAR *workingdir = NULL;
     HANDLE handle;
     WCHAR *cmd;
+#ifdef __REACTOS__
+    WCHAR *quoted;
+#endif
 
     if (source)
     {
@@ -1536,6 +1594,13 @@ static UINT HANDLE_CustomType34( MSIPACKAGE *package, const WCHAR *source, const
     }
     deformat_string( package, target, &cmd );
     if (!cmd) return ERROR_FUNCTION_FAILED;
+#ifdef __REACTOS__
+    if ((quoted = quote_executable( cmd )))
+    {
+        free( cmd );
+        cmd = quoted;
+    }
+#endif
 
     TRACE("cmd %s dir %s\n", debugstr_w(cmd), debugstr_w(workingdir));
 

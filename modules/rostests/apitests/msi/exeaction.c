@@ -42,6 +42,17 @@ static const PCWSTR Fail[] =
     NULL
 };
 
+static const PCWSTR SpacedPath[] =
+{
+    L"CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)",
+    L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')",
+    L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('FileCost', 110)",
+    L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('CostFinalize', 120)",
+    L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('SetProgram', 51, 'UNUSED', '1')",
+    L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('Run', 34, 'TARGETDIR', '[EXEDIR]msi_apitest.exe exeaction')",
+    NULL
+};
+
 static WCHAR PackagePath[MAX_PATH];
 
 static BOOL run_queries(MSIHANDLE db, const PCWSTR *queries)
@@ -90,7 +101,7 @@ static BOOL create_package(PCWSTR path, const PCWSTR *actions)
     return res;
 }
 
-static void test_run(const PCWSTR *actions, PCWSTR kind, UINT expected, DWORD min_ms)
+static void test_run(const PCWSTR *actions, PCWSTR kind, PCWSTR cmdline, UINT expected, DWORD min_ms)
 {
     DWORD start, elapsed;
     UINT r;
@@ -103,7 +114,7 @@ static void test_run(const PCWSTR *actions, PCWSTR kind, UINT expected, DWORD mi
         return;
     }
     start = GetTickCount();
-    r = MsiInstallProductW(PackagePath, L"");
+    r = MsiInstallProductW(PackagePath, cmdline);
     elapsed = GetTickCount() - start;
     ok(r == expected, "MsiInstallProductW returned %u\n", r);
     ok(elapsed >= min_ms, "the install took %lu ms\n", elapsed);
@@ -111,15 +122,40 @@ static void test_run(const PCWSTR *actions, PCWSTR kind, UINT expected, DWORD mi
     winetest_pop_context();
 }
 
+static void test_spaced_path(PCWSTR temp)
+{
+    WCHAR self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], cmdline[MAX_PATH + 16];
+
+    GetModuleFileNameW(NULL, self, ARRAYSIZE(self));
+    StringCbPrintfW(dir, sizeof(dir), L"%lsmsi apitest\\", temp);
+    StringCbPrintfW(exe, sizeof(exe), L"%lsmsi_apitest.exe", dir);
+    StringCbPrintfW(cmdline, sizeof(cmdline), L"EXEDIR=\"%ls\"", dir);
+    CreateDirectoryW(dir, NULL);
+    if (!CopyFileW(self, exe, FALSE))
+    {
+        skip("Cannot copy the test program: %lu\n", GetLastError());
+        return;
+    }
+    test_run(SpacedPath, L"unquoted path with a space", cmdline, ERROR_SUCCESS, 0);
+    DeleteFileW(exe);
+    RemoveDirectoryW(dir);
+}
+
 START_TEST(exeaction)
 {
     WCHAR temp[MAX_PATH];
     INSTALLUILEVEL old;
+    char **argv;
+
+    GetModuleFileNameW(NULL, temp, ARRAYSIZE(temp));
+    if (wcsstr(temp, L"\\msi apitest\\"))
+        ExitProcess(winetest_get_mainargs(&argv) == 2 ? 0 : 5);
 
     GetTempPathW(ARRAYSIZE(temp), temp);
     StringCbPrintfW(PackagePath, sizeof(PackagePath), L"%lsmsi_apitest_exeaction.msi", temp);
     old = MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-    test_run(Ping, L"ping", ERROR_SUCCESS, 900);
-    test_run(Fail, L"exit 3", ERROR_INSTALL_FAILURE, 0);
+    test_run(Ping, L"ping", L"", ERROR_SUCCESS, 900);
+    test_run(Fail, L"exit 3", L"", ERROR_INSTALL_FAILURE, 0);
+    test_spaced_path(temp);
     MsiSetInternalUI(old, NULL);
 }
