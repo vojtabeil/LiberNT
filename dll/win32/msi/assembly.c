@@ -408,6 +408,23 @@ UINT msi_install_assembly( MSIPACKAGE *package, MSICOMPONENT *comp )
     TRACE("installing assembly %s\n", debugstr_w(manifest));
 
     hr = IAssemblyCache_InstallAssembly( cache, 0, manifest, NULL );
+#ifdef __REACTOS__
+    /* Replacing an assembly in the cache fails with a sharing violation while a process still has the
+     * old copy loaded. InstallFinalize runs right after StopServices, and a .NET service that has
+     * reported SERVICE_STOPPED is often still exiting then (its runtime shuts down after the report),
+     * so give the process time to go away before failing the whole installation */
+    if (hr == HRESULT_FROM_WIN32( ERROR_SHARING_VIOLATION ))
+    {
+        DWORD start = GetTickCount();
+
+        while (hr == HRESULT_FROM_WIN32( ERROR_SHARING_VIOLATION ) && GetTickCount() - start < 30000)
+        {
+            WARN( "assembly %s in use, retrying\n", debugstr_w(manifest) );
+            Sleep( 250 );
+            hr = IAssemblyCache_InstallAssembly( cache, 0, manifest, NULL );
+        }
+    }
+#endif
     if (hr != S_OK)
     {
         ERR( "failed to install assembly %s (%#lx)\n", debugstr_w(manifest), hr );
