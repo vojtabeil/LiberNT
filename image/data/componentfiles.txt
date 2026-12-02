@@ -938,6 +938,7 @@ windows/system32/wbem/wbemprox.dll
 windows/system32/wbem/wmic.exe
 windows/system32/wbem/wmisvc.dll
 windows/system32/wbem/wmiutils.dll
+windows/system32/w32tm.exe
 windows/system32/wdmaud.drv
 windows/system32/webservices.dll
 windows/system32/wer.dll

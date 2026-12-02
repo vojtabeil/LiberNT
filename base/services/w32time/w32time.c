@@ -253,6 +253,44 @@ GetIntervalSetting(VOID)
 }
 
 
+/* Parameters\NtpServer when Parameters\Type is NTP: its first peer without flags */
+static BOOL
+GetManualPeer(WCHAR *Peer, DWORD Count)
+{
+    WCHAR Type[32] = L"";
+    DWORD Size;
+    WCHAR *End;
+    HKEY hKey;
+    BOOL Found = FALSE;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters",
+                      0,
+                      KEY_QUERY_VALUE,
+                      &hKey) != ERROR_SUCCESS)
+    {
+        return FALSE;
+    }
+
+    Size = sizeof(Type) - sizeof(WCHAR);
+    if (RegQueryValueExW(hKey, L"Type", NULL, NULL, (LPBYTE)Type, &Size) == ERROR_SUCCESS &&
+        _wcsicmp(Type, L"NTP") == 0)
+    {
+        Size = (Count - 1) * sizeof(WCHAR);
+        ZeroMemory(Peer, Count * sizeof(WCHAR));
+        if (RegQueryValueExW(hKey, L"NtpServer", NULL, NULL, (LPBYTE)Peer, &Size) == ERROR_SUCCESS)
+        {
+            End = wcspbrk(Peer, L" ,");
+            if (End)
+                *End = UNICODE_NULL;
+            Found = (Peer[0] != UNICODE_NULL);
+        }
+    }
+
+    RegCloseKey(hKey);
+    return Found;
+}
+
 DWORD
 SetTime(BOOL bAllowSlew)
 {
@@ -264,24 +302,33 @@ SetTime(BOOL bAllowSlew)
 
     DPRINT("Entered SetTime.\n");
 
-    lRet = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\DateTime\\Servers",
-                         0,
-                         KEY_QUERY_VALUE,
-                         &hKey);
-    if (lRet != ERROR_SUCCESS)
+    /* A manual peer list (w32tm /config /manualpeerlist /syncfromflags:manual) is the time
+     * source, as on Windows: its first peer, without the ",0x9"-style flags */
+    if (GetManualPeer(szData, ARRAYSIZE(szData)))
     {
-        return lRet;
+        cbName = (DWORD)(wcslen(szData) + 1) * sizeof(WCHAR);
     }
-
-    lRet = RegQueryValueExW(hKey, NULL, NULL, NULL, (LPBYTE)szData, &cbName);
-    if (lRet == ERROR_SUCCESS)
+    else
     {
-        cbName = sizeof(szData);
-        lRet = RegQueryValueExW(hKey, szData, NULL, NULL, (LPBYTE)szData, &cbName);
-    }
+        lRet = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\DateTime\\Servers",
+                             0,
+                             KEY_QUERY_VALUE,
+                             &hKey);
+        if (lRet != ERROR_SUCCESS)
+        {
+            return lRet;
+        }
 
-    RegCloseKey(hKey);
+        lRet = RegQueryValueExW(hKey, NULL, NULL, NULL, (LPBYTE)szData, &cbName);
+        if (lRet == ERROR_SUCCESS)
+        {
+            cbName = sizeof(szData);
+            lRet = RegQueryValueExW(hKey, szData, NULL, NULL, (LPBYTE)szData, &cbName);
+        }
+
+        RegCloseKey(hKey);
+    }
 
     DPRINT("Time Server is '%S'.\n", szData);
 
