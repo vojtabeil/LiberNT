@@ -1568,3 +1568,58 @@ BOOL WINAPI LookupAccountSidLocalW( PSID sid, WCHAR *name, DWORD *name_len, WCHA
     return LookupAccountSidW( NULL, sid, name, name_len, domain, domain_len, use );
 }
 #endif
+
+#ifdef __REACTOS__
+/* LSA_USER_ACCOUNT_TYPE (ntlsa.h in the Windows SDK) */
+enum
+{
+    UnknownUserAccountType = 0,
+    LocalUserAccountType,
+    PrimaryDomainUserAccountType,
+    ExternalDomainUserAccountType,
+};
+
+/******************************************************************************
+ * LsaLookupUserAccountType   (sechost.@)
+ *
+ * Says where an account comes from: this computer's account database (its
+ * users, and the BUILTIN aliases), the domain the computer is joined to, or
+ * another domain. PowerShell's LocalAccounts module asks this for every
+ * principal it lists.
+ */
+NTSTATUS WINAPI LsaLookupUserAccountType( PSID sid, DWORD *type )
+{
+    static const SID_IDENTIFIER_AUTHORITY nt_authority = { SECURITY_NT_AUTHORITY };
+    struct sddl_domain_context context = {0};
+    SID *domain;
+    BYTE count;
+
+    if (!sid || !type || !IsValidSid( sid ))
+        return STATUS_INVALID_PARAMETER;
+    *type = UnknownUserAccountType;
+
+    if (memcmp( GetSidIdentifierAuthority( sid ), &nt_authority, sizeof(nt_authority) ))
+        return 0 /* STATUS_SUCCESS */;
+    count = *GetSidSubAuthorityCount( sid );
+    if (count >= 1 && *GetSidSubAuthority( sid, 0 ) == SECURITY_BUILTIN_DOMAIN_RID)
+    {
+        *type = LocalUserAccountType;
+        return 0 /* STATUS_SUCCESS */;
+    }
+    if (count < 2 || *GetSidSubAuthority( sid, 0 ) != SECURITY_NT_NON_UNIQUE)
+        return 0 /* STATUS_SUCCESS */;
+
+    /* The account domain, then the primary (joined) domain, minus the account RID */
+    if ((domain = get_domain_sid( &context, WinAccountAdministratorSid )) &&
+        domain->SubAuthorityCount == count - 1 &&
+        !memcmp( domain->SubAuthority, ((SID *)sid)->SubAuthority, (count - 1) * sizeof(DWORD) ))
+        *type = LocalUserAccountType;
+    else if ((domain = get_domain_sid( &context, WinAccountDomainAdminsSid )) &&
+             domain->SubAuthorityCount == count - 1 &&
+             !memcmp( domain->SubAuthority, ((SID *)sid)->SubAuthority, (count - 1) * sizeof(DWORD) ))
+        *type = PrimaryDomainUserAccountType;
+    else
+        *type = ExternalDomainUserAccountType;
+    return 0 /* STATUS_SUCCESS */;
+}
+#endif

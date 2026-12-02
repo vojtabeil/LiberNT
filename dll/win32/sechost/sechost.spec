@@ -147,7 +147,7 @@
 @ stub LsaLookupSids2
 @ stub LsaLookupTranslateNames
 @ stub LsaLookupTranslateSids
-#@ stub LsaLookupUserAccountType
+@ stdcall LsaLookupUserAccountType(ptr ptr)
 @ stdcall LsaOpenPolicy(long ptr long long) advapi32.LsaOpenPolicy
 @ stub LsaOpenSecret
 @ stdcall LsaQueryInformationPolicy(ptr long ptr) advapi32.LsaQueryInformationPolicy
