@@ -378,6 +378,24 @@ static UINT MSI_ApplyPatchW(LPCWSTR szPatchPackage, LPCWSTR szProductCode, LPCWS
     if (!szPatchPackage || !szPatchPackage[0])
         return ERROR_INVALID_PARAMETER;
 
+#ifdef __REACTOS__
+    /* "msiexec /p a.msp;b.msp" (and /update) applies a ';'-separated list in one transaction,
+     * as on Windows: the products to patch come from the first patch, and PATCH carries the
+     * whole list, which the package applies patch by patch (msi_apply_patches) */
+    if (!szProductCode && wcschr( szPatchPackage, ';' ))
+    {
+        WCHAR *first = wcsdup( szPatchPackage );
+
+        if (!first)
+            return ERROR_OUTOFMEMORY;
+        *wcschr( first, ';' ) = 0;
+        r = first[0] ? get_patch_product_codes( first, &codes ) : ERROR_INVALID_PARAMETER;
+        free( first );
+        if (r)
+            return r;
+    }
+    else
+#endif
     if (!szProductCode && (r = get_patch_product_codes( szPatchPackage, &codes )))
         return r;
 
