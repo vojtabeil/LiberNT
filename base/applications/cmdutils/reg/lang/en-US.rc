@@ -5,7 +5,7 @@ STRINGTABLE
     STRING_USAGE, "Usage:\n\
   REG [operation] [parameters]\n\n\
 Supported operations:\n\
-  ADD | COPY | DELETE | EXPORT | IMPORT | QUERY\n\n\
+  ADD | COPY | DELETE | EXPORT | IMPORT | LOAD | QUERY | UNLOAD\n\n\
 For help on a specific operation, type:\n\
   REG [operation] /?\n\n"
 
@@ -121,6 +121,18 @@ For help on a specific operation, type:\n\
   Imports keys, values and data from a given file into the registry.\n\n\
   <file>\n\
      The name and path of the registry file to import.\n\n"
+
+    STRING_LOAD_USAGE, "REG LOAD <key> <file>\n\n\
+  Loads a saved registry hive into a subkey of HKLM or HKU.\n\n\
+  <key>\n\
+     HKLM\\<name> or HKU\\<name>: the subkey the hive is loaded under.\n\n\
+  <file>\n\
+     The name and path of the hive file to load.\n\n"
+
+    STRING_UNLOAD_USAGE, "REG UNLOAD <key>\n\n\
+  Unloads a hive that REG LOAD loaded.\n\n\
+  <key>\n\
+     HKLM\\<name> or HKU\\<name>: the subkey the hive was loaded under.\n\n"
 
     STRING_FILE_NOT_FOUND, "reg: The file '%1' was not found.\n"
     STRING_ESCAPE_SEQUENCE, "reg: Unrecognized escape sequence [\\%1!c!]\n"
