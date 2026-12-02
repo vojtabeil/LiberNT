@@ -1,0 +1,51 @@
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_USAGE "\n\
+Configures and analyzes the local security policy with security templates.\n\n\
+SECEDIT /configure | /export | /import | /validate\n\n\
+Type SECEDIT /<command> without further parameters for the help of a command.\n"
+    IDS_USAGE_CONFIGURE "\n\
+Applies the security settings of a database to this system.\n\n\
+SECEDIT /configure /db filename [/cfg filename] [/overwrite] [/areas area1 area2...]\n\
+                   [/log filename] [/quiet]\n\n\
+  /db filename    The security database. It is created if it does not exist.\n\
+  /cfg filename   A security template that is imported into the database first.\n\
+  /overwrite      Empties the database before the template is imported;\n\
+                  otherwise the template is merged into it, and its settings win.\n\
+  /areas          The areas to apply (all when not given):\n\
+                    SECURITYPOLICY  account policies (password, lockout, logoff),\n\
+                                    audit policy, security registry values\n\
+                    USER_RIGHTS     user rights assignment\n\
+                    GROUP_MGMT, REGKEYS, FILESTORE, SERVICES  (not supported)\n\
+  /log filename   The log file. Default: %windir%\\security\\logs\\scesrv.log\n\
+  /quiet          Prints nothing.\n"
+    IDS_USAGE_EXPORT "\n\
+Writes security settings to a security template.\n\n\
+SECEDIT /export [/db filename] [/mergedpolicy] /cfg filename [/areas area1 area2...]\n\
+                [/log filename] [/quiet]\n\n\
+  /db filename    Exports the contents of this database. Without /db the policy\n\
+                  in effect on this system is exported.\n\
+  /cfg filename   The template to write (Unicode).\n\
+  /mergedpolicy   Accepted; this system has no domain policy to merge.\n\
+  /areas          SECURITYPOLICY and USER_RIGHTS (both when not given).\n\
+  /log filename   The log file. Default: %windir%\\security\\logs\\scesrv.log\n"
+    IDS_USAGE_IMPORT "\n\
+Imports a security template into a database without applying it.\n\n\
+SECEDIT /import /db filename /cfg filename [/overwrite] [/areas area1 area2...]\n\
+                [/log filename] [/quiet]\n"
+    IDS_USAGE_VALIDATE "\n\
+Checks the syntax of a security template.\n\n\
+SECEDIT /validate filename\n"
+    IDS_TASK_SUCCESS "\nThe task has completed successfully.\n"
+    IDS_TASK_WARNINGS "\nThe task has completed. Warnings occurred for some settings; they were not applied.\n"
+    IDS_TASK_ERRORS "\nThe task has completed with errors.\n"
+    IDS_SEE_LOG "See log %s for detail info.\n"
+    IDS_ERROR_INVALID_ARGUMENT "Invalid argument: %s\n"
+    IDS_ERROR_MISSING_VALUE "A value is missing for %s\n"
+    IDS_ERROR_INVALID_AREA "Invalid area: %s\n"
+    IDS_ERROR_NOT_SUPPORTED "%s is not supported on this system.\n"
+    IDS_VALIDATE_OK "\nValidation of the template succeeded.\n"
+    IDS_VALIDATE_FAILED "\nThe template %s is not valid.\n"
+END

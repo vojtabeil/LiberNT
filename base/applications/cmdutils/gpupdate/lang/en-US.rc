@@ -1,0 +1,24 @@
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_USAGE "\n\
+Applies the local Group Policy registry settings.\n\n\
+GPUPDATE [/Target:{Computer | User}] [/Force] [/Wait:<value>] [/Logoff] [/Boot] [/Sync]\n\n\
+  /Target   Only the computer or only the user policy (both when not given).\n\
+            Computer: %SystemRoot%\\System32\\GroupPolicy\\Machine\\Registry.pol\n\
+            User:     %SystemRoot%\\System32\\GroupPolicy\\User\\Registry.pol\n\
+  /Force, /Wait, /Sync\n\
+            Accepted. The policy is always applied completely, before\n\
+            GPUPDATE returns.\n\
+  /Logoff, /Boot\n\
+            Accepted. No setting applied here needs a logoff or a restart.\n\n\
+This system has no domain Group Policy. The local security policy (secedit)\n\
+takes effect when it is configured and is not refreshed here.\n"
+    IDS_UPDATING "Updating policy...\n\n"
+    IDS_COMPUTER_DONE "Computer Policy update has completed successfully.\n\n"
+    IDS_USER_DONE "User Policy update has completed successfully.\n\n"
+    IDS_COMPUTER_FAILED "Computer Policy could not be updated completely: %lu setting(s) of %s were not applied.\n\n"
+    IDS_USER_FAILED "User Policy could not be updated completely: %lu setting(s) of %s were not applied.\n\n"
+    IDS_INVALID_ARGUMENT "Invalid argument: %s\n"
+END
