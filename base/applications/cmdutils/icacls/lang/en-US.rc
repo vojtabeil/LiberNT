@@ -1,0 +1,40 @@
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_USAGE "\n\
+ICACLS name [/T] [/C] [/L] [/Q]\n\
+    Shows the access control list of the named files and directories.\n\n\
+ICACLS name [/grant[:r] Sid:perm[...]] [/deny Sid:perm[...]]\n\
+       [/remove[:g|:d] Sid[...]] [/T] [/C] [/L] [/Q]\n\
+    /grant Sid:perm     Grants access; merged into an existing explicit grant.\n\
+    /grant:r Sid:perm   Grants access, replacing the explicit grants of Sid.\n\
+    /deny Sid:perm      Denies access; a deny of F is shown as (N).\n\
+    /remove[:g|:d] Sid  Removes the explicit grants (:g), denies (:d) or both\n\
+                        of Sid.\n\n\
+ICACLS name /setowner user [/T] [/C] [/L] [/Q]\n\
+ICACLS name /inheritance:e|d|r [/T] [/C] [/L] [/Q]\n\
+    e  enables inheritance\n\
+    d  disables inheritance and keeps the inherited entries as explicit ones\n\
+    r  disables inheritance and removes the inherited entries\n\
+ICACLS name /reset [/T] [/C] [/L] [/Q]\n\
+    Removes the explicit entries; only what is inherited remains.\n\n\
+    /T  also all files and directories below name\n\
+    /C  continues after errors (error messages are still shown)\n\
+    /L  accepted; a symbolic link is handled through its target\n\
+    /Q  does not show the success messages\n\n\
+    Sid is an account name or *S-1-... .\n\
+    perm is a simple right: F (full), M (modify),\n\
+         RX (read and execute), R (read), W (write), D (delete);\n\
+    or specific rights in parentheses, separated by commas:\n\
+         DE RC WDAC WO S AS MA GR GW GE GA RD WD AD REA WEA X DC RA WA\n\
+    preceded by inheritance in parentheses: (OI) object inherit,\n\
+         (CI) container inherit, (IO) inherit only, (NP) do not propagate.\n\n\
+Examples:\n\
+    icacls c:\\web /grant IIS_IUSRS:(OI)(CI)(RX) /T /C\n\
+    icacls c:\\data /inheritance:r /grant Administrators:(OI)(CI)F\n"
+    IDS_PROCESSED "processed file: %s\n"
+    IDS_SUMMARY "Successfully processed %lu files; Failed processing %lu files\n"
+    IDS_INVALID_PARAMETER "Invalid parameter ""%s""\n"
+    IDS_NOT_SUPPORTED "%s is not supported on this system.\n"
+END
