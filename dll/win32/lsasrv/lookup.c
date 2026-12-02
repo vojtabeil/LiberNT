@@ -1962,16 +1962,27 @@ LsapManageSidNameMapping(DWORD OperationType,
     }
 }
 
+/*
+ * The referenced domain of a mapped account is named like the mapping's domain, and its SID
+ * is the account SID without the last part (as for NT SERVICE): a caller of the RID-based
+ * LsaLookupNames - LookupAccountNameW, for one - rebuilds the SID as domain SID + RID, which
+ * then gives the whole account SID back.
+ */
 static NTSTATUS
 LsapAddMappingDomain(PLSAPR_REFERENCED_DOMAIN_LIST DomainsBuffer, PLSAP_SID_NAME_MAPPING Mapping, PULONG DomainIndex)
 {
-    PLSAP_SID_NAME_MAPPING Domain = Mapping;
+    PSID DomainSid;
+    NTSTATUS Status;
 
-    if (Mapping->AccountName.Length != 0)
-        Domain = LsapFindMappingByName(&Mapping->DomainName, NULL);
-    if (Domain == NULL)
-        return STATUS_NOT_FOUND;
-    return LsapAddDomainToDomainsList(DomainsBuffer, &Domain->DomainName, Domain->Sid, DomainIndex);
+    if (Mapping->AccountName.Length == 0)
+        return LsapAddDomainToDomainsList(DomainsBuffer, &Mapping->DomainName, Mapping->Sid, DomainIndex);
+
+    DomainSid = CreateDomainSidFromAccountSid(Mapping->Sid);
+    if (DomainSid == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = LsapAddDomainToDomainsList(DomainsBuffer, &Mapping->DomainName, DomainSid, DomainIndex);
+    MIDL_user_free(DomainSid);
+    return Status;
 }
 
 static NTSTATUS
