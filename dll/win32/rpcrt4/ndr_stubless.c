@@ -1102,6 +1102,27 @@ __ASM_GLOBAL_FUNC( NdrClientCall2,
                    __ASM_CFI(".cfi_def_cfa %esp,4\n\t")
                    __ASM_CFI(".cfi_same_value %ebp\n\t")
                    "ret" )
+#ifdef __REACTOS__
+/* x86 only, Windows 8 and later: as NdrClientCall2, but the procedure's parameters follow the format
+ * string directly instead of being passed by the address of the first one (Windows' NdrClientCall4
+ * calls NdrClientCall2 with the address of its own first variadic argument) */
+__ASM_GLOBAL_FUNC( NdrClientCall4,
+                   "pushl %ebp\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t")
+                   __ASM_CFI(".cfi_rel_offset %ebp,0\n\t")
+                   "movl %esp,%ebp\n\t"
+                   __ASM_CFI(".cfi_def_cfa_register %ebp\n\t")
+                   "push $0\n\t"             /* fpu_stack */
+                   "leal 16(%ebp),%eax\n\t"
+                   "push %eax\n\t"           /* stack */
+                   "push 12(%ebp)\n\t"       /* format */
+                   "push 8(%ebp)\n\t"        /* desc */
+                   "call " __ASM_STDCALL("NdrpClientCall2",16) "\n\t"
+                   "leave\n\t"
+                   __ASM_CFI(".cfi_def_cfa %esp,4\n\t")
+                   __ASM_CFI(".cfi_same_value %ebp\n\t")
+                   "ret" )
+#endif
 #elif defined(__riscv) && (__riscv_xlen == 64)
 /* a2-a7 are the first six variadic slots; the remaining slots begin at the
  * incoming SP. Keep the two regions adjacent for NDR's Win64 offset table. */
