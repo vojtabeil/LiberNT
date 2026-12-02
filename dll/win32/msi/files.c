@@ -332,6 +332,36 @@ static msi_file_state calculate_install_state( MSIPACKAGE *package, MSIFILE *fil
         TRACE("skipping %s (obsoleted by patch)\n", debugstr_w(file->File));
         return msifs_skipped;
     }
+#ifdef __REACTOS__
+    /* A global assembly's target is a temporary copy, so it is always "missing" there. Decide against
+     * the copy in the global assembly cache instead, as Windows does: an assembly that is already
+     * installed (by this product or another one) with the same or a newer file version is kept. Replacing
+     * it would fail anyway while a running process has it loaded */
+    if (msi_is_global_assembly( comp ) && comp->assembly->display_name && file->Version)
+    {
+        WCHAR *gac_path = msi_get_assembly_path( comp->assembly->display_name );
+
+        if (gac_path)
+        {
+            state = msifs_overwrite;
+            if ((file_version = msi_get_disk_file_version( package, gac_path )))
+            {
+                if (msi_compare_file_versions( file_version, file->Version ) >= 0)
+                {
+                    TRACE("keeping %s (in the assembly cache with version %u.%u.%u.%u, new version %s)\n",
+                          debugstr_w(file->File),
+                          HIWORD(file_version->dwFileVersionMS), LOWORD(file_version->dwFileVersionMS),
+                          HIWORD(file_version->dwFileVersionLS), LOWORD(file_version->dwFileVersionLS),
+                          debugstr_w(file->Version));
+                    state = msifs_present;
+                }
+                free( file_version );
+            }
+            free( gac_path );
+            return state;
+        }
+    }
+#endif
     if (msi_get_file_attributes( package, file->TargetPath ) == INVALID_FILE_ATTRIBUTES)
     {
         TRACE("installing %s (missing)\n", debugstr_w(file->File));
