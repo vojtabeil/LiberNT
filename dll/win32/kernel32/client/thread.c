@@ -1224,13 +1224,18 @@ SetThreadStackGuarantee(IN OUT PULONG StackSizeInBytes)
     if (RoundedSize > GuaranteedStackBytes)
     {
         /* Commit the guarantee as guard pages now, so that a large frame
-         * cannot skip over it before the overflow is detected. */
+         * cannot skip over it before the overflow is detected. When the
+         * stack is committed too far down for that (a thread created with
+         * its whole stack committed, as SQL Server's SQLOS creates its
+         * workers), Windows still accepts a guarantee smaller than the stack:
+         * record it, and the stack overflow handling in the kernel keeps it
+         * when the guard page is reached. */
         GuardSize = (SIZE_T)RoundedSize + PAGE_SIZE;
         if (GuardSize >= (ULONG_PTR)Teb->NtTib.StackLimit -
                          (ULONG_PTR)Teb->DeallocationStack)
         {
-            SetLastError(ERROR_INVALID_PARAMETER);
-            return FALSE;
+            Teb->GuaranteedStackBytes = RoundedSize;
+            return TRUE;
         }
 
         GuardBase = (PBYTE)Teb->NtTib.StackLimit - GuardSize;
