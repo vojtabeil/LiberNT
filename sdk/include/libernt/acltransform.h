@@ -241,8 +241,14 @@ RtlpSecurityTransformAce(RTL_SECURITY_ACL_BUFFER *Buffer, PACE_HEADER Ace,
         (Flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)))
     {
         if (ClearInherited) return STATUS_NOT_IMPLEMENTED;
-        EffectiveFlags = (Flags & ~(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
-                                    NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE)) | INHERITED_ACE;
+        /*
+         * The copy that applies here keeps the entry's own origin: an explicit
+         * entry split for generic rights or a creator SID stays explicit, as on
+         * Windows, so the list stays canonical (SQL Server setup's merge of
+         * (A;OICI;FA;;;CO) into a registry key reads it back as such).
+         */
+        EffectiveFlags = Flags & ~(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
+                                   NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE);
         Status = RtlpSecurityEmitAce(Buffer, Ace, EffectiveFlags, TRUE,
                                     Owner, Group, Mapping, NULL);
         if (!NT_SUCCESS(Status)) return Status;
