@@ -1075,6 +1075,23 @@ WSPCloseSocket(IN SOCKET Handle,
     NtClose(Socket->TdiConnectionHandle);
     Socket->TdiConnectionHandle = NULL;
 ok:
+    /*
+     * This process's own handles to the transport objects go with its socket handle even when
+     * the endpoint lives on in another process (WSADuplicateSocket, inheritance). Kept, they hold
+     * the connection open after its last holder closes it, so the peer is never told: a client of
+     * the Net.Tcp port sharing service waited for an answer from a service that had exited.
+     */
+    if (Socket->TdiAddressHandle != NULL)
+    {
+        NtClose(Socket->TdiAddressHandle);
+        Socket->TdiAddressHandle = NULL;
+    }
+    if (Socket->TdiConnectionHandle != NULL)
+    {
+        NtClose(Socket->TdiConnectionHandle);
+        Socket->TdiConnectionHandle = NULL;
+    }
+
     EnterCriticalSection(&SocketListLock);
     if (SocketListHead == Socket)
     {
