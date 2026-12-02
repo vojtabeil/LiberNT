@@ -7,6 +7,8 @@
 
 #include "ndis6_wdi.h"
 #include "ndis6_rnr.h"
+#include "ndis6_wdi_caps.h"
+#include "ndis6_wdi_ihv.h"
 
 #define NDIS6_WDI_BSS_LIFETIME      (120ULL * 10000000ULL)
 #define NDIS6_WDI_BEACON_PERIOD     100
@@ -48,6 +50,7 @@ static NDIS_OID Ndis6WdiSupportedOids[] =
     OID_DOT11_CURRENT_PACKET_FILTER,
     OID_DOT11_CURRENT_PHY_TYPE,
     OID_DOT11_SUPPORTED_PHY_TYPES,
+    OID_DOT11_EXTSTA_CAPABILITY,
     OID_DOT11_NIC_POWER_STATE,
     OID_DOT11_HARDWARE_PHY_STATE,
     OID_DOT11_MAC_ADDRESS,
@@ -80,6 +83,7 @@ static NDIS_OID Ndis6WdiSupportedOids[] =
     OID_DOT11_CIPHER_DEFAULT_KEY,
     OID_DOT11_CIPHER_DEFAULT_KEY_ID,
     OID_DOT11_CIPHER_KEY_MAPPING_KEY,
+    OID_DOT11_NIC_SPECIFIC_EXTENSION,
 };
 
 static
@@ -539,6 +543,11 @@ Ndis6WdiDot11ParseCapabilities(
 
     if (Ndis6WdiTlvFind(Tlvs, Length, WDI_TLV_STATION_ATTRIBUTES, &Container))
     {
+        if (Ndis6WdiTlvFind(Container.Value, Container.Length, WDI_TLV_STATION_CAPABILITIES, &Tlv))
+        {
+            Wdi->BssListCached = Ndis6WdiStationCapsBssListCached(Tlv.Value, Tlv.Length);
+            Wdi->HaveExtStaCapability = Ndis6WdiStationCapsExtSta(Tlv.Value, Tlv.Length, &Wdi->ExtStaCapability);
+        }
         if (Ndis6WdiTlvFind(Container.Value, Container.Length, WDI_TLV_UNICAST_ALGORITHM_LIST, &Tlv))
             Wdi->UnicastPairCount = Ndis6WdiParsePairs(&Tlv, Wdi->UnicastPairs);
         if (Ndis6WdiTlvFind(Container.Value, Container.Length, WDI_TLV_MULTICAST_DATA_ALGORITHM_LIST, &Tlv))
@@ -895,19 +904,21 @@ Ndis6WdiQuery(
         }
         case OID_DOT11_CURRENT_PHY_TYPE:
             return Ndis6WdiQueryUlong(Request, (ULONG)Dot11->CurrentPhyType);
+        case OID_DOT11_EXTSTA_CAPABILITY:
+            if (!Wdi->HaveExtStaCapability)
+                return NDIS_STATUS_NOT_SUPPORTED;
+            return Ndis6WdiQueryBuffer(Request, &Wdi->ExtStaCapability, sizeof(Wdi->ExtStaCapability));
         case OID_DOT11_SUPPORTED_PHY_TYPES:
         {
-            UCHAR Buffer[FIELD_OFFSET(DOT11_PHY_TYPE_LIST, dot11PhyType) + NDIS6_WDI_MAX_PHY_TYPES * sizeof(DOT11_PHY_TYPE)];
-            PDOT11_PHY_TYPE_LIST List = (PDOT11_PHY_TYPE_LIST)Buffer;
+            UCHAR Buffer[FIELD_OFFSET(DOT11_SUPPORTED_PHY_TYPES, dot11PHYType) + NDIS6_WDI_MAX_PHY_TYPES * sizeof(DOT11_PHY_TYPE)];
+            PDOT11_SUPPORTED_PHY_TYPES List = (PDOT11_SUPPORTED_PHY_TYPES)Buffer;
 
+            ASSERT(Wdi->PhyTypeCount <= NDIS6_WDI_MAX_PHY_TYPES);
             RtlZeroMemory(Buffer, sizeof(Buffer));
-            List->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
-            List->Header.Revision = DOT11_PHY_TYPE_LIST_REVISION_1;
-            List->Header.Size = sizeof(DOT11_PHY_TYPE_LIST);
             List->uNumOfEntries = Wdi->PhyTypeCount;
             List->uTotalNumOfEntries = Wdi->PhyTypeCount;
-            RtlCopyMemory(List->dot11PhyType, Wdi->PhyTypes, Wdi->PhyTypeCount * sizeof(DOT11_PHY_TYPE));
-            return Ndis6WdiQueryBuffer(Request, Buffer, FIELD_OFFSET(DOT11_PHY_TYPE_LIST, dot11PhyType) + Wdi->PhyTypeCount * sizeof(DOT11_PHY_TYPE));
+            RtlCopyMemory(List->dot11PHYType, Wdi->PhyTypes, Wdi->PhyTypeCount * sizeof(DOT11_PHY_TYPE));
+            return Ndis6WdiQueryBuffer(Request, Buffer, FIELD_OFFSET(DOT11_SUPPORTED_PHY_TYPES, dot11PHYType) + Wdi->PhyTypeCount * sizeof(DOT11_PHY_TYPE));
         }
         case OID_DOT11_CURRENT_PHY_ID:
             return Ndis6WdiQueryUlong(Request, 0);
@@ -1268,6 +1279,95 @@ Ndis6WdiSet(
 
 static
 NDIS_STATUS
+Ndis6WdiJobEnumBssList(
+    _In_ PNDIS6_WDI_ADAPTER Wdi,
+    _In_ PNDIS_OID_REQUEST Request)
+{
+    NDIS6_WDI_TLV_BUILDER Tlvs;
+    NDIS_STATUS Status;
+    ULONG Written;
+    ULONG Needed;
+
+    ASSERT(Wdi->BssListCached);
+    ASSERT(Request->RequestType == NdisRequestMethod);
+
+    Ndis6WdiTlvInit(&Tlvs);
+    Ndis6WdiTlvAdd(&Tlvs, WDI_TLV_SSID, NULL, 0);
+    Status = Ndis6WdiProperty(Wdi, WDI_GET_BSS_ENTRY_LIST, Wdi->PortId, &Tlvs, NULL, NULL);
+    Ndis6WdiTlvFree(&Tlvs);
+    if (Status != NDIS_STATUS_SUCCESS)
+        DbgPrint("WDI: BSS list cache query failed 0x%08lx\n", Status);
+    Ndis6WdiWaitForQueuedIndications(Wdi);
+
+    Status = Ndis6WdiBuildBssList(Wdi,
+                                  Request->DATA.METHOD_INFORMATION.InformationBuffer,
+                                  Request->DATA.METHOD_INFORMATION.OutputBufferLength,
+                                  &Written,
+                                  &Needed);
+    Request->DATA.METHOD_INFORMATION.BytesWritten = Written;
+    Request->DATA.METHOD_INFORMATION.BytesNeeded = Needed;
+    Request->DATA.METHOD_INFORMATION.BytesRead = Request->DATA.METHOD_INFORMATION.InputBufferLength;
+    return Status;
+}
+
+static
+NDIS_STATUS
+Ndis6WdiJobIhvRequest(
+    _In_ PNDIS6_WDI_ADAPTER Wdi,
+    _In_ PNDIS_OID_REQUEST Request)
+{
+    NDIS6_WDI_TLV_BUILDER Tlvs;
+    NDIS6_WDI_TLV Data;
+    PUCHAR Response;
+    ULONG ResponseLength;
+    ULONG Written;
+    ULONG Needed;
+    NDIS_STATUS Status;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(Request->RequestType == NdisRequestMethod);
+    ASSERT(Request->DATA.METHOD_INFORMATION.Oid == OID_DOT11_NIC_SPECIFIC_EXTENSION);
+
+    Request->DATA.METHOD_INFORMATION.BytesWritten = 0;
+    Request->DATA.METHOD_INFORMATION.BytesNeeded = 0;
+    if (Request->DATA.METHOD_INFORMATION.InputBufferLength > MAXUSHORT)
+        return NDIS_STATUS_INVALID_LENGTH;
+
+    Ndis6WdiTlvInit(&Tlvs);
+    if (Request->DATA.METHOD_INFORMATION.InputBufferLength != 0)
+    {
+        Ndis6WdiTlvAdd(&Tlvs,
+                       WDI_TLV_IHV_DATA,
+                       Request->DATA.METHOD_INFORMATION.InformationBuffer,
+                       Request->DATA.METHOD_INFORMATION.InputBufferLength);
+    }
+    Status = Ndis6WdiProperty(Wdi, WDI_IHV_REQUEST, Wdi->PortId, &Tlvs, &Response, &ResponseLength);
+    Ndis6WdiTlvFree(&Tlvs);
+    Request->DATA.METHOD_INFORMATION.BytesRead = Request->DATA.METHOD_INFORMATION.InputBufferLength;
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
+
+    ASSERT(Response != NULL || ResponseLength == 0);
+    if (!Ndis6WdiTlvFind(Response, ResponseLength, WDI_TLV_IHV_DATA, &Data))
+    {
+        Data.Value = NULL;
+        Data.Length = 0;
+    }
+    Status = Ndis6WdiIhvCopyResponse(Data.Value,
+                                     Data.Length,
+                                     Request->DATA.METHOD_INFORMATION.InformationBuffer,
+                                     Request->DATA.METHOD_INFORMATION.OutputBufferLength,
+                                     &Written,
+                                     &Needed);
+    Request->DATA.METHOD_INFORMATION.BytesWritten = Written;
+    Request->DATA.METHOD_INFORMATION.BytesNeeded = Needed;
+    if (Response != NULL)
+        ExFreePoolWithTag(Response, NDIS6_WDI_TAG);
+    return Status;
+}
+
+static
+NDIS_STATUS
 Ndis6WdiMethod(
     _In_ PNDIS6_WDI_ADAPTER Wdi,
     _In_ PNDIS_OID_REQUEST Request,
@@ -1281,6 +1381,7 @@ Ndis6WdiMethod(
         case OID_DOT11_CONNECT_REQUEST:
         case OID_DOT11_DISCONNECT_REQUEST:
         case OID_DOT11_RESET_REQUEST:
+        case OID_DOT11_NIC_SPECIFIC_EXTENSION:
             *Queue = TRUE;
             return NDIS_STATUS_PENDING;
 
@@ -1290,6 +1391,11 @@ Ndis6WdiMethod(
             ULONG Needed;
             NDIS_STATUS Status;
 
+            if (Wdi->BssListCached)
+            {
+                *Queue = TRUE;
+                return NDIS_STATUS_PENDING;
+            }
             Status = Ndis6WdiBuildBssList(Wdi,
                                           Request->DATA.METHOD_INFORMATION.InformationBuffer,
                                           Request->DATA.METHOD_INFORMATION.OutputBufferLength,
@@ -1572,6 +1678,7 @@ Ndis6WdiSendPrivacyExemptions(
 
     KeAcquireSpinLock(&Wdi->StateLock, &OldIrql);
     Count = Wdi->Dot11.ExemptionCount;
+    ASSERT(Count <= RTL_NUMBER_OF(Exemptions));
     RtlCopyMemory(Exemptions, Wdi->Dot11.Exemptions, Count * sizeof(DOT11_PRIVACY_EXEMPTION));
     KeReleaseSpinLock(&Wdi->StateLock, OldIrql);
 
@@ -2928,6 +3035,7 @@ Ndis6WdiBssTransition(
     Token = Wdi->Dot11.BtmToken;
     Mode = Wdi->Dot11.BtmMode;
     ListedCount = Wdi->Dot11.BtmCandidateCount;
+    ASSERT(ListedCount <= RTL_NUMBER_OF(Listed));
     RtlCopyMemory(Listed, Wdi->Dot11.BtmCandidates, ListedCount * sizeof(DOT11_MAC_ADDRESS));
     KeReleaseSpinLock(&Wdi->StateLock, OldIrql);
 
@@ -3022,6 +3130,9 @@ Ndis6WdiDot11RunJob(
         case OID_DOT11_SCAN_REQUEST:
             Status = Ndis6WdiJobScan(Wdi, Request);
             break;
+        case OID_DOT11_ENUM_BSS_LIST:
+            Status = Ndis6WdiJobEnumBssList(Wdi, Request);
+            break;
         case OID_DOT11_CONNECT_REQUEST:
             Status = Ndis6WdiJobConnect(Wdi, Request);
             break;
@@ -3053,6 +3164,9 @@ Ndis6WdiDot11RunJob(
             break;
         case OID_DOT11_PRIVACY_EXEMPTION_LIST:
             Status = Ndis6WdiJobPrivacyExemption(Wdi, Request);
+            break;
+        case OID_DOT11_NIC_SPECIFIC_EXTENSION:
+            Status = Ndis6WdiJobIhvRequest(Wdi, Request);
             break;
         default:
             Status = NDIS_STATUS_NOT_SUPPORTED;

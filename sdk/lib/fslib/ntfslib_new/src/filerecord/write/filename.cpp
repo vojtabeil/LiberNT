@@ -52,7 +52,7 @@ UpdateIndexNodeInformation(
     _In_ UINT32 Fields,
     _In_ ULONGLONG AllocatedSize,
     _In_ ULONGLONG DataSize,
-    _In_ USHORT PackedEaSize,
+    _In_ ULONG EaInformation,
     _In_ ULONG ReparseTag,
     _In_ ULONG StorageFlags)
 {
@@ -72,6 +72,7 @@ UpdateIndexNodeInformation(
     if (!Header ||
         HeaderBytes < sizeof(*Header) ||
         Header->IndexOffset < sizeof(*Header) ||
+        (Header->IndexOffset & 7) != 0 ||
         Header->IndexOffset > Header->TotalIndexSize ||
         Header->TotalIndexSize > Header->AllocatedSize ||
         Header->AllocatedSize > HeaderBytes ||
@@ -148,17 +149,13 @@ UpdateIndexNodeInformation(
         {
             MatchedName->Flags &=
                 ~FILE_PERM_REPARSE_PT;
-            MatchedName->Extended.EAInfo.PackedEASize =
-                PackedEaSize;
-            MatchedName->Extended.EAInfo.Padding = 0;
+            NtfsSetFileNameEaInformation(MatchedName, EaInformation);
         }
     }
     if ((Fields & NTFS_FILE_NAME_UPDATE_EA_SIZE) &&
         !(MatchedName->Flags & FILE_PERM_REPARSE_PT))
     {
-        MatchedName->Extended.EAInfo.PackedEASize =
-            PackedEaSize;
-        MatchedName->Extended.EAInfo.Padding = 0;
+        NtfsSetFileNameEaInformation(MatchedName, EaInformation);
     }
     if (Fields & NTFS_FILE_NAME_UPDATE_ARCHIVE)
         MatchedName->Flags |= FILE_PERM_ARCHIVE;
@@ -188,22 +185,18 @@ FileRecord::UpdateParentIndexEntry(
     _In_ UINT32 Fields,
     _In_ ULONGLONG AllocatedSize,
     _In_ ULONGLONG DataSize,
-    _In_ USHORT PackedEaSize,
+    _In_ ULONG EaInformation,
     _In_ ULONG ReparseTag,
     _In_ ULONG StorageFlags)
 {
     PFileRecord Parent = NULL;
     PFileRecord IndexRootOwner;
     PAttribute IndexRootAttribute;
-    PAttribute IndexAllocationAttribute;
-    PAttribute BitmapAttribute;
     PIndexRootEx IndexRoot;
-    PUCHAR Bitmap = NULL;
     PUCHAR IndexBufferData = NULL;
+    PNtfsLookupSlot Pinned = NULL;
     ULONGLONG ParentRecordNumber;
-    ULONGLONG AllocationLength;
     ULONGLONG AllocationUnit;
-    ULONG BitmapLength = 0;
     ULONG IndexRecordSize;
     USHORT ParentSequence;
     IndexSearchKey Key;
@@ -269,7 +262,7 @@ FileRecord::UpdateParentIndexEntry(
         IndexRecordSize %
             DiskVolume->BytesPerSector != 0 ||
         IndexRoot->ClusPerIndexRec !=
-            (UCHAR)DiskVolume->ClustersPerIndexRecord)
+            IndexRootClustersPerIndexRecord(DiskVolume))
     {
         Status = STATUS_FILE_CORRUPT_ERROR;
         goto Done;
@@ -314,7 +307,7 @@ FileRecord::UpdateParentIndexEntry(
         Fields,
         AllocatedSize,
         DataSize,
-        PackedEaSize,
+        EaInformation,
         ReparseTag,
         StorageFlags);
     if (NT_SUCCESS(Status))
@@ -335,34 +328,6 @@ FileRecord::UpdateParentIndexEntry(
     goto Done;
 
 SearchAllocation:
-    IndexAllocationAttribute = Parent->GetAttribute(
-        TypeIndexAllocation,
-        const_cast<PWSTR>(NtfsI30Name));
-    BitmapAttribute = Parent->GetAttribute(
-        TypeBitmap,
-        const_cast<PWSTR>(NtfsI30Name));
-    if (!IndexAllocationAttribute ||
-        !IndexAllocationAttribute->IsNonResident ||
-        !BitmapAttribute)
-    {
-        Status = STATUS_FILE_CORRUPT_ERROR;
-        goto Done;
-    }
-
-    Status = Parent->ReadAttributeAlloc(BitmapAttribute,
-                                        &Bitmap,
-                                        &BitmapLength);
-    if (!NT_SUCCESS(Status) ||
-        !Bitmap ||
-        BitmapLength == 0)
-    {
-        if (NT_SUCCESS(Status))
-            Status = STATUS_FILE_CORRUPT_ERROR;
-        goto Done;
-    }
-
-    AllocationLength =
-        GetAttributeDataSize(IndexAllocationAttribute);
     AllocationUnit =
         IndexRecordSize < BytesPerCluster(DiskVolume)
             ? DiskVolume->BytesPerSector
@@ -373,24 +338,10 @@ SearchAllocation:
         goto Done;
     }
 
-    IndexBufferData =
-        new(PagedPool, TAG_NTFS) UCHAR[IndexRecordSize];
-    if (!IndexBufferData)
-    {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Done;
-    }
-
     while (Descend)
     {
         PIndexBuffer NodeBuffer;
-        LARGE_INTEGER WriteOffset;
-        ULONGLONG AllocationOffset;
-        ULONGLONG ExpectedVCN;
-        ULONGLONG RecordNumber;
-        ULONG BytesRemaining;
-        ULONG WriteLength;
-        UCHAR Mask;
+        ULONGLONG NodeVcn = ChildVcn;
 
         if (VisitedCount == RTL_NUMBER_OF(VisitedVcns) ||
             ChildVcn > ~(ULONGLONG)0 / AllocationUnit)
@@ -407,67 +358,11 @@ SearchAllocation:
             }
         }
         VisitedVcns[VisitedCount++] = ChildVcn;
-        AllocationOffset = ChildVcn * AllocationUnit;
-        if (AllocationOffset % IndexRecordSize != 0)
-        {
-            Status = STATUS_FILE_CORRUPT_ERROR;
-            goto Done;
-        }
-        RecordNumber = AllocationOffset / IndexRecordSize;
-        if ((RecordNumber >> 3) >= BitmapLength)
-        {
-            Status = STATUS_FILE_CORRUPT_ERROR;
-            goto Done;
-        }
-        Mask = (UCHAR)(1u << (RecordNumber & 7));
-        if (!(Bitmap[RecordNumber >> 3] & Mask))
-        {
-            Status = STATUS_FILE_CORRUPT_ERROR;
-            goto Done;
-        }
-        if (AllocationOffset > AllocationLength ||
-            IndexRecordSize >
-                AllocationLength - AllocationOffset ||
-            AllocationOffset % AllocationUnit != 0)
-        {
-            Status = STATUS_FILE_CORRUPT_ERROR;
-            goto Done;
-        }
-        ExpectedVCN =
-            AllocationOffset / AllocationUnit;
 
-        BytesRemaining = IndexRecordSize;
-        Status = Parent->CopyData(
-            IndexAllocationAttribute,
-            IndexBufferData,
-            &BytesRemaining,
-            AllocationOffset);
-        if (!NT_SUCCESS(Status) ||
-            BytesRemaining != 0)
-        {
-            if (NT_SUCCESS(Status))
-                Status = STATUS_END_OF_FILE;
+        Status = PinIndexNode(DiskVolume, Parent, NtfsI30Name, IndexRecordSize, AllocationUnit, ChildVcn, &Pinned);
+        if (!NT_SUCCESS(Status))
             goto Done;
-        }
-
-        NodeBuffer =
-            reinterpret_cast<PIndexBuffer>(
-                IndexBufferData);
-        Status = NtfsApplyFixup(
-            &NodeBuffer->RecordHeader,
-            IndexRecordSize,
-            DiskVolume->BytesPerSector);
-        if (!NT_SUCCESS(Status) ||
-            RtlCompareMemory(
-                NodeBuffer->RecordHeader.TypeID,
-                "INDX",
-                4) != 4 ||
-            NodeBuffer->VCN != ExpectedVCN)
-        {
-            Status = STATUS_FILE_CORRUPT_ERROR;
-            goto Done;
-        }
-
+        NodeBuffer = reinterpret_cast<PIndexBuffer>(Pinned->Buffer);
         Status = NtfsFindIndexInsertionPoint(
             DiskVolume,
             &NodeBuffer->IndexHeader,
@@ -476,7 +371,8 @@ SearchAllocation:
             &EntryOffset,
             &ChildVcn,
             &Descend,
-            &FoundExact);
+            &FoundExact,
+            &Pinned->Table);
         if (!NT_SUCCESS(Status))
             goto Done;
         if (!FoundExact)
@@ -487,6 +383,19 @@ SearchAllocation:
             goto Done;
         }
 
+        /* Only the node holding the name changes: it is edited in a copy of its own. */
+        IndexBufferData =
+            new(PagedPool, TAG_NTFS) UCHAR[IndexRecordSize];
+        if (!IndexBufferData)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Done;
+        }
+        RtlCopyMemory(IndexBufferData, Pinned->Buffer, IndexRecordSize);
+        DiskVolume->ReleaseLookupSlot(Pinned);
+        Pinned = NULL;
+        NodeBuffer = reinterpret_cast<PIndexBuffer>(IndexBufferData);
+
         Status = UpdateIndexNodeInformation(
             &NodeBuffer->IndexHeader,
             IndexRecordSize -
@@ -496,7 +405,7 @@ SearchAllocation:
             Fields,
             AllocatedSize,
             DataSize,
-            PackedEaSize,
+            EaInformation,
             ReparseTag,
             StorageFlags);
         if (Status == STATUS_NOT_FOUND)
@@ -504,36 +413,17 @@ SearchAllocation:
         if (!NT_SUCCESS(Status))
             goto Done;
 
-        Status = NtfsCommitFixup(
-            &NodeBuffer->RecordHeader,
-            IndexRecordSize,
-            DiskVolume->BytesPerSector);
-        if (!NT_SUCCESS(Status))
-            goto Done;
-
-        WriteOffset.QuadPart =
-            (LONGLONG)AllocationOffset;
-        WriteLength = IndexRecordSize;
-        DiskVolume->IndexWorkBufferValid = FALSE;
-        Status = Parent->WriteFileData(
-            TypeIndexAllocation,
-            const_cast<PWSTR>(NtfsI30Name),
-            IndexBufferData,
-            &WriteLength,
-            &WriteOffset);
-        if (NT_SUCCESS(Status) &&
-            WriteLength != IndexRecordSize)
-        {
-            Status = STATUS_END_OF_FILE;
-        }
+        Status = WriteIndexNode(DiskVolume, Parent, NtfsI30Name, NodeVcn, AllocationUnit, IndexRecordSize,
+                                IndexBufferData);
         goto Done;
     }
 
     Status = STATUS_FILE_CORRUPT_ERROR;
 
 Done:
+    if (Pinned)
+        DiskVolume->ReleaseLookupSlot(Pinned);
     delete[] IndexBufferData;
-    delete[] Bitmap;
     delete Parent;
     return Status;
 }
@@ -554,13 +444,13 @@ FileRecord::SynchronizeFileNameSizes(
 
 NTSTATUS
 FileRecord::SynchronizeFileNameEaSize(
-    _In_ USHORT PackedEaSize)
+    _In_ ULONG EaInformation)
 {
     return SynchronizeFileNameInformation(
         NTFS_FILE_NAME_UPDATE_EA_SIZE,
         0,
         0,
-        PackedEaSize,
+        EaInformation,
         0,
         0);
 }
@@ -570,7 +460,7 @@ FileRecord::SynchronizeFileNameInformation(
     _In_ UINT32 Fields,
     _In_ ULONGLONG AllocatedSize,
     _In_ ULONGLONG DataSize,
-    _In_ USHORT PackedEaSize,
+    _In_ ULONG EaInformation,
     _In_ ULONG ReparseTag,
     _In_ ULONG StorageFlags)
 {
@@ -590,12 +480,92 @@ FileRecord::SynchronizeFileNameInformation(
     {
         return STATUS_FILE_CORRUPT_ERROR;
     }
+    if (Header->BaseFileRecord != 0)
+    {
+        /* An extension record holds no names; its base record carries them. */
+        ASSERT(BaseRecordOwner);
+        return BaseRecordOwner
+            ? BaseRecordOwner->SynchronizeFileNameInformation(Fields,
+                                                              AllocatedSize,
+                                                              DataSize,
+                                                              EaInformation,
+                                                              ReparseTag,
+                                                              StorageFlags)
+            : STATUS_SUCCESS;
+    }
+    if (FileNameUpdatesDeferred)
+    {
+        if (Fields & NTFS_FILE_NAME_UPDATE_SIZES)
+        {
+            PendingAllocatedSize = AllocatedSize;
+            PendingDataSize = DataSize;
+        }
+        if (Fields & (NTFS_FILE_NAME_UPDATE_EA_SIZE | NTFS_FILE_NAME_UPDATE_REPARSE_TAG))
+            PendingEaInformation = EaInformation;
+        if (Fields & NTFS_FILE_NAME_UPDATE_REPARSE_TAG)
+            PendingReparseTag = ReparseTag;
+        if (Fields & NTFS_FILE_NAME_UPDATE_STORAGE_FLAGS)
+            PendingStorageFlags = StorageFlags;
+        PendingFileNameFields |= Fields;
+        return STATUS_SUCCESS;
+    }
 
     FileReference =
         ((ULONGLONG)Header->SequenceNumber << 48) |
         RecordNumber;
-    Offset = Header->AttributeOffset;
 
+    /* Names in extension records are listed; every name's parent entry carries the copy. */
+    if (FindAttributeInRecord(TypeAttributeList, NULL, NULL))
+    {
+        ULONG ListOffset = 0;
+
+        for (;;)
+        {
+            PAttribute Attribute = NULL;
+            PFileNameEx FileName;
+
+            Status = FindNextAttributeFromList(TypeFileName, &ListOffset, &Attribute);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            if (!Attribute)
+                break;
+            if (Attribute->IsNonResident ||
+                Attribute->Resident.DataOffset < 0x18 ||
+                Attribute->Resident.DataOffset > Attribute->Length ||
+                Attribute->Resident.DataLength < FIELD_OFFSET(FileNameEx, Name) ||
+                Attribute->Resident.DataLength >
+                    Attribute->Length - Attribute->Resident.DataOffset)
+            {
+                return STATUS_FILE_CORRUPT_ERROR;
+            }
+            FileName = reinterpret_cast<PFileNameEx>(GetResidentDataPointer(Attribute));
+            if (FileName->NameLength * sizeof(WCHAR) >
+                Attribute->Resident.DataLength - FIELD_OFFSET(FileNameEx, Name))
+            {
+                return STATUS_FILE_CORRUPT_ERROR;
+            }
+            if (Fields & NTFS_FILE_NAME_UPDATE_BASIC)
+                ApplyBasicInformationToFileName(FileName);
+            Status = UpdateParentIndexEntry(FileName,
+                                            FileReference,
+                                            Fields,
+                                            AllocatedSize,
+                                            DataSize,
+                                            EaInformation,
+                                            ReparseTag,
+                                            StorageFlags);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        return UpdateFileNameInformation(Fields,
+                                         AllocatedSize,
+                                         DataSize,
+                                         EaInformation,
+                                         ReparseTag,
+                                         StorageFlags);
+    }
+
+    Offset = Header->AttributeOffset;
     while (Offset < Header->ActualSize)
     {
         PAttribute Attribute;
@@ -655,7 +625,7 @@ FileRecord::SynchronizeFileNameInformation(
                 Fields,
                 AllocatedSize,
                 DataSize,
-                PackedEaSize,
+                EaInformation,
                 ReparseTag,
                 StorageFlags);
             if (!NT_SUCCESS(Status))
@@ -669,7 +639,60 @@ FileRecord::SynchronizeFileNameInformation(
         Fields,
         AllocatedSize,
         DataSize,
-        PackedEaSize,
+        EaInformation,
         ReparseTag,
         StorageFlags);
+}
+
+NTSTATUS
+FileRecord::DeferFileNameUpdates(
+    _In_ BOOLEAN Defer)
+{
+    if (!Header || Header->BaseFileRecord != 0 || !DiskVolume)
+        return STATUS_INVALID_PARAMETER;
+    if (Defer)
+    {
+        FileNameUpdatesDeferred = TRUE;
+        return STATUS_SUCCESS;
+    }
+    FileNameUpdatesDeferred = FALSE;
+    return FlushFileNameUpdates();
+}
+
+NTSTATUS
+FileRecord::FlushFileNameUpdates()
+{
+    const UINT32 FlagFields = NTFS_FILE_NAME_UPDATE_ARCHIVE |
+                              NTFS_FILE_NAME_UPDATE_REPARSE_TAG |
+                              NTFS_FILE_NAME_UPDATE_STORAGE_FLAGS;
+    UINT32 Fields = PendingFileNameFields;
+    BOOLEAN Deferred = FileNameUpdatesDeferred;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    ASSERT(Fields == 0 || (Header && Header->BaseFileRecord == 0));
+    ASSERT((Fields & ~NTFS_FILE_NAME_UPDATE_ALL) == 0);
+    if (Fields == 0)
+        return STATUS_SUCCESS;
+    PendingFileNameFields = 0;
+    FileNameUpdatesDeferred = FALSE;
+    /* The basic copy rewrites the entry flags, so flag changes follow it. */
+    if ((Fields & NTFS_FILE_NAME_UPDATE_BASIC) && (Fields & FlagFields))
+    {
+        Status = SynchronizeFileNameInformation(NTFS_FILE_NAME_UPDATE_BASIC, 0, 0, 0, 0, 0);
+        Fields &= ~NTFS_FILE_NAME_UPDATE_BASIC;
+    }
+    if (NT_SUCCESS(Status))
+    {
+        Status = SynchronizeFileNameInformation(Fields,
+                                                PendingAllocatedSize,
+                                                PendingDataSize,
+                                                PendingEaInformation,
+                                                PendingReparseTag,
+                                                PendingStorageFlags);
+    }
+    if (NT_SUCCESS(Status))
+        Status = DiskVolume->MFT->WriteFileRecordToMFT(this);
+    FileNameUpdatesDeferred = Deferred;
+    ASSERT(PendingFileNameFields == 0);
+    return Status;
 }

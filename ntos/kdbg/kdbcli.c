@@ -23,18 +23,15 @@ BOOLEAN ExpKdbgExtPfn(ULONG Argc, PCHAR Argv[]);
 BOOLEAN ExpKdbgExtVad(ULONG Argc, PCHAR Argv[]);
 BOOLEAN ExpKdbgExtAddress(ULONG Argc, PCHAR Argv[]);
 BOOLEAN ExpKdbgExtVm(ULONG Argc, PCHAR Argv[]);
-#if DBG
-BOOLEAN ExpKdbgExtHandle(ULONG Argc, PCHAR Argv[]);
 BOOLEAN ExpKdbgExtPool(ULONG Argc, PCHAR Argv[]);
 BOOLEAN ExpKdbgExtPoolUsed(ULONG Argc, PCHAR Argv[]);
 BOOLEAN ExpKdbgExtPoolFind(ULONG Argc, PCHAR Argv[]);
+#if DBG
+BOOLEAN ExpKdbgExtHandle(ULONG Argc, PCHAR Argv[]);
 #endif
 #endif
 
 /* GLOBALS ********************************************************************/
-
-/* The commands to run the first time the machine stops, if any were found */
-volatile PCHAR KdbInitFileBuffer = NULL;
 
 /* PRIVATE DATA ***************************************************************/
 
@@ -43,10 +40,23 @@ volatile PCHAR KdbInitFileBuffer = NULL;
 #define KDB_CALLBACK_MAX        8
 #define KDB_DEFAULT_SCREEN_ROWS 24
 #define KDB_DUMP_BYTES_PER_LINE 16
-#define KDB_LOG_CHUNK           512
 #define KDB_MAXIMUM_FLOATING_REGISTER 16
 #define KDB_MAXIMUM_THREADS     65536
 #define KDB_MAXIMUM_COMMAND_DEPTH 16
+
+/* The most one command shows or goes over, so that a typo in a count does not run for hours */
+#define KDB_MAXIMUM_DUMP_BYTES  0x100000
+#define KDB_MAXIMUM_INSTRUCTIONS 0x10000
+#define KDB_DEFAULT_TEXT_LENGTH 256
+#define KDB_TEXT_PER_LINE       48
+
+/* As long as a breakpoint's condition may be; the breakpoint keeps a copy of it */
+#define KDB_CONDITION_MAX       128
+
+/* How many commands may be run at every stop */
+#define KDB_DISPLAY_MAX         8
+#define KDB_DEFAULT_LOG_BYTES   4096
+#define KDB_MAXIMUM_LOG_BYTES   (32 * 1024)
 
 typedef BOOLEAN (*PKDB_COMMAND_ROUTINE)(ULONG Argc, PCHAR Argv[]);
 
@@ -65,10 +75,6 @@ static BOOLEAN KdbpOutputAborted = FALSE;
 /* Whether the last command asked for the machine to run again */
 static BOOLEAN KdbpLeaveLoop = FALSE;
 
-/* Set once the init file has been run, so it only runs once */
-static BOOLEAN KdbpInitFileInterpreted = FALSE;
-static BOOLEAN KdbpInitFileRunning = FALSE;
-
 /* Whether a bug check was asked for at the prompt */
 
 static PVOID KdbpCliCallbacks[KDB_CALLBACK_MAX];
@@ -86,6 +92,10 @@ static PKDB_KTRAP_FRAME KdbpViewContext;
 static CONTEXT KdbpRecordContext;
 static CONTEXT KdbpFrameContext;
 static BOOLEAN KdbpFrameSelected;
+
+/* What a p with a count still has to step, and what runs at every stop */
+static ULONG KdbpPendingStepOvers;
+static CHAR KdbpDisplays[KDB_DISPLAY_MAX][KDB_BREAKPOINT_COMMANDS_MAX];
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
@@ -167,7 +177,7 @@ KdbpPager(
         KdbpLinesPrinted++;
 
         /* Only worth pausing while somebody is there to press a key */
-        if (!KdbActive || KdbpInitFileRunning || !KdbpPagerCanWaitForKey() ||
+        if (!KdbActive || !KdbpPagerCanWaitForKey() ||
             (KdbpLinesPrinted + 1 < Rows))
             continue;
 
@@ -211,6 +221,18 @@ KdbpCaptureOutput(
     KdbpPager((PCHAR)String, Length);
 }
 
+/* A block of text that is already in the log, such as the log itself: paged, not logged again */
+VOID
+KdbpPrintBlock(
+    _In_reads_(Length) PCHAR Buffer,
+    _In_ ULONG Length)
+{
+    if (KdbpSelfTestCapture(Buffer, Length))
+        return;
+
+    KdbpPager(Buffer, Length);
+}
+
 VOID
 KdbpPrint(
     _In_ PSTR Format,
@@ -241,24 +263,13 @@ VOID
 KdbpPrintUnicodeString(
     _In_ PCUNICODE_STRING String)
 {
-    USHORT Index;
-
     if ((String == NULL) || (String->Buffer == NULL) || (String->Length == 0))
     {
         KdbPuts("(null)");
         return;
     }
 
-    for (Index = 0; Index < String->Length / sizeof(WCHAR); Index++)
-    {
-        WCHAR Char = String->Buffer[Index];
-        CHAR Text[2];
-
-        Text[0] = ((Char >= ' ') && (Char < 0x7F)) ? (CHAR)Char : '.';
-        Text[1] = ANSI_NULL;
-
-        KdbPuts(Text);
-    }
+    KdbpPrintCountedString(String);
 }
 
 /* PUBLIC FUNCTIONS: PARSING **************************************************/
@@ -353,6 +364,18 @@ KdbpGetAddressExpression(
     return TRUE;
 }
 
+/* A count may also be written the WinDbg way, as L followed by the number */
+BOOLEAN
+NTAPI
+KdbpGetCountExpression(
+    _In_ PCHAR Expression,
+    _Out_ PULONG_PTR Count)
+{
+    if (((Expression[0] == 'L') || (Expression[0] == 'l')) && (Expression[1] != ANSI_NULL))
+        return KdbpGetAddressExpression(Expression + 1, Count);
+    return KdbpGetAddressExpression(Expression, Count);
+}
+
 /*
  * Lets a component add a command of its own. The callbacks are tried after
  * every command the debugger knows itself.
@@ -397,6 +420,7 @@ KdbRegisterCliCallback(
 /* COMMANDS *******************************************************************/
 
 static BOOLEAN KdbpCmdHelp(ULONG Argc, PCHAR Argv[]);
+static BOOLEAN KdbpRunTo(_In_ ULONG_PTR Address, _In_opt_ PCHAR Condition);
 
 static
 BOOLEAN
@@ -404,8 +428,22 @@ KdbpCmdContinue(
     ULONG Argc,
     PCHAR Argv[])
 {
-    UNREFERENCED_PARAMETER(Argc);
-    UNREFERENCED_PARAMETER(Argv);
+    ULONG_PTR Address;
+
+    /* `g <address>` runs to that address and stops there, or wherever the machine stops first */
+    if (Argc > 1)
+    {
+        if (Argc > 2)
+        {
+            KdbpPrint("%s is more than %s takes\n", Argv[2], Argv[0]);
+            return TRUE;
+        }
+
+        if (!KdbpGetAddressExpression(Argv[1], &Address))
+            return TRUE;
+
+        return KdbpRunTo(Address, NULL);
+    }
 
     KdbpSetContinueType(kdContinue);
     KdbpLeaveLoop = TRUE;
@@ -430,6 +468,75 @@ KdbpCmdHandle(
     return TRUE;
 }
 
+/*
+ * Steps the thread that stopped the machine, whatever frame, record or thread
+ * the commands since have been looking at: that is the only one that runs.
+ */
+static
+BOOLEAN
+KdbpStartStepping(
+    _In_ ULONG Count)
+{
+    NTSTATUS Status;
+
+    if (KdbCurrentTrapFrame == NULL)
+    {
+        KdbPuts("There is no stopped thread to step\n");
+        return TRUE;
+    }
+
+    Status = KdbpArchSetSingleStep(KdbCurrentTrapFrame, TRUE);
+    if (!NT_SUCCESS(Status))
+    {
+        KdbPuts((Status == STATUS_NOT_SUPPORTED) ? "Stepping is not supported on this processor\n"
+                                                 : "The next instruction cannot be stepped to\n");
+        return TRUE;
+    }
+
+    KdbNumSingleSteps = Count;
+    KdbSingleStepOver = FALSE;
+
+    KdbpSetContinueType(kdContinue);
+    KdbpLeaveLoop = TRUE;
+    return TRUE;
+}
+
+/*
+ * Lets the machine run until it reaches an address, through a breakpoint that
+ * goes at the next stop, wherever that is. A breakpoint already there does
+ * the same job.
+ */
+static
+BOOLEAN
+KdbpRunTo(
+    _In_ ULONG_PTR Address,
+    _In_opt_ PCHAR Condition)
+{
+    LONG Number = -1;
+    NTSTATUS Status;
+
+    Status = KdbpInsertBreakPoint(Address,
+                                  KdbBreakPointTemporary,
+                                  0,
+                                  KdbAccessExec,
+                                  Condition,
+                                  KdbpIsSystemAddress(Address),
+                                  &Number);
+    if (NT_SUCCESS(Status))
+    {
+        KdbpSetBreakPointInternal(Number);
+    }
+    else if (Status != STATUS_OBJECT_NAME_COLLISION)
+    {
+        KdbpPrint("A breakpoint cannot be set at %p (0x%08lx)\n", (PVOID)Address, Status);
+        return TRUE;
+    }
+
+    KdbpSetContinueType(kdContinue);
+    KdbpLeaveLoop = TRUE;
+    return TRUE;
+}
+
 static
 BOOLEAN
 KdbpCmdStep(
@@ -441,69 +548,69 @@ KdbpCmdStep(
     if ((Argc > 1) && !KdbpGetAddressExpression(Argv[1], &Count))
         return TRUE;
 
-    if (Count == 0)
-        Count = 1;
-
-    if (!NT_SUCCESS(KdbpArchSetSingleStep(KdbpContext(), TRUE)))
+    if (Count > MAXULONG)
     {
-        KdbPuts("Stepping is not supported on this processor\n");
+        KdbpPrint("A step count is at most 0x%lx\n", MAXULONG);
         return TRUE;
     }
 
-    KdbNumSingleSteps = (ULONG)Count;
-    KdbSingleStepOver = FALSE;
-
-    KdbpSetContinueType(kdContinue);
-    KdbpLeaveLoop = TRUE;
-    return TRUE;
+    return KdbpStartStepping((Count == 0) ? 1 : (ULONG)Count);
 }
 
 /*
  * Runs to just after the current instruction, which steps over a call rather
  * than into it.
  */
+/* Runs over the instruction the stopped thread is at: to the next one after a call, one step otherwise */
+static
+BOOLEAN
+KdbpStepOver(VOID)
+{
+    ULONG_PTR Pc;
+    LONG Length;
+
+    if (KdbCurrentTrapFrame == NULL)
+    {
+        KdbPuts("There is no stopped thread to step\n");
+        return TRUE;
+    }
+
+    /* Only a call comes back to the next instruction: anything else is stepped */
+    Pc = (ULONG_PTR)KeGetContextPc(KdbCurrentTrapFrame);
+    if (!KdbpArchIsStepOverInstruction(Pc))
+        return KdbpStartStepping(1);
+
+    Length = KdbpGetInstLength(Pc);
+    if (Length <= 0)
+        return KdbpStartStepping(1);
+
+    return KdbpRunTo(Pc + (ULONG_PTR)Length, NULL);
+}
+
 static
 BOOLEAN
 KdbpCmdNext(
     ULONG Argc,
     PCHAR Argv[])
 {
-    ULONG_PTR Pc;
-    LONG Length;
-    NTSTATUS Status;
+    ULONG_PTR Count = 1;
 
-    UNREFERENCED_PARAMETER(Argc);
-    UNREFERENCED_PARAMETER(Argv);
-
-    if (KdbpContext() == NULL)
+    if ((Argc > 1) && !KdbpGetAddressExpression(Argv[1], &Count))
         return TRUE;
 
-    Pc = (ULONG_PTR)KeGetContextPc(KdbpContext());
-    Length = KdbpGetInstLength(Pc);
-
-    if (Length <= 0)
+    if (Count > MAXULONG)
     {
-        /* Nothing can be said about the instruction, so step into it */
-        return KdbpCmdStep(1, Argv);
-    }
-
-    Status = KdbpInsertBreakPoint(Pc + (ULONG_PTR)Length,
-                                  KdbBreakPointTemporary,
-                                  0,
-                                  KdbAccessExec,
-                                  NULL,
-                                  TRUE,
-                                  NULL);
-    if (!NT_SUCCESS(Status))
-    {
-        KdbpPrint("Cannot set a breakpoint after this instruction (%08lx)\n",
-                  Status);
+        KdbpPrint("A step count is at most 0x%lx\n", MAXULONG);
         return TRUE;
     }
 
-    KdbSingleStepOver = TRUE;
-    KdbpSetContinueType(kdContinue);
-    KdbpLeaveLoop = TRUE;
+    /* The rest of the count is stepped at each stop that is the end of a step */
+    KdbpPendingStepOvers = (Count == 0) ? 0 : (ULONG)Count - 1;
+    KdbpStepOver();
+
+    if (!KdbpLeaveLoop)
+        KdbpPendingStepOvers = 0;
+
     return TRUE;
 }
 
@@ -544,6 +651,9 @@ KdbpCmdBreakPointList(
         BOOLEAN Global = FALSE;
         PEPROCESS Process = NULL;
         PCHAR Condition = NULL;
+        PCSTR Commands = NULL;
+        ULONG Hits = 0;
+        ULONG Ignore = 0;
 
         if (KdbpGetBreakPointInfo((ULONG)Index,
                                   &Address,
@@ -554,7 +664,8 @@ KdbpCmdBreakPointList(
                                   &Enabled,
                                   &Global,
                                   &Process,
-                                  &Condition))
+                                  &Condition) &&
+            KdbpGetBreakPointCounts(Index, &Hits, &Ignore, &Commands))
         {
             Any = TRUE;
 
@@ -579,8 +690,16 @@ KdbpCmdBreakPointList(
             if (!Global)
                 KdbpPrint(" in process %p", Process);
 
+            KdbpPrint(" hits %lu", Hits);
+
+            if (Ignore != 0)
+                KdbpPrint(" ignore %lu", Ignore);
+
             if (Condition != NULL)
                 KdbpPrint(" if %s", Condition);
+
+            if (Commands != NULL)
+                KdbpPrint(" do \"%s\"", Commands);
 
             KdbPuts("\n");
         }
@@ -595,42 +714,164 @@ KdbpCmdBreakPointList(
 }
 
 static
+VOID
+KdbpReportBreakPointStatus(
+    _In_ NTSTATUS Status,
+    _In_ ULONG_PTR Address)
+{
+    switch (Status)
+    {
+        case STATUS_OBJECT_NAME_COLLISION:
+            KdbpPrint("There is already a breakpoint at %p\n", (PVOID)Address);
+            break;
+        case STATUS_INSUFFICIENT_RESOURCES:
+            KdbPuts("Every breakpoint, or every register that watches memory, is in use\n");
+            break;
+        case STATUS_DATATYPE_MISALIGNMENT:
+            KdbpPrint("%p is not aligned to the width watched\n", (PVOID)Address);
+            break;
+        case STATUS_NOT_SUPPORTED:
+            KdbPuts("This processor has no registers that watch memory\n");
+            break;
+        default:
+            KdbpPrint("The breakpoint was not set at %p (0x%08lx)\n", (PVOID)Address, Status);
+            break;
+    }
+}
+
+/* What comes after if, checked now so that a mistake is shown where it is */
+static
+BOOLEAN
+KdbpGetCondition(
+    _In_ ULONG First,
+    _In_ ULONG Argc,
+    _In_ PCHAR Argv[],
+    _Out_writes_(Length) PCHAR Condition,
+    _In_ ULONG Length)
+{
+    CHAR ErrorMessage[128];
+    LONG ErrorOffset = 0;
+
+    if (First >= Argc)
+    {
+        KdbPuts("A condition is needed after if\n");
+        return FALSE;
+    }
+
+    if (!KdbpJoinWords(First, Argc, Argv, Condition, Length))
+    {
+        KdbpPrint("A condition has at most %lu characters\n", Length - 1);
+        return FALSE;
+    }
+
+    if (KdbpRpnParseExpression(Condition, &ErrorOffset, ErrorMessage) == NULL)
+    {
+        KdbpPrint("%s at offset %ld of the condition\n", ErrorMessage, ErrorOffset);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * What follows the address of bp, or the size of bpm: `if <condition>` and
+ * `do <commands>`, in that order, either one or both. Commands that hold a
+ * semicolon are written in quotes, or the line would end there.
+ */
+static
+BOOLEAN
+KdbpGetBreakPointOptions(
+    _In_ ULONG First,
+    _In_ ULONG Argc,
+    _In_ PCHAR Argv[],
+    _Out_writes_(KDB_CONDITION_MAX) PCHAR Condition,
+    _Out_writes_(KDB_BREAKPOINT_COMMANDS_MAX) PCHAR Commands)
+{
+    ULONG Do;
+
+    Condition[0] = ANSI_NULL;
+    Commands[0] = ANSI_NULL;
+
+    for (Do = First; (Do < Argc) && (_stricmp(Argv[Do], "do") != 0); Do++)
+        NOTHING;
+
+    if (First < Do)
+    {
+        if (_stricmp(Argv[First], "if") != 0)
+        {
+            KdbpPrint("%s is not if or do\n", Argv[First]);
+            return FALSE;
+        }
+
+        if (!KdbpGetCondition(First + 1, Do, Argv, Condition, KDB_CONDITION_MAX))
+            return FALSE;
+    }
+
+    if (Do < Argc)
+    {
+        if (Do + 1 >= Argc)
+        {
+            KdbPuts("Commands are needed after do\n");
+            return FALSE;
+        }
+
+        if (!KdbpJoinWords(Do + 1, Argc, Argv, Commands, KDB_BREAKPOINT_COMMANDS_MAX))
+        {
+            KdbpPrint("The commands of a breakpoint have at most %u characters\n", KDB_BREAKPOINT_COMMANDS_MAX - 1);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static
 BOOLEAN
 KdbpCmdBreakPointSet(
     ULONG Argc,
     PCHAR Argv[])
 {
+    static CHAR Condition[KDB_CONDITION_MAX];
+    static CHAR Commands[KDB_BREAKPOINT_COMMANDS_MAX];
+    KDB_BREAKPOINT_TYPE Type = KdbBreakPointSoftware;
     ULONG_PTR Address = 0;
-    PCHAR Condition = NULL;
+    ULONG First = 1;
     LONG Number = -1;
     NTSTATUS Status;
 
-    if (Argc < 2)
+    /* `bp /1` goes once it has stopped the machine */
+    if ((Argc > 1) && (strcmp(Argv[1], "/1") == 0))
+    {
+        Type = KdbBreakPointTemporary;
+        First = 2;
+    }
+
+    if (Argc <= First)
     {
         KdbPuts("An address is needed\n");
         return TRUE;
     }
 
-    if (!KdbpGetAddressExpression(Argv[1], &Address))
-        return TRUE;
-
-    /* `bp <address> if <expression>` only stops when the condition holds */
-    if ((Argc > 3) && (_stricmp(Argv[2], "if") == 0))
-        Condition = Argv[3];
-
-    Status = KdbpInsertBreakPoint(Address,
-                                  KdbBreakPointSoftware,
-                                  0,
-                                  KdbAccessExec,
-                                  Condition,
-                                  TRUE,
-                                  &Number);
-    if (!NT_SUCCESS(Status))
+    if (!KdbpGetAddressExpression(Argv[First], &Address) ||
+        !KdbpGetBreakPointOptions(First + 1, Argc, Argv, Condition, Commands))
     {
-        KdbpPrint("The breakpoint was not set (%08lx)\n", Status);
         return TRUE;
     }
 
+    Status = KdbpInsertBreakPoint(Address,
+                                  Type,
+                                  0,
+                                  KdbAccessExec,
+                                  (Condition[0] != ANSI_NULL) ? Condition : NULL,
+                                  KdbpIsSystemAddress(Address),
+                                  &Number);
+    if (!NT_SUCCESS(Status))
+    {
+        KdbpReportBreakPointStatus(Status, Address);
+        return TRUE;
+    }
+
+    KdbpSetBreakPointCommands(Number, Commands);
     KdbpPrint("Breakpoint %ld at %p\n", Number, (PVOID)Address);
     return TRUE;
 }
@@ -641,9 +882,12 @@ KdbpCmdBreakPointMemory(
     ULONG Argc,
     PCHAR Argv[])
 {
+    static CHAR Condition[KDB_CONDITION_MAX];
+    static CHAR Commands[KDB_BREAKPOINT_COMMANDS_MAX];
     ULONG_PTR Address = 0;
     ULONG_PTR Size = sizeof(ULONG_PTR);
     KDB_ACCESS_TYPE AccessType = KdbAccessReadWrite;
+    ULONG Options = 3;
     LONG Number = -1;
     NTSTATUS Status;
 
@@ -670,22 +914,43 @@ KdbpCmdBreakPointMemory(
     if (!KdbpGetAddressExpression(Argv[2], &Address))
         return TRUE;
 
-    if ((Argc > 3) && !KdbpGetAddressExpression(Argv[3], &Size))
+    if ((Argc > 3) && (_stricmp(Argv[3], "if") != 0) && (_stricmp(Argv[3], "do") != 0))
+    {
+        if (!KdbpGetAddressExpression(Argv[3], &Size))
+            return TRUE;
+
+        Options = 4;
+    }
+
+    if (!KdbpGetBreakPointOptions(Options, Argc, Argv, Condition, Commands))
         return TRUE;
+
+    if ((Size != 1) && (Size != 2) && (Size != 4) && (Size != 8))
+    {
+        KdbpPrint("A watched range is 1, 2, 4 or 8 bytes, not 0x%Ix\n", Size);
+        return TRUE;
+    }
+
+    if ((AccessType != KdbAccessExec) && ((Address & (Size - 1)) != 0))
+    {
+        KdbpPrint("%p is not aligned to the %Iu bytes watched\n", (PVOID)Address, Size);
+        return TRUE;
+    }
 
     Status = KdbpInsertBreakPoint(Address,
                                   KdbBreakPointHardware,
                                   (UCHAR)Size,
                                   AccessType,
-                                  NULL,
+                                  (Condition[0] != ANSI_NULL) ? Condition : NULL,
                                   TRUE,
                                   &Number);
     if (!NT_SUCCESS(Status))
     {
-        KdbpPrint("The breakpoint was not set (%08lx)\n", Status);
+        KdbpReportBreakPointStatus(Status, Address);
         return TRUE;
     }
 
+    KdbpSetBreakPointCommands(Number, Commands);
     KdbpPrint("Breakpoint %ld watching %p\n", Number, (PVOID)Address);
     return TRUE;
 }
@@ -803,18 +1068,19 @@ KdbpCmdRegisters(
     {
         ULONGLONG Value = 0;
         ULONG Size = 0;
+        ULONG Earlier;
 
-        /*
-         * The last few entries are the names that mean the same thing on
-         * every processor, and they say nothing new here.
-         */
-        if ((strcmp(KdbpRegisters[Index].Name, "pc") == 0) ||
-            (strcmp(KdbpRegisters[Index].Name, "sp") == 0) ||
-            (strcmp(KdbpRegisters[Index].Name, "fp") == 0) ||
-            (strcmp(KdbpRegisters[Index].Name, "ret") == 0))
+        /* A second name for a register already shown says nothing new */
+        for (Earlier = 0; Earlier < Index; Earlier++)
         {
-            continue;
+            if ((KdbpRegisters[Earlier].Offset == KdbpRegisters[Index].Offset) &&
+                (KdbpRegisters[Earlier].Size == KdbpRegisters[Index].Size))
+            {
+                break;
+            }
         }
+        if (Earlier != Index)
+            continue;
 
         if (!NT_SUCCESS(KdbpGetRegisterValue(Context,
                                              KdbpRegisters[Index].Name,
@@ -848,35 +1114,39 @@ KdbpCmdRegister(
     ULONG Argc,
     PCHAR Argv[])
 {
+    static CHAR Expression[KDB_COMMAND_MAX];
     PKDB_KTRAP_FRAME Context = KdbpContext();
     ULONGLONG Value = 0;
     ULONG Size = 0;
 
     if (Context == NULL)
+    {
+        KdbPuts("There are no registers to show\n");
         return TRUE;
+    }
 
     if (Argc < 2)
         return KdbpCmdRegisters(Argc, Argv);
+
+    if (!NT_SUCCESS(KdbpGetRegisterValue(Context, Argv[1], &Value, &Size)))
+    {
+        KdbpPrint("There is no register called %s\n", Argv[1]);
+        return TRUE;
+    }
 
     /* `r <name> <expression>` changes it; `r <name>` only reads it */
     if (Argc >= 3)
     {
         ULONG_PTR New = 0;
 
-        if (!KdbpGetAddressExpression(Argv[2], &New))
-            return TRUE;
-
-        if (!NT_SUCCESS(KdbpSetRegisterValue(Context, Argv[1], (ULONGLONG)New)))
+        if (!KdbpJoinWords(2, Argc, Argv, Expression, sizeof(Expression)) ||
+            !KdbpGetAddressExpression(Expression, &New))
         {
-            KdbpPrint("There is no register called %s\n", Argv[1]);
             return TRUE;
         }
-    }
 
-    if (!NT_SUCCESS(KdbpGetRegisterValue(Context, Argv[1], &Value, &Size)))
-    {
-        KdbpPrint("There is no register called %s\n", Argv[1]);
-        return TRUE;
+        KdbpSetRegisterValue(Context, Argv[1], (ULONGLONG)New);
+        KdbpGetRegisterValue(Context, Argv[1], &Value, &Size);
     }
 
     KdbpPrint("%s = %016I64x\n", Argv[1], Value);
@@ -1061,7 +1331,8 @@ VOID
 KdbpPrintFrame(
     _In_ PKDB_KTRAP_FRAME Walk,
     _In_ PKDB_KTRAP_FRAME Context,
-    _In_ BOOLEAN Verbose)
+    _In_ BOOLEAN Verbose,
+    _In_ BOOLEAN ReturnAddress)
 {
     ULONG_PTR Pc = (ULONG_PTR)KeGetContextPc(Walk);
 
@@ -1077,7 +1348,10 @@ KdbpPrintFrame(
         KdbpPrint("%p ", (PVOID)Pc);
     }
 
-    KdbSymPrintAddress((PVOID)Pc, Context);
+    if (ReturnAddress)
+        KdbSymPrintReturnAddress((PVOID)Pc);
+    else
+        KdbSymPrintAddress((PVOID)Pc, Context);
     KdbPuts("\n");
 }
 
@@ -1092,11 +1366,11 @@ KdbpBackTrace(
     ULONG Depth = 0;
 
     Walk = *Context;
-    KdbpPrintFrame(&Walk, Context, Verbose);
+    KdbpPrintFrame(&Walk, Context, Verbose, FALSE);
 
     while ((Depth < Limit) && !KdbpIsOutputAborted() && KiUnwindFrame(&Walk, (Depth != 0)))
     {
-        KdbpPrintFrame(&Walk, Context, Verbose);
+        KdbpPrintFrame(&Walk, Context, Verbose, (Walk.ContextFlags & CONTEXT_UNWOUND_TO_CALL) != 0);
         Depth++;
     }
 }
@@ -1107,12 +1381,13 @@ KdbpThreadContext(
     _In_ PETHREAD Thread,
     _Out_ PKDB_KTRAP_FRAME Buffer)
 {
+    PVOID KernelStack = NULL;
     ULONG Processor;
 
     if (Thread == KdbOriginalThread)
         return KdbCurrentTrapFrame;
 
-    for (Processor = 0; Processor < (ULONG)(UCHAR)KeNumberProcessors; Processor++)
+    for (Processor = 0; Processor < KeProcessorCount; Processor++)
     {
         PKPRCB Prcb = KiProcessorBlock[Processor];
 
@@ -1120,7 +1395,70 @@ KdbpThreadContext(
             return &Prcb->ProcessorState.ContextFrame;
     }
 
-    return KdbpKdbTrapFrameFromKernelStack(Thread->Tcb.KernelStack, Buffer) ? Buffer : NULL;
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&KernelStack, &Thread->Tcb.KernelStack, sizeof(KernelStack))))
+        return NULL;
+
+    return KdbpKdbTrapFrameFromKernelStack(KernelStack, Buffer) ? Buffer : NULL;
+}
+
+typedef struct _KDB_BACKTRACE_WALK
+{
+    ULONG_PTR Limit;
+    BOOLEAN Verbose;
+    ULONG Count;
+    CHAR ImageName[16];
+} KDB_BACKTRACE_WALK, *PKDB_BACKTRACE_WALK;
+
+static
+BOOLEAN
+NTAPI
+KdbpBackTraceThread(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    static KDB_KTRAP_FRAME ThreadContext;
+    PKDB_BACKTRACE_WALK Walk = Context;
+    PETHREAD Thread = CONTAINING_RECORD(Link, ETHREAD, ThreadListEntry);
+    PKDB_KTRAP_FRAME Frame;
+    CLIENT_ID Cid;
+
+    RtlZeroMemory(&Cid, sizeof(Cid));
+    KdbpSafeReadMemory(&Cid, &Thread->Cid, sizeof(Cid));
+
+    KdbpPrint("Thread %p (%Ix.%Ix) of %s\n",
+              Thread,
+              (ULONG_PTR)Cid.UniqueProcess,
+              (ULONG_PTR)Cid.UniqueThread,
+              Walk->ImageName);
+
+    Frame = KdbpThreadContext(Thread, &ThreadContext);
+    if (Frame == NULL)
+        KdbPuts("  its registers cannot be found\n");
+    else
+        KdbpBackTrace(Frame, Walk->Limit, Walk->Verbose);
+
+    return (++Walk->Count < KDB_MAXIMUM_THREADS) && !KdbpIsOutputAborted();
+}
+
+static
+BOOLEAN
+NTAPI
+KdbpBackTraceProcess(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    PKDB_BACKTRACE_WALK Walk = Context;
+    PEPROCESS Process = CONTAINING_RECORD(Link, EPROCESS, ActiveProcessLinks);
+    KDB_WALK_RESULT Result;
+    PLIST_ENTRY Broken;
+
+    RtlZeroMemory(Walk->ImageName, sizeof(Walk->ImageName));
+    KdbpSafeReadMemory(Walk->ImageName, Process->ImageFileName, sizeof(Process->ImageFileName));
+
+    Result = KdbpWalkList(&Process->ThreadListHead, KDB_MAXIMUM_LIST_WALK, KdbpBackTraceThread, Walk, NULL, &Broken);
+    KdbpReportWalk(Result, Broken, KDB_MAXIMUM_LIST_WALK);
+
+    return (Walk->Count < KDB_MAXIMUM_THREADS) && !KdbpIsOutputAborted();
 }
 
 static
@@ -1129,36 +1467,16 @@ KdbpBackTraceAll(
     _In_ ULONG_PTR Limit,
     _In_ BOOLEAN Verbose)
 {
-    static KDB_KTRAP_FRAME ThreadContext;
-    PLIST_ENTRY ProcessEntry;
-    PLIST_ENTRY ThreadEntry;
-    ULONG Count = 0;
+    KDB_BACKTRACE_WALK Walk;
+    KDB_WALK_RESULT Result;
+    PLIST_ENTRY Broken;
 
-    for (ProcessEntry = PsActiveProcessHead.Flink;
-         (ProcessEntry != &PsActiveProcessHead) && (Count < KDB_MAXIMUM_THREADS) && !KdbpIsOutputAborted();
-         ProcessEntry = ProcessEntry->Flink)
-    {
-        PEPROCESS Process = CONTAINING_RECORD(ProcessEntry, EPROCESS, ActiveProcessLinks);
+    RtlZeroMemory(&Walk, sizeof(Walk));
+    Walk.Limit = Limit;
+    Walk.Verbose = Verbose;
 
-        for (ThreadEntry = Process->ThreadListHead.Flink;
-             (ThreadEntry != &Process->ThreadListHead) && (Count < KDB_MAXIMUM_THREADS) && !KdbpIsOutputAborted();
-             ThreadEntry = ThreadEntry->Flink, Count++)
-        {
-            PETHREAD Thread = CONTAINING_RECORD(ThreadEntry, ETHREAD, ThreadListEntry);
-            PKDB_KTRAP_FRAME Context = KdbpThreadContext(Thread, &ThreadContext);
-
-            KdbpPrint("Thread %p (%Ix.%Ix) of %.15s\n",
-                      Thread,
-                      (ULONG_PTR)Thread->Cid.UniqueProcess,
-                      (ULONG_PTR)Thread->Cid.UniqueThread,
-                      Process->ImageFileName);
-
-            if (Context == NULL)
-                KdbPuts("  its registers cannot be found\n");
-            else
-                KdbpBackTrace(Context, Limit, Verbose);
-        }
-    }
+    Result = KdbpWalkList(&PsActiveProcessHead, KDB_MAXIMUM_LIST_WALK, KdbpBackTraceProcess, &Walk, NULL, &Broken);
+    KdbpReportWalk(Result, Broken, KDB_MAXIMUM_LIST_WALK);
 }
 
 static
@@ -1200,65 +1518,87 @@ KdbpCmdBackTrace(
  * Shows memory. The letter after the command says how wide each value is, and
  * `a` asks for the bytes to be shown as text.
  */
+/* What a dump shows besides the values, and where it reads them */
+#define KDB_DUMP_TEXT       0x1
+#define KDB_DUMP_PHYSICAL   0x2
+
+static
+NTSTATUS
+KdbpReadDumpValue(
+    _In_ ULONG_PTR Address,
+    _Out_writes_bytes_(Width) PVOID Value,
+    _In_ ULONG Width,
+    _In_ ULONG Flags)
+{
+    if (Flags & KDB_DUMP_PHYSICAL)
+    {
+        /* TODO: device memory is read cached, as the host debugger's physical reads are */
+        return KdpCopyMemoryChunks((ULONG64)Address,
+                                   Value,
+                                   Width,
+                                   0,
+                                   MMDBG_COPY_UNSAFE | MMDBG_COPY_PHYSICAL | MMDBG_COPY_CACHED,
+                                   NULL);
+    }
+
+    return KdbpSafeReadMemory(Value, (PVOID)Address, Width);
+}
+
+/* The bytes of a line again, as text, after the values */
+static
+VOID
+KdbpPrintDumpText(
+    _In_reads_(Length) const UCHAR *Bytes,
+    _In_ ULONG Length,
+    _In_ ULONG Values,
+    _In_ ULONG Width)
+{
+    CHAR Text[KDB_DUMP_BYTES_PER_LINE + 1];
+    ULONG Index;
+
+    /* A short last line is padded so its text lines up with the others */
+    for (Index = Values; Index < KDB_DUMP_BYTES_PER_LINE / Width; Index++)
+        KdbpPrint("%*s", (int)(Width * 2 + 1), "");
+
+    for (Index = 0; Index < Length; Index++)
+        Text[Index] = ((Bytes[Index] >= ' ') && (Bytes[Index] < 0x7F)) ? (CHAR)Bytes[Index] : '.';
+
+    Text[Length] = ANSI_NULL;
+    KdbpPrint(" %s", Text);
+}
+
 static
 BOOLEAN
 KdbpDumpMemory(
     _In_ ULONG Argc,
     _In_ PCHAR Argv[],
     _In_ ULONG Width,
-    _In_ BOOLEAN AsText)
+    _In_ ULONG Flags)
 {
+    UCHAR Line[KDB_DUMP_BYTES_PER_LINE];
     ULONG_PTR Address = KdbpLastDumpAddress;
-    ULONG_PTR Count = 8;
+    ULONG_PTR Count = (Flags & KDB_DUMP_TEXT) ? (KDB_DUMP_BYTES_PER_LINE * 8 / Width) : 8;
     ULONG_PTR Index;
+    ULONG InLine = 0;
+
+    if ((Flags & KDB_DUMP_PHYSICAL) && (Argc < 2))
+    {
+        KdbPuts("A physical address is needed\n");
+        return TRUE;
+    }
 
     if ((Argc > 1) && !KdbpGetAddressExpression(Argv[1], &Address))
         return TRUE;
 
-    if ((Argc > 2) && !KdbpGetAddressExpression(Argv[2], &Count))
+    if ((Argc > 2) && !KdbpGetCountExpression(Argv[2], &Count))
         return TRUE;
 
     if (Count == 0)
         Count = 1;
 
-    if (AsText)
+    if (Count > KDB_MAXIMUM_DUMP_BYTES / Width)
     {
-        ULONG Column = 0;
-
-        for (Index = 0; Index < Count; Index++)
-        {
-            UCHAR Byte = 0;
-            CHAR Text[2];
-
-            if (Column == 0)
-                KdbpPrint("%p  ", (PVOID)(Address + Index));
-
-            if (!NT_SUCCESS(KdbpSafeReadMemory(&Byte,
-                                               (PVOID)(Address + Index),
-                                               sizeof(Byte))))
-            {
-                KdbPuts("??\n");
-                break;
-            }
-
-            Text[0] = ((Byte >= ' ') && (Byte < 0x7F)) ? (CHAR)Byte : '.';
-            Text[1] = ANSI_NULL;
-            KdbPuts(Text);
-
-            if (++Column == KDB_DUMP_BYTES_PER_LINE * 2)
-            {
-                KdbPuts("\n");
-                Column = 0;
-            }
-
-            if (KdbpIsOutputAborted())
-                break;
-        }
-
-        if (Column != 0)
-            KdbPuts("\n");
-
-        KdbpLastDumpAddress = Address + Count;
+        KdbpPrint("A dump shows at most 0x%lx bytes\n", KDB_MAXIMUM_DUMP_BYTES);
         return TRUE;
     }
 
@@ -1270,16 +1610,24 @@ KdbpDumpMemory(
         if ((Index % (KDB_DUMP_BYTES_PER_LINE / Width)) == 0)
         {
             if (Index != 0)
+            {
+                if (Flags & KDB_DUMP_TEXT)
+                    KdbpPrintDumpText(Line, InLine * Width, InLine, Width);
                 KdbPuts("\n");
+            }
 
             KdbpPrint("%p  ", (PVOID)At);
+            InLine = 0;
         }
 
-        if (!NT_SUCCESS(KdbpSafeReadMemory(&Value, (PVOID)At, Width)))
+        if (!NT_SUCCESS(KdbpReadDumpValue(At, &Value, Width, Flags)))
         {
             KdbPuts(" ????");
             break;
         }
+
+        RtlCopyMemory(&Line[InLine * Width], &Value, Width);
+        InLine++;
 
         switch (Width)
         {
@@ -1293,40 +1641,113 @@ KdbpDumpMemory(
             break;
     }
 
+    if ((Flags & KDB_DUMP_TEXT) && (InLine != 0))
+        KdbpPrintDumpText(Line, InLine * Width, InLine, Width);
+
     KdbPuts("\n");
 
-    KdbpLastDumpAddress = Address + (Count * Width);
+    if (!(Flags & KDB_DUMP_PHYSICAL))
+        KdbpLastDumpAddress = Address + (Count * Width);
+
     return TRUE;
 }
 
 static BOOLEAN KdbpCmdDumpBytes(ULONG Argc, PCHAR Argv[])
 {
-    return KdbpDumpMemory(Argc, Argv, 1, FALSE);
+    return KdbpDumpMemory(Argc, Argv, 1, KDB_DUMP_TEXT);
 }
 
 static BOOLEAN KdbpCmdDumpWords(ULONG Argc, PCHAR Argv[])
 {
-    return KdbpDumpMemory(Argc, Argv, 2, FALSE);
+    return KdbpDumpMemory(Argc, Argv, 2, 0);
 }
 
 static BOOLEAN KdbpCmdDumpDwords(ULONG Argc, PCHAR Argv[])
 {
-    return KdbpDumpMemory(Argc, Argv, 4, FALSE);
+    return KdbpDumpMemory(Argc, Argv, 4, 0);
+}
+
+static BOOLEAN KdbpCmdDumpDwordsText(ULONG Argc, PCHAR Argv[])
+{
+    return KdbpDumpMemory(Argc, Argv, 4, KDB_DUMP_TEXT);
 }
 
 static BOOLEAN KdbpCmdDumpQwords(ULONG Argc, PCHAR Argv[])
 {
-    return KdbpDumpMemory(Argc, Argv, 8, FALSE);
+    return KdbpDumpMemory(Argc, Argv, 8, 0);
 }
 
-static BOOLEAN KdbpCmdDumpText(ULONG Argc, PCHAR Argv[])
+/*
+ * A string of bytes, the way it would be read: up to its terminating zero or
+ * the count, whichever comes first, in quotes, with what cannot be printed
+ * shown as dots.
+ */
+static
+BOOLEAN
+KdbpCmdDumpText(
+    ULONG Argc,
+    PCHAR Argv[])
 {
-    return KdbpDumpMemory(Argc, Argv, 1, TRUE);
+    ULONG_PTR Address = KdbpLastDumpAddress;
+    ULONG_PTR Count = KDB_DEFAULT_TEXT_LENGTH;
+    ULONG_PTR Index;
+    ULONG Column = 0;
+    BOOLEAN Ended = FALSE;
+
+    if ((Argc > 1) && !KdbpGetAddressExpression(Argv[1], &Address))
+        return TRUE;
+
+    if ((Argc > 2) && !KdbpGetCountExpression(Argv[2], &Count))
+        return TRUE;
+
+    if ((Count == 0) || (Count > KDB_MAXIMUM_DUMP_BYTES))
+    {
+        KdbpPrint("A string is from 1 to 0x%lx bytes\n", KDB_MAXIMUM_DUMP_BYTES);
+        return TRUE;
+    }
+
+    KdbpPrint("%p  \"", (PVOID)Address);
+
+    for (Index = 0; (Index < Count) && !KdbpIsOutputAborted(); Index++)
+    {
+        UCHAR Byte = 0;
+        CHAR Text[2];
+
+        if (!NT_SUCCESS(KdbpSafeReadMemory(&Byte, (PVOID)(Address + Index), sizeof(Byte))))
+        {
+            KdbPuts("\" ??\n");
+            KdbpLastDumpAddress = Address + Index;
+            return TRUE;
+        }
+
+        if (Byte == 0)
+        {
+            Ended = TRUE;
+            break;
+        }
+
+        /* A long string goes on over lines of their own */
+        if ((Column == KDB_TEXT_PER_LINE) && (Index + 1 < Count))
+        {
+            KdbpPrint("\"\n%p  \"", (PVOID)(Address + Index));
+            Column = 0;
+        }
+
+        Text[0] = ((Byte >= ' ') && (Byte < 0x7F)) ? (CHAR)Byte : '.';
+        Text[1] = ANSI_NULL;
+        KdbPuts(Text);
+        Column++;
+    }
+
+    KdbPuts("\"\n");
+
+    KdbpLastDumpAddress = Address + Index + (Ended ? 1 : 0);
+    return TRUE;
 }
 
 static BOOLEAN KdbpCmdDumpPointers(ULONG Argc, PCHAR Argv[])
 {
-    return KdbpDumpMemory(Argc, Argv, sizeof(ULONG_PTR), FALSE);
+    return KdbpDumpMemory(Argc, Argv, sizeof(ULONG_PTR), 0);
 }
 
 /*
@@ -1354,11 +1775,17 @@ KdbpEditMemory(
 
     for (Index = 2; Index < Argc; Index++)
     {
-        ULONG_PTR Value = 0;
+        ULONGLONG Value = 0;
         ULONG_PTR At = Address + ((ULONG_PTR)(Index - 2) * Width);
+        CHAR ErrorMessage[128];
+        LONG ErrorOffset = 0;
 
-        if (!KdbpGetAddressExpression(Argv[Index], &Value))
+        /* A value is as wide as the widest unit, whatever the width of an address */
+        if (!KdbpRpnEvaluateExpression(Argv[Index], KdbpContext(), &Value, &ErrorOffset, ErrorMessage))
+        {
+            KdbpPrint("%s at offset %ld\n", ErrorMessage, ErrorOffset);
             return TRUE;
+        }
 
         if (!NT_SUCCESS(KdbpSafeWriteMemory((PVOID)At, &Value, Width)))
         {
@@ -1403,8 +1830,14 @@ KdbpCmdDisassemble(
     if ((Argc > 1) && !KdbpGetAddressExpression(Argv[1], &Address))
         return TRUE;
 
-    if ((Argc > 2) && !KdbpGetAddressExpression(Argv[2], &Count))
+    if ((Argc > 2) && !KdbpGetCountExpression(Argv[2], &Count))
         return TRUE;
+
+    if (Count > KDB_MAXIMUM_INSTRUCTIONS)
+    {
+        KdbpPrint("At most 0x%lx instructions are shown at once\n", KDB_MAXIMUM_INSTRUCTIONS);
+        return TRUE;
+    }
 
     if ((Address == 0) && (KdbpContext() != NULL))
         Address = (ULONG_PTR)KeGetContextPc(KdbpContext());
@@ -1439,7 +1872,7 @@ KdbpCmdModules(
     ULONG Argc,
     PCHAR Argv[])
 {
-    PLDR_DATA_TABLE_ENTRY LdrEntry;
+    PKLDR_DATA_TABLE_ENTRY LdrEntry;
     INT Index = 0;
 
     UNREFERENCED_PARAMETER(Argc);
@@ -1495,6 +1928,8 @@ KdbpCmdSymbols(
     BOOLEAN Truncated = FALSE;
     PCSTR ModulePattern = "*";
     PCSTR SymbolPattern;
+    CHAR Module[64];
+    PCSTR Separator;
 
     if (Argc < 2)
     {
@@ -1508,6 +1943,23 @@ KdbpCmdSymbols(
     {
         ModulePattern = Argv[1];
         SymbolPattern = Argv[2];
+    }
+    else
+    {
+        /* module!pattern, the way WinDbg writes it */
+        Separator = strchr(Argv[1], '!');
+        if (Separator != NULL)
+        {
+            if ((ULONG_PTR)(Separator - Argv[1]) >= sizeof(Module))
+            {
+                KdbPuts("The module name is too long\n");
+                return TRUE;
+            }
+            RtlCopyMemory(Module, Argv[1], Separator - Argv[1]);
+            Module[Separator - Argv[1]] = ANSI_NULL;
+            ModulePattern = (Module[0] != ANSI_NULL) ? Module : "*";
+            SymbolPattern = Separator + 1;
+        }
     }
 
     KdbSymEnumerate(ModulePattern,
@@ -1548,11 +2000,42 @@ KdbpUseThreadContext(
 
 static
 BOOLEAN
+NTAPI
+KdbpPrintProcessLink(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    PEPROCESS Process = CONTAINING_RECORD(Link, EPROCESS, ActiveProcessLinks);
+    CHAR Name[sizeof(Process->ImageFileName) + 1];
+    HANDLE Id = NULL;
+
+    UNREFERENCED_PARAMETER(Context);
+
+    RtlZeroMemory(Name, sizeof(Name));
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Id, &Process->UniqueProcessId, sizeof(Id))) ||
+        !NT_SUCCESS(KdbpSafeReadMemory(Name, Process->ImageFileName, sizeof(Process->ImageFileName))))
+    {
+        KdbpPrint(" %p  cannot be read\n", Process);
+        return !KdbpIsOutputAborted();
+    }
+
+    KdbpPrint("%s%p  %6Ix  %s\n",
+              (Process == KdbCurrentProcess) ? "*" : " ",
+              Process,
+              (ULONG_PTR)Id,
+              Name);
+
+    return !KdbpIsOutputAborted();
+}
+
+static
+BOOLEAN
 KdbpCmdProcesses(
     ULONG Argc,
     PCHAR Argv[])
 {
-    PLIST_ENTRY Entry;
+    KDB_WALK_RESULT Result;
+    PLIST_ENTRY Broken;
 
     if (Argc > 1)
     {
@@ -1573,25 +2056,38 @@ KdbpCmdProcesses(
         return TRUE;
     }
 
-    for (Entry = PsActiveProcessHead.Flink;
-         Entry != &PsActiveProcessHead;
-         Entry = Entry->Flink)
+    Result = KdbpWalkList(&PsActiveProcessHead, KDB_MAXIMUM_LIST_WALK, KdbpPrintProcessLink, NULL, NULL, &Broken);
+    KdbpReportWalk(Result, Broken, KDB_MAXIMUM_LIST_WALK);
+    return TRUE;
+}
+
+static
+BOOLEAN
+NTAPI
+KdbpPrintThreadLink(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    PETHREAD Thread = CONTAINING_RECORD(Link, ETHREAD, ThreadListEntry);
+    HANDLE Id = NULL;
+    UCHAR State = 0;
+
+    UNREFERENCED_PARAMETER(Context);
+
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Id, &Thread->Cid.UniqueThread, sizeof(Id))) ||
+        !NT_SUCCESS(KdbpSafeReadMemory(&State, (PVOID)&Thread->Tcb.State, sizeof(State))))
     {
-        PEPROCESS Process;
-
-        Process = CONTAINING_RECORD(Entry, EPROCESS, ActiveProcessLinks);
-
-        KdbpPrint("%s%p  %6Ix  %.15s\n",
-                  (Process == KdbCurrentProcess) ? "*" : " ",
-                  Process,
-                  (ULONG_PTR)Process->UniqueProcessId,
-                  Process->ImageFileName);
-
-        if (KdbpIsOutputAborted())
-            break;
+        KdbpPrint(" %p  cannot be read\n", Thread);
+        return !KdbpIsOutputAborted();
     }
 
-    return TRUE;
+    KdbpPrint("%s%p  %6Ix  state %u\n",
+              (Thread == KdbCurrentThread) ? "*" : " ",
+              Thread,
+              (ULONG_PTR)Id,
+              State);
+
+    return !KdbpIsOutputAborted();
 }
 
 static
@@ -1600,7 +2096,8 @@ KdbpCmdThreads(
     ULONG Argc,
     PCHAR Argv[])
 {
-    PLIST_ENTRY Entry;
+    KDB_WALK_RESULT Result;
+    PLIST_ENTRY Broken;
     PEPROCESS Process = KdbCurrentProcess;
 
     if (Argc > 1)
@@ -1620,26 +2117,13 @@ KdbpCmdThreads(
     }
 
     if (Process == NULL)
-        return TRUE;
-
-    for (Entry = Process->ThreadListHead.Flink;
-         Entry != &Process->ThreadListHead;
-         Entry = Entry->Flink)
     {
-        PETHREAD Thread;
-
-        Thread = CONTAINING_RECORD(Entry, ETHREAD, ThreadListEntry);
-
-        KdbpPrint("%s%p  %6Ix  state %u\n",
-                  (Thread == KdbCurrentThread) ? "*" : " ",
-                  Thread,
-                  (ULONG_PTR)Thread->Cid.UniqueThread,
-                  Thread->Tcb.State);
-
-        if (KdbpIsOutputAborted())
-            break;
+        KdbPuts("No process is being looked at\n");
+        return TRUE;
     }
 
+    Result = KdbpWalkList(&Process->ThreadListHead, KDB_MAXIMUM_LIST_WALK, KdbpPrintThreadLink, NULL, NULL, &Broken);
+    KdbpReportWalk(Result, Broken, KDB_MAXIMUM_LIST_WALK);
     return TRUE;
 }
 
@@ -1766,11 +2250,16 @@ KdbpCmdApc(
     if (Thread == NULL)
         return TRUE;
 
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&ApcStateIndex, &Thread->Tcb.ApcStateIndex, sizeof(ApcStateIndex))))
+    {
+        KdbpPrint("Thread %p cannot be read\n", Thread);
+        return TRUE;
+    }
+
     KdbpPrintApcQueue("Kernel", &Thread->Tcb.ApcState.ApcListHead[KernelMode]);
     KdbpPrintApcQueue("User", &Thread->Tcb.ApcState.ApcListHead[UserMode]);
 
-    if (NT_SUCCESS(KdbpSafeReadMemory(&ApcStateIndex, &Thread->Tcb.ApcStateIndex, sizeof(ApcStateIndex))) &&
-        (ApcStateIndex != 0))
+    if (ApcStateIndex != 0)
     {
         KdbpPrintApcQueue("Saved kernel", &Thread->Tcb.SavedApcState.ApcListHead[KernelMode]);
         KdbpPrintApcQueue("Saved user", &Thread->Tcb.SavedApcState.ApcListHead[UserMode]);
@@ -1894,14 +2383,14 @@ KdbpCmdProcessor(
     ULONG Argc,
     PCHAR Argv[])
 {
-    ULONG Current = KeGetCurrentProcessorNumber();
+    ULONG Current = KeGetCurrentPrcb()->Number;
     ULONG_PTR Number;
     ULONG Processor;
     PKPRCB Prcb;
 
     if (Argc < 2)
     {
-        for (Processor = 0; Processor < (ULONG)(UCHAR)KeNumberProcessors; Processor++)
+        for (Processor = 0; Processor < KeProcessorCount; Processor++)
         {
             Prcb = KiProcessorBlock[Processor];
             if (Prcb == NULL)
@@ -1929,7 +2418,7 @@ KdbpCmdProcessor(
         return TRUE;
     }
 
-    if ((Number >= (ULONG)(UCHAR)KeNumberProcessors) || (KiProcessorBlock[Number] == NULL))
+    if ((Number >= KeProcessorCount) || (KiProcessorBlock[Number] == NULL))
     {
         KdbpPrint("There is no processor %Iu\n", Number);
         return TRUE;
@@ -1945,9 +2434,18 @@ KdbpCmdProcessor(
     }
     else
     {
+        PEPROCESS Process = NULL;
+
+        if (!NT_SUCCESS(KdbpSafeReadMemory(&Process, &Prcb->CurrentThread->ApcState.Process, sizeof(Process))) ||
+            (Process == NULL))
+        {
+            KdbpPrint("The thread processor %Iu runs, %p, cannot be read\n", Number, Prcb->CurrentThread);
+            return TRUE;
+        }
+
         KdbpViewContext = &Prcb->ProcessorState.ContextFrame;
         KdbCurrentThread = (PETHREAD)Prcb->CurrentThread;
-        KdbCurrentProcess = (PEPROCESS)Prcb->CurrentThread->ApcState.Process;
+        KdbCurrentProcess = Process;
     }
 
     KdbpPrint("Processor %Iu\n", Number);
@@ -2125,6 +2623,7 @@ KdbpCmdEvaluate(
     ULONG Argc,
     PCHAR Argv[])
 {
+    static CHAR Expression[KDB_COMMAND_MAX];
     ULONG_PTR Value = 0;
 
     if (Argc < 2)
@@ -2133,9 +2632,14 @@ KdbpCmdEvaluate(
         return TRUE;
     }
 
-    if (!KdbpGetAddressExpression(Argv[1], &Value))
+    /* The expression is the rest of the line, spaces and all */
+    if (!KdbpJoinWords(1, Argc, Argv, Expression, sizeof(Expression)) ||
+        !KdbpGetAddressExpression(Expression, &Value))
+    {
         return TRUE;
+    }
 
+    KdbpSetLastExpressionValue(Value);
     KdbpPrint("%Iu (0x%Ix) ", Value, Value);
     KdbSymPrintAddress((PVOID)Value, KdbpContext());
     KdbPuts("\n");
@@ -2153,13 +2657,20 @@ KdbpCmdLog(
     ULONG Argc,
     PCHAR Argv[])
 {
-    static CHAR Chunk[KDB_LOG_CHUNK];
+    static CHAR Tail[KDB_MAXIMUM_LOG_BYTES];
+    ULONG_PTR Wanted = KDB_DEFAULT_LOG_BYTES;
     ULONG Length;
 
-    UNREFERENCED_PARAMETER(Argc);
-    UNREFERENCED_PARAMETER(Argv);
+    if ((Argc > 1) && !KdbpGetAddressExpression(Argv[1], &Wanted))
+        return TRUE;
 
-    Length = KdpCopyPrintBufferTail(Chunk, sizeof(Chunk));
+    if ((Wanted == 0) || (Wanted > sizeof(Tail)))
+    {
+        KdbpPrint("dmesg shows from 1 to 0x%lx bytes of the end of the log\n", (ULONG)sizeof(Tail));
+        return TRUE;
+    }
+
+    Length = KdpCopyPrintBufferTail(Tail, (ULONG)Wanted);
 
     if (Length == 0)
     {
@@ -2167,7 +2678,7 @@ KdbpCmdLog(
         return TRUE;
     }
 
-    KdbpPager(Chunk, Length);
+    KdbpPrintBlock(Tail, Length);
     KdbPuts("\n");
 
     return TRUE;
@@ -2200,6 +2711,12 @@ KdbpCmdFilter(
         return TRUE;
     }
 
+    if ((_stricmp(Argv[3], "on") != 0) && (_stricmp(Argv[3], "off") != 0))
+    {
+        KdbpPrint("%s is not on or off\n", Argv[3]);
+        return TRUE;
+    }
+
     State = (_stricmp(Argv[3], "on") == 0);
 
     if (!NT_SUCCESS(KdpSetFilterState((ULONG)Component,
@@ -2221,11 +2738,14 @@ KdbpCmdBugCheck(
     UNREFERENCED_PARAMETER(Argc);
     UNREFERENCED_PARAMETER(Argv);
 
+    ASSERT(KdbActive);
+    ASSERT(!KdbBugCheckRequested);
+
     KdbpSetContinueType(kdHandleException);
     KdbpLeaveLoop = TRUE;
+    KdbBugCheckRequested = TRUE;
 
     KdbPuts("Crashing on request\n");
-    KeBugCheckEx(MANUALLY_INITIATED_CRASH, 0, 0, 0, 0);
 
     return TRUE;
 }
@@ -2276,6 +2796,12 @@ KdbpCmdCondition(
         return TRUE;
     }
 
+    if ((_stricmp(Argv[2], "first") != 0) && (_stricmp(Argv[2], "last") != 0))
+    {
+        KdbpPrint("%s is not first or last\n", Argv[2]);
+        return TRUE;
+    }
+
     FirstChance = (_stricmp(Argv[2], "first") == 0);
 
     if (_stricmp(Argv[3], "never") == 0)
@@ -2322,22 +2848,376 @@ KdbpCmdKdFiles(
     return TRUE;
 }
 
+/*
+ * Runs the stopped thread until the function it is in returns, by a
+ * breakpoint on the return address that only holds once the stack is back
+ * above where the function's own frame is: a deeper call of the same function
+ * returning there first does not count.
+ */
+static
+BOOLEAN
+KdbpCmdGoUp(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    static CONTEXT Caller;
+    static CHAR Condition[64];
+
+    UNREFERENCED_PARAMETER(Argc);
+    UNREFERENCED_PARAMETER(Argv);
+
+    if (KdbCurrentTrapFrame == NULL)
+    {
+        KdbPuts("There is no stopped thread to run\n");
+        return TRUE;
+    }
+
+    Caller = *KdbCurrentTrapFrame;
+    if (!KiUnwindFrame(&Caller, FALSE))
+    {
+        KdbPuts("Where this function returns to cannot be found\n");
+        return TRUE;
+    }
+
+    RtlStringCbPrintfA(Condition, sizeof(Condition), "sp >= 0x%Ix", (ULONG_PTR)KeGetContextStackRegister(&Caller));
+    return KdbpRunTo((ULONG_PTR)KeGetContextPc(&Caller), Condition);
+}
+
+static
+BOOLEAN
+KdbpCmdIgnore(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    ULONG_PTR Number;
+    ULONG_PTR Count;
+
+    if (Argc != 3)
+    {
+        KdbPuts("A breakpoint number and how many hits to let pass are needed\n");
+        return TRUE;
+    }
+
+    if (!KdbpGetHexNumber(Argv[1], &Number) || (Number > MAXLONG))
+    {
+        KdbpPrint("%s is not a breakpoint number\n", Argv[1]);
+        return TRUE;
+    }
+
+    if (!KdbpGetAddressExpression(Argv[2], &Count))
+        return TRUE;
+
+    if (Count > MAXULONG)
+    {
+        KdbpPrint("At most 0x%lx hits are let pass\n", MAXULONG);
+        return TRUE;
+    }
+
+    if (!KdbpSetBreakPointIgnoreCount((LONG)Number, (ULONG)Count))
+        KdbpPrint("There is no breakpoint %s\n", Argv[1]);
+    else
+        KdbpPrint("Breakpoint %Ix lets the next %Iu hits pass\n", Number, Count);
+
+    return TRUE;
+}
+
+/* `display <command>` runs the command at every stop; `display` alone lists them */
+static
+BOOLEAN
+KdbpCmdDisplay(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    BOOLEAN Any = FALSE;
+    ULONG Index;
+
+    if (Argc < 2)
+    {
+        for (Index = 0; Index < KDB_DISPLAY_MAX; Index++)
+        {
+            if (KdbpDisplays[Index][0] != ANSI_NULL)
+            {
+                KdbpPrint("%lu: %s\n", Index + 1, KdbpDisplays[Index]);
+                Any = TRUE;
+            }
+        }
+
+        if (!Any)
+            KdbPuts("Nothing is run at every stop\n");
+
+        return TRUE;
+    }
+
+    for (Index = 0; (Index < KDB_DISPLAY_MAX) && (KdbpDisplays[Index][0] != ANSI_NULL); Index++)
+        NOTHING;
+
+    if (Index == KDB_DISPLAY_MAX)
+    {
+        KdbpPrint("All %u commands run at every stop are in use\n", KDB_DISPLAY_MAX);
+        return TRUE;
+    }
+
+    if (!KdbpJoinWords(1, Argc, Argv, KdbpDisplays[Index], sizeof(KdbpDisplays[Index])))
+    {
+        KdbpPrint("A command run at every stop has at most %u characters\n", KDB_BREAKPOINT_COMMANDS_MAX - 1);
+        return TRUE;
+    }
+
+    KdbpPrint("%lu: %s\n", Index + 1, KdbpDisplays[Index]);
+    return TRUE;
+}
+
+static
+BOOLEAN
+KdbpCmdUndisplay(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    ULONG_PTR Number;
+
+    if (Argc != 2)
+    {
+        KdbPuts("The number of a command run at every stop, or *, is needed\n");
+        return TRUE;
+    }
+
+    if (strcmp(Argv[1], "*") == 0)
+    {
+        RtlZeroMemory(KdbpDisplays, sizeof(KdbpDisplays));
+        KdbPuts("Nothing is run at every stop\n");
+        return TRUE;
+    }
+
+    if (!KdbpGetHexNumber(Argv[1], &Number) || (Number == 0) || (Number > KDB_DISPLAY_MAX) ||
+        (KdbpDisplays[Number - 1][0] == ANSI_NULL))
+    {
+        KdbpPrint("%s is not the number of a command run at every stop\n", Argv[1]);
+        return TRUE;
+    }
+
+    KdbpDisplays[Number - 1][0] = ANSI_NULL;
+    KdbpPrint("%Iu is no longer run at every stop\n", Number);
+    return TRUE;
+}
+
+/* One value written every way a person may want to read it */
+static
+BOOLEAN
+KdbpCmdFormats(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    static CHAR Expression[KDB_COMMAND_MAX];
+    CHAR Binary[64 + 8 + 1];
+    CHAR Text[sizeof(ULONG64) + 1];
+    ULONG_PTR Value = 0;
+    ULONG64 Wide;
+    ULONG Position = 0;
+    LONG Bit;
+    ULONG Index;
+
+    if (Argc < 2)
+    {
+        KdbPuts("An expression is needed\n");
+        return TRUE;
+    }
+
+    if (!KdbpJoinWords(1, Argc, Argv, Expression, sizeof(Expression)) ||
+        !KdbpGetAddressExpression(Expression, &Value))
+    {
+        return TRUE;
+    }
+
+    Wide = (ULONG64)Value;
+    KdbpSetLastExpressionValue(Wide);
+
+    for (Bit = 63; Bit >= 0; Bit--)
+    {
+        Binary[Position++] = (Wide & (1ULL << Bit)) ? '1' : '0';
+        if (((Bit % 8) == 0) && (Bit != 0))
+            Binary[Position++] = ' ';
+    }
+    Binary[Position] = ANSI_NULL;
+
+    /* The bytes as text, the most significant first, as the number reads */
+    for (Index = 0; Index < sizeof(ULONG64); Index++)
+    {
+        UCHAR Byte = (UCHAR)(Wide >> ((sizeof(ULONG64) - 1 - Index) * 8));
+
+        Text[Index] = ((Byte >= ' ') && (Byte < 0x7F)) ? (CHAR)Byte : '.';
+    }
+    Text[sizeof(ULONG64)] = ANSI_NULL;
+
+    KdbpPrint("Hex:     0x%I64x\n", Wide);
+    KdbpPrint("Decimal: %I64u (signed %I64d)\n", Wide, (LONG64)Wide);
+    KdbpPrint("Octal:   0%I64o\n", Wide);
+    KdbpPrint("Binary:  %s\n", Binary);
+    KdbpPrint("Chars:   %s\n", Text);
+    KdbpPrint("Symbol:  ");
+    if (!KdbSymPrintAddress((PVOID)Value, NULL))
+        KdbPuts("none");
+    KdbPuts("\n");
+
+    return TRUE;
+}
+
+typedef struct _KDB_LIST_WALK
+{
+    PCHAR Command;
+    BOOLEAN Resumed;
+} KDB_LIST_WALK, *PKDB_LIST_WALK;
+
+static
+BOOLEAN
+NTAPI
+KdbpListEntry(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    static CHAR Command[KDB_COMMAND_MAX];
+    PKDB_LIST_WALK Walk = Context;
+
+    KdbpPrint("%p\n", Link);
+
+    if (Walk->Command[0] != ANSI_NULL)
+    {
+        KdbpSetListEntryValue((ULONG_PTR)Link);
+        RtlStringCbCopyA(Command, sizeof(Command), Walk->Command);
+
+        if (KdbpCliInterpretCommand(Command))
+        {
+            Walk->Resumed = TRUE;
+            return FALSE;
+        }
+    }
+
+    return !KdbpIsOutputAborted();
+}
+
+/*
+ * `!list <head> [count] [command]` walks a list of LIST_ENTRY links from its
+ * head, showing each link and running the command for it with $entry
+ * standing for the link.
+ */
+static
+BOOLEAN
+KdbpCmdList(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    static CHAR Command[KDB_COMMAND_MAX];
+    KDB_LIST_WALK Walk;
+    KDB_WALK_RESULT Result;
+    PLIST_ENTRY Broken;
+    ULONG_PTR Head;
+    ULONG_PTR Maximum = KDB_MAXIMUM_LIST_WALK;
+    ULONG Count = 0;
+
+    if (Argc < 2)
+    {
+        KdbPuts("The address of the head of a list is needed\n");
+        return TRUE;
+    }
+
+    if (!KdbpGetAddressExpression(Argv[1], &Head))
+        return TRUE;
+
+    if ((Argc > 2) && !KdbpGetAddressExpression(Argv[2], &Maximum))
+        return TRUE;
+
+    if ((Maximum == 0) || (Maximum > KDB_MAXIMUM_LIST_WALK))
+    {
+        KdbpPrint("A list walk shows from 1 to %u entries\n", KDB_MAXIMUM_LIST_WALK);
+        return TRUE;
+    }
+
+    Command[0] = ANSI_NULL;
+    if ((Argc > 3) && !KdbpJoinWords(3, Argc, Argv, Command, sizeof(Command)))
+    {
+        KdbPuts("The command is too long\n");
+        return TRUE;
+    }
+
+    Walk.Command = Command;
+    Walk.Resumed = FALSE;
+
+    Result = KdbpWalkList((PLIST_ENTRY)Head, (ULONG)Maximum, KdbpListEntry, &Walk, &Count, &Broken);
+    if (Walk.Resumed)
+        return TRUE;
+
+    if ((Result == KdbWalkTooLong) && (Maximum < KDB_MAXIMUM_LIST_WALK))
+        KdbpPrint("%lu entries shown, and there are more\n", Count);
+    else
+        KdbpReportWalk(Result, Broken, (ULONG)Maximum);
+
+    KdbpPrint("%lu entries\n", Count);
+    return TRUE;
+}
+
+/* Where an address of the address space the machine stopped in is in physical memory */
+static
+BOOLEAN
+KdbpCmdVirtualToPhysical(
+    ULONG Argc,
+    PCHAR Argv[])
+{
+    PHYSICAL_ADDRESS Physical;
+    ULONG_PTR Address;
+
+    if (Argc < 2)
+    {
+        KdbPuts("An address is needed\n");
+        return TRUE;
+    }
+
+    if (!KdbpGetAddressExpression(Argv[1], &Address))
+        return TRUE;
+
+    /* TODO: a user address of a process looked at with proc is translated in the address space of the stop */
+    Physical = MmGetPhysicalAddress((PVOID)Address);
+    if (Physical.QuadPart == 0)
+        KdbpPrint("%p is not mapped\n", (PVOID)Address);
+    else
+        KdbpPrint("%p is physical 0x%I64x\n", (PVOID)Address, Physical.QuadPart);
+
+    return TRUE;
+}
+
+static BOOLEAN KdbpCmdDumpPhysicalBytes(ULONG Argc, PCHAR Argv[])
+{
+    return KdbpDumpMemory(Argc, Argv, 1, KDB_DUMP_PHYSICAL | KDB_DUMP_TEXT);
+}
+
+static BOOLEAN KdbpCmdDumpPhysicalDwords(ULONG Argc, PCHAR Argv[])
+{
+    return KdbpDumpMemory(Argc, Argv, 4, KDB_DUMP_PHYSICAL);
+}
+
+static BOOLEAN KdbpCmdDumpPhysicalQwords(ULONG Argc, PCHAR Argv[])
+{
+    return KdbpDumpMemory(Argc, Argv, 8, KDB_DUMP_PHYSICAL);
+}
+
 /* THE COMMANDS ***************************************************************/
 
 static const KDB_COMMAND KdbpCommands[] =
 {
     {"help", "help", "Lists what can be typed here", KdbpCmdHelp},
     {"?", "? <expression>", "Works out what an expression comes to", KdbpCmdEvaluate},
-    {"cont", "cont", "Lets the machine go on", KdbpCmdContinue},
-    {"g", "g", "Lets the machine go on", KdbpCmdContinue},
+    {"cont", "cont [address]", "Lets the machine go on, or run to an address", KdbpCmdContinue},
+    {"g", "g [address]", "Lets the machine go on, or run to an address", KdbpCmdContinue},
+    {"gu", "gu", "Runs until the function the thread is in returns", KdbpCmdGoUp},
     {"handle", "handle", "Goes on and leaves the exception unhandled", KdbpCmdHandle},
     {"step", "step [count]", "Runs one instruction", KdbpCmdStep},
     {"t", "t [count]", "Runs one instruction", KdbpCmdStep},
-    {"next", "next", "Runs one instruction, over a call", KdbpCmdNext},
-    {"p", "p", "Runs one instruction, over a call", KdbpCmdNext},
+    {"next", "next [count]", "Runs one instruction, over a call", KdbpCmdNext},
+    {"p", "p [count]", "Runs one instruction, over a call", KdbpCmdNext},
     {"bl", "bl", "Lists the breakpoints", KdbpCmdBreakPointList},
-    {"bp", "bp <address> [if <expr>]", "Stops when an address is reached", KdbpCmdBreakPointSet},
-    {"bpm", "bpm <r|w|rw|x> <addr> [size]", "Stops when an address is used", KdbpCmdBreakPointMemory},
+    {"bp", "bp [/1] <address> [if <expr>] [do \"<commands>\"]", "Stops when an address is reached", KdbpCmdBreakPointSet},
+    {"bpm", "bpm <r|w|rw|x> <addr> [size] [if <expr>] [do \"<commands>\"]", "Stops when an address is used", KdbpCmdBreakPointMemory},
+    {"ignore", "ignore <number> <count>", "Lets a breakpoint's next hits pass", KdbpCmdIgnore},
+    {"display", "display [command]", "Runs a command at every stop, or lists them", KdbpCmdDisplay},
+    {"undisplay", "undisplay <number|*>", "Stops running a command at every stop", KdbpCmdUndisplay},
     {"bc", "bc <number|*>", "Gives up a breakpoint", KdbpCmdBreakPointClear},
     {"bd", "bd <number|*>", "Leaves a breakpoint in place but off", KdbpCmdBreakPointDisable},
     {"be", "be <number|*>", "Turns a breakpoint back on", KdbpCmdBreakPointEnable},
@@ -2352,14 +3232,21 @@ static const KDB_COMMAND KdbpCommands[] =
     {"db", "db <address> [count]", "Shows memory as bytes", KdbpCmdDumpBytes},
     {"dw", "dw <address> [count]", "Shows memory as words", KdbpCmdDumpWords},
     {"dd", "dd <address> [count]", "Shows memory as double words", KdbpCmdDumpDwords},
+    {"dc", "dc <address> [count]", "Shows memory as double words and text", KdbpCmdDumpDwordsText},
     {"dq", "dq <address> [count]", "Shows memory as quad words", KdbpCmdDumpQwords},
     {"dp", "dp <address> [count]", "Shows memory as pointers", KdbpCmdDumpPointers},
-    {"da", "da <address> [count]", "Shows memory as text", KdbpCmdDumpText},
+    {"da", "da <address> [count]", "Shows memory as a string, up to its end", KdbpCmdDumpText},
     {"du", "du <address> [count]", "Shows memory as a wide string", KdbpCmdDumpUnicode},
     {"dds", "dds <address> [count]", "Shows double words with the symbols they point at", KdbpCmdDumpDwordSymbols},
     {"dqs", "dqs <address> [count]", "Shows quad words with the symbols they point at", KdbpCmdDumpQwordSymbols},
     {"dps", "dps <address> [count]", "Shows pointers with the symbols they point at", KdbpCmdDumpPointerSymbols},
     {"ln", "ln <address>", "Names the symbol nearest an address", KdbpCmdNearestSymbol},
+    {".formats", ".formats <expression>", "Shows a value as hex, decimal, octal, binary and text", KdbpCmdFormats},
+    {"!list", "!list <head> [count] [command]", "Walks a list, running a command for each $entry", KdbpCmdList},
+    {"!vtop", "!vtop <address>", "Says where an address is in physical memory", KdbpCmdVirtualToPhysical},
+    {"!db", "!db <physical address> [count]", "Shows physical memory as bytes", KdbpCmdDumpPhysicalBytes},
+    {"!dd", "!dd <physical address> [count]", "Shows physical memory as double words", KdbpCmdDumpPhysicalDwords},
+    {"!dq", "!dq <physical address> [count]", "Shows physical memory as quad words", KdbpCmdDumpPhysicalQwords},
     {"search", "search <address> <length> <byte>...", "Looks for bytes in memory", KdbpCmdSearchMemory},
     {"compare", "compare <address> <address> <length>", "Compares two ranges of memory", KdbpCmdCompareMemory},
     {"fill", "fill <address> <length> <byte>...", "Fills memory with bytes", KdbpCmdFillMemory},
@@ -2370,7 +3257,9 @@ static const KDB_COMMAND KdbpCommands[] =
     {"eq", "eq <address> <value>...", "Changes quad words", KdbpCmdEditQwords},
     {"u", "u [address] [count]", "Shows the instructions at an address", KdbpCmdDisassemble},
     {"mod", "mod", "Lists the loaded images", KdbpCmdModules},
+    {"lm", "lm", "Lists the loaded images", KdbpCmdModules},
     {"sym", "sym [module] <pattern>", "Looks for symbols", KdbpCmdSymbols},
+    {"x", "x [module] <pattern>", "Looks for symbols", KdbpCmdSymbols},
     {"proc", "proc [id]", "Lists the processes, or looks at one", KdbpCmdProcesses},
     {"thread", "thread [id]", "Lists the threads, or looks at one", KdbpCmdThreads},
     {"!thread", "!thread [address]", "Shows a thread in detail", KdbpCmdThreadDetail},
@@ -2402,7 +3291,7 @@ static const KDB_COMMAND KdbpCommands[] =
     {"!pci", "!pci [bus [device [function]]|bus:device.function]", "Lists the PCI functions, or shows one in detail", KdbpCmdPci},
     {"!devtree", "!devtree", "Lists the Plug and Play device tree", KdbpCmdDeviceTree},
     {"!devnode", "!devnode [address]", "Shows a device node and its resources, or the root one", KdbpCmdDeviceNode},
-    {"dmesg", "dmesg", "Shows what the system has printed", KdbpCmdLog},
+    {"dmesg", "dmesg [bytes]", "Shows the end of what the system has printed", KdbpCmdLog},
     {"dt", "dt [[module!]type [address]]", "Shows the layout of a kernel type, or one at an address", KdbpCmdDisplayType},
     {"version", "version", "Shows the versions of the system and of the debugger", KdbpCmdVersion},
     {"echo", "echo [text]", "Prints a line of text", KdbpCmdEcho},
@@ -2427,11 +3316,11 @@ static const KDB_COMMAND KdbpCommands[] =
     {"!vm", "!vm", "Shows what memory is being used for", ExpKdbgExtVm},
     {"!filecache", "!filecache", "Shows the file cache", ExpKdbgExtFileCache},
     {"!defwrites", "!defwrites", "Shows the writes being held back", ExpKdbgExtDefWrites},
-#if DBG
-    {"!handle", "!handle [address]", "Shows a handle table", ExpKdbgExtHandle},
     {"!pool", "!pool [address]", "Shows the pool, or one block of it", ExpKdbgExtPool},
     {"!poolused", "!poolused [tag]", "Shows what the pool is used for", ExpKdbgExtPoolUsed},
     {"!poolfind", "!poolfind <tag>", "Looks for pool blocks by tag", ExpKdbgExtPoolFind},
+#if DBG
+    {"!handle", "!handle [address]", "Shows a handle table", ExpKdbgExtHandle},
 #endif
 #endif
 
@@ -2468,33 +3357,80 @@ KdbpCmdHelp(
  * Splits a command line into its words. The line is written through, so the
  * words point into it.
  */
+/*
+ * Splits a command into its words, in place. A word in double quotes may hold
+ * spaces; the quotes themselves are dropped.
+ */
 static
 ULONG
 KdbpSplitCommand(
     _Inout_ PCHAR Command,
-    _Out_writes_(KDB_ARGUMENT_MAX) PCHAR *Argv)
+    _Out_writes_(KDB_ARGUMENT_MAX) PCHAR *Argv,
+    _Out_ PBOOLEAN TooMany)
 {
     ULONG Argc = 0;
     PCHAR Current = Command;
 
-    while ((*Current != ANSI_NULL) && (Argc < KDB_ARGUMENT_MAX))
+    *TooMany = FALSE;
+
+    for (;;)
     {
+        PCHAR Write;
+        BOOLEAN Quoted = FALSE;
+
         while ((*Current == ' ') || (*Current == '\t'))
             Current++;
 
         if (*Current == ANSI_NULL)
             break;
 
-        Argv[Argc++] = Current;
+        if (Argc == KDB_ARGUMENT_MAX)
+        {
+            *TooMany = TRUE;
+            break;
+        }
 
-        while ((*Current != ANSI_NULL) && (*Current != ' ') && (*Current != '\t'))
-            Current++;
+        Argv[Argc++] = Current;
+        Write = Current;
+
+        while ((*Current != ANSI_NULL) && (Quoted || ((*Current != ' ') && (*Current != '\t'))))
+        {
+            if (*Current == '"')
+            {
+                Quoted = !Quoted;
+                Current++;
+                continue;
+            }
+
+            *Write++ = *Current++;
+        }
 
         if (*Current != ANSI_NULL)
-            *Current++ = ANSI_NULL;
+            Current++;
+
+        *Write = ANSI_NULL;
     }
 
     return Argc;
+}
+
+/* Where the statement starting at Statement ends: at a semicolon outside quotes, or with the line */
+static
+PCHAR
+KdbpStatementEnd(
+    _In_ PCHAR Statement)
+{
+    BOOLEAN Quoted = FALSE;
+
+    for (; *Statement != ANSI_NULL; Statement++)
+    {
+        if (*Statement == '"')
+            Quoted = !Quoted;
+        else if ((*Statement == ';') && !Quoted)
+            break;
+    }
+
+    return Statement;
 }
 
 BOOLEAN
@@ -2542,26 +3478,57 @@ KdbpCheckCommandTable(VOID)
     return Failures;
 }
 
+PCSTR
+KdbpGetCommandName(
+    _In_ ULONG Index)
+{
+    if (Index >= RTL_NUMBER_OF(KdbpCommands) - 1)
+        return NULL;
+
+    return KdbpCommands[Index].Name;
+}
+
+/* Takes back a command's request for the machine to run, for a caller that only wanted to see it made */
+VOID
+KdbpClearResume(VOID)
+{
+    KdbpLeaveLoop = FALSE;
+    KdbpPendingStepOvers = 0;
+    KdbpSetContinueType(kdHandleException);
+}
+
+VOID
+KdbpResetView(VOID)
+{
+    KdbpViewContext = NULL;
+    KdbpFrameSelected = FALSE;
+}
+
 static
 BOOLEAN
-KdbpRunCommand(
-    _In_ PCHAR Command,
-    _Inout_updates_(KDB_COMMAND_MAX) PCHAR Buffer,
+KdbpRunStatement(
+    _Inout_ PCHAR Statement,
     _Inout_updates_(KDB_COMMAND_MAX) PCHAR Expanded)
 {
     PCHAR Argv[KDB_ARGUMENT_MAX];
+    BOOLEAN TooMany;
     ULONG Argc;
     ULONG Index;
 
     KdbpLeaveLoop = FALSE;
 
-    /* The line is taken apart in a copy, since the words point into it */
-    strncpy(Buffer, Command, KDB_COMMAND_MAX - 1);
-    Buffer[KDB_COMMAND_MAX - 1] = ANSI_NULL;
+    /* The statement as it was written, for the components that read their own commands */
+    RtlStringCbCopyA(Expanded, KDB_COMMAND_MAX, Statement);
 
-    Argc = KdbpSplitCommand(Buffer, Argv);
+    Argc = KdbpSplitCommand(Statement, Argv, &TooMany);
     if (Argc == 0)
         return FALSE;
+
+    if (TooMany)
+    {
+        KdbpPrint("A command line holds at most %u words\n", KDB_ARGUMENT_MAX);
+        return FALSE;
+    }
 
     if (KdbpExpandAlias(Argc, Argv, Expanded, KDB_COMMAND_MAX))
         return (Expanded[0] != ANSI_NULL) && KdbpCliInterpretCommand(Expanded);
@@ -2588,7 +3555,7 @@ KdbpRunCommand(
         if (!MmIsAddressValid((PVOID)Routine))
             continue;
 
-        if (Routine(Command, Argc, Argv))
+        if (Routine(Expanded, Argc, Argv))
             return KdbpLeaveLoop;
     }
 
@@ -2596,6 +3563,39 @@ KdbpRunCommand(
               "Type help for what can.\n", Argv[0]);
 
     return FALSE;
+}
+
+/* Runs the statements of a line one after the other, until one lets the machine run */
+static
+BOOLEAN
+KdbpRunCommand(
+    _In_ PCHAR Command,
+    _Inout_updates_(KDB_COMMAND_MAX) PCHAR Buffer,
+    _Inout_updates_(KDB_COMMAND_MAX) PCHAR Expanded)
+{
+    PCHAR Statement;
+
+    KdbpLeaveLoop = FALSE;
+
+    /* The line is taken apart in a copy, since the words point into it */
+    strncpy(Buffer, Command, KDB_COMMAND_MAX - 1);
+    Buffer[KDB_COMMAND_MAX - 1] = ANSI_NULL;
+
+    for (Statement = Buffer;;)
+    {
+        PCHAR End = KdbpStatementEnd(Statement);
+        BOOLEAN Last = (*End == ANSI_NULL);
+
+        *End = ANSI_NULL;
+
+        if (KdbpRunStatement(Statement, Expanded))
+            return TRUE;
+
+        if (Last)
+            return FALSE;
+
+        Statement = End + 1;
+    }
 }
 
 /*
@@ -2613,8 +3613,7 @@ KdbpCliInterpretCommand(
         return FALSE;
     }
 
-    if (!KdbpInitFileRunning || (KdbpCommandDepth != 0))
-        KdbpTranscriptCommand(Command);
+    KdbpTranscriptCommand(Command);
 
     KdbpCommandDepth++;
     Leave = KdbpRunCommand(Command,
@@ -2625,60 +3624,25 @@ KdbpCliInterpretCommand(
     return Leave;
 }
 
-/*
- * Runs the commands that were found in the start-up file. They run once, the
- * first time the machine stops.
- */
-VOID
-KdbpCliInterpretInitFile(VOID)
-{
-    PCHAR Current = (PCHAR)KdbInitFileBuffer;
-
-    if ((Current == NULL) || KdbpInitFileInterpreted)
-        return;
-
-    KdbpInitFileInterpreted = TRUE;
-    KdbpInitFileRunning = TRUE;
-
-    while (*Current != ANSI_NULL)
-    {
-        PCHAR Line = Current;
-
-        while ((*Current != ANSI_NULL) && (*Current != '\n') && (*Current != '\r'))
-            Current++;
-
-        while ((*Current == '\n') || (*Current == '\r'))
-            *Current++ = ANSI_NULL;
-
-        /* A blank line or a remark says nothing */
-        if ((*Line == ANSI_NULL) || (*Line == '#'))
-            continue;
-
-        KdbpPagerReset();
-        KdbpPrint("kdb:> %s\n", Line);
-        if (KdbpCliInterpretCommand(Line))
-            break;
-    }
-
-    KdbpInitFileRunning = FALSE;
-}
-
 static
 VOID
-KdbpReportFrozenProcessors(VOID)
+KdbpReportUnresponsiveProcessor(VOID)
 {
-    ULONG Current = KeGetCurrentProcessorNumber();
+    ULONG Current = KeGetCurrentPrcb()->Number;
     ULONG Processor;
 
-    for (Processor = 0; Processor < (ULONG)(UCHAR)KeNumberProcessors; Processor++)
+    if (KiBugCheckData[0] != CLOCK_WATCHDOG_TIMEOUT)
+        return;
+
+    for (Processor = 0; Processor < KeProcessorCount; Processor++)
     {
         PKPRCB Prcb = KiProcessorBlock[Processor];
 
-        if ((Processor == Current) || (Prcb == NULL))
+        if ((Processor == Current) || (Prcb == NULL) || ((ULONG_PTR)Prcb != KiBugCheckData[3]))
             continue;
 
         KdbpPagerReset();
-        KdbpPrint("\nProcessor %lu\n", Processor);
+        KdbpPrint("\nProcessor %lu stopped answering\n", Processor);
         KdbpBackTrace(&Prcb->ProcessorState.ContextFrame, KdbpScreenRows() - 5, FALSE);
     }
 }
@@ -2749,7 +3713,7 @@ KdbpReportStop(
         KdbpPagerReset();
         KdbpCmdAnalyze(1, NULL);
 
-        KdbpReportFrozenProcessors();
+        KdbpReportUnresponsiveProcessor();
 
         KdbpPagerReset();
         KdbpPrint("\n*** Fatal System Error: 0x%08lx (0x%p,0x%p,0x%p,0x%p)\n",
@@ -2772,6 +3736,30 @@ KdbpPersistSessionLog(VOID)
         (VOID)KdpWriteBootLogAtCrash(NULL, NULL);
 }
 
+/* Runs what is to be run at every stop. Returns TRUE when one of them let the machine run */
+static
+BOOLEAN
+KdbpRunDisplays(VOID)
+{
+    static CHAR Command[KDB_BREAKPOINT_COMMANDS_MAX];
+    ULONG Index;
+
+    for (Index = 0; Index < KDB_DISPLAY_MAX; Index++)
+    {
+        if (KdbpDisplays[Index][0] == ANSI_NULL)
+            continue;
+
+        RtlStringCbCopyA(Command, sizeof(Command), KdbpDisplays[Index]);
+        KdbpPagerReset();
+        KdbpPrint("kdb:> %s\n", Command);
+
+        if (KdbpCliInterpretCommand(Command))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 /*
  * Where a person sits while the machine is stopped. Returns once a command
  * has asked for the machine to run again.
@@ -2789,12 +3777,35 @@ KdbpCliMainLoop(
     KdbpReportStop(EnteredOnSingleStep);
     KdbpPersistSessionLog();
 
-    /* Whatever the machine was told to do at the first stop is done here */
+    /* A p with a count goes on by itself as long as each stop is the end of its step */
+    if (KdbpPendingStepOvers != 0)
+    {
+        if (EnteredOnSingleStep)
+        {
+            KdbpPendingStepOvers--;
+            KdbpLeaveLoop = FALSE;
+            KdbpStepOver();
+            if (KdbpLeaveLoop)
+                return;
+        }
+
+        KdbpPendingStepOvers = 0;
+    }
+
+    /* The commands of the breakpoint the machine stopped at, then those of every stop */
     KdbpLeaveLoop = FALSE;
-    KdbpCliInterpretInitFile();
-    KdbpPersistSessionLog();
-    if (KdbpLeaveLoop)
+    if (KdbpTakeStopCommands(Command, sizeof(Command)))
+    {
+        KdbpPagerReset();
+        KdbpPrint("kdb:> %s\n", Command);
+        if (KdbpCliInterpretCommand(Command))
+            return;
+    }
+
+    if (KdbpRunDisplays())
         return;
+
+    KdbpPersistSessionLog();
 
     for (;;)
     {
@@ -2840,86 +3851,6 @@ KdbpCliInit(VOID)
 }
 
 /*
- * Reads the start-up file, if there is one. It is read once the system root
- * is mounted, because that is the first moment there is a file to read.
- */
-static
-VOID
-KdbpReadInitFile(VOID)
-{
-    UNICODE_STRING FileName = RTL_CONSTANT_STRING(
-        L"\\SystemRoot\\system32\\drivers\\etc\\kdbinit");
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    IO_STATUS_BLOCK IoStatusBlock;
-    FILE_STANDARD_INFORMATION Information;
-    HANDLE Handle = NULL;
-    PCHAR Buffer;
-    ULONG Size;
-    NTSTATUS Status;
-
-    if (KdbInitFileBuffer != NULL)
-        return;
-
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &FileName,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL,
-                               NULL);
-
-    Status = ZwOpenFile(&Handle,
-                        GENERIC_READ | SYNCHRONIZE,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_READ,
-                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
-    if (!NT_SUCCESS(Status))
-        return;
-
-    Status = ZwQueryInformationFile(Handle,
-                                    &IoStatusBlock,
-                                    &Information,
-                                    sizeof(Information),
-                                    FileStandardInformation);
-    if (!NT_SUCCESS(Status) ||
-        (Information.EndOfFile.HighPart != 0) ||
-        (Information.EndOfFile.LowPart == 0) ||
-        (Information.EndOfFile.LowPart > 0x10000))
-    {
-        ZwClose(Handle);
-        return;
-    }
-
-    Size = Information.EndOfFile.LowPart;
-
-    Buffer = ExAllocatePoolWithTag(NonPagedPool, Size + 1, 'IBdK');
-    if (Buffer == NULL)
-    {
-        ZwClose(Handle);
-        return;
-    }
-
-    Status = ZwReadFile(Handle,
-                        NULL,
-                        NULL,
-                        NULL,
-                        &IoStatusBlock,
-                        Buffer,
-                        Size,
-                        NULL,
-                        NULL);
-    ZwClose(Handle);
-
-    if (!NT_SUCCESS(Status))
-    {
-        ExFreePoolWithTag(Buffer, 'IBdK');
-        return;
-    }
-
-    Buffer[IoStatusBlock.Information] = ANSI_NULL;
-    KdbInitFileBuffer = Buffer;
-}
-
-/*
  * The interactive debugger as one of the things the debug output can be sent
  * to. It is not a way out for output of its own, so it never joins the list
  * of providers; it only needs to know how far the boot has got.
@@ -2942,9 +3873,6 @@ KdbInitialize(
 
         return Status;
     }
-
-    if (BootPhase == KDP_BOOT_PHASE_SYSTEM_ROOT)
-        KdbpReadInitFile();
 
     return STATUS_SUCCESS;
 }

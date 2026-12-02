@@ -1,221 +1,32 @@
+/*
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     ARMv7 kernel intrinsics
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
+ */
+
 #pragma once
 
-FORCEINLINE
-VOID
-KeArmHaltProcessor(VOID)
-{
-    //
-    // Enter Wait-For-Interrupt Mode
-    //
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c7, c0, 4" : : "r"(0) : "cc");
-#endif
-}
+#include <intrin.h>
 
-FORCEINLINE
-ARM_CONTROL_REGISTER
-KeArmControlRegisterGet(VOID)
-{
-    ARM_CONTROL_REGISTER Value;
-#ifdef _MSC_VER
-    Value.AsUlong = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c1, c0, 0" : "=r"(Value.AsUlong) : : "cc");
-#endif
-    return Value;
-}
+#define KiArmReadCp15(Crn, Op1, Crm, Op2) ({ \
+    ULONG Value_; \
+    __asm__ __volatile__("mrc p15, " #Op1 ", %0, c" #Crn ", c" #Crm ", " #Op2 : "=r"(Value_) :: "memory"); \
+    Value_; })
 
-FORCEINLINE
-ARM_ID_CODE_REGISTER
-KeArmIdCodeRegisterGet(VOID)
-{
-    ARM_ID_CODE_REGISTER Value;
-#ifdef _MSC_VER
-    Value.AsUlong = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c0, c0, 0" : "=r"(Value.AsUlong) : : "cc");
-#endif
-    return Value;
-}
+#define KiArmWriteCp15(Crn, Op1, Crm, Op2, Value) \
+    __asm__ __volatile__("mcr p15, " #Op1 ", %0, c" #Crn ", c" #Crm ", " #Op2 :: "r"((ULONG)(Value)) : "memory")
 
-FORCEINLINE
-ULONG
-KeArmFaultStatusRegisterGet(VOID)
-{
-    ULONG Value;
-#ifdef _MSC_VER
-    Value = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c5, c0, 0" : "=r"(Value) : : "cc");
-#endif
-    return Value;
-}
+#define KiArmReadCp15_64(Op1, Crm) ({ \
+    ULONG Low_, High_; \
+    __asm__ __volatile__("mrrc p15, " #Op1 ", %0, %1, c" #Crm : "=r"(Low_), "=r"(High_) :: "memory"); \
+    ((ULONGLONG)High_ << 32) | Low_; })
 
-FORCEINLINE
-ULONG
-KeArmInstructionFaultStatusRegisterGet(VOID)
-{
-    ULONG Value;
-#ifdef _MSC_VER
-    Value = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c5, c0, 1" : "=r"(Value) : : "cc");
-#endif
-    return Value;
-}
+#define KiArmWriteCp15_64(Op1, Crm, Value) \
+    __asm__ __volatile__("mcrr p15, " #Op1 ", %0, %1, c" #Crm \
+                         :: "r"((ULONG)(Value)), "r"((ULONG)((ULONGLONG)(Value) >> 32)) : "memory")
 
-FORCEINLINE
-ULONG
-KeArmFaultAddressRegisterGet(VOID)
-{
-    ULONG Value;
-#ifdef _MSC_VER
-    Value = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c6, c0, 0" : "=r"(Value) : : "cc");
-#endif
-    return Value;
-}
-
-FORCEINLINE
-ARM_LOCKDOWN_REGISTER
-KeArmLockdownRegisterGet(VOID)
-{
-    ARM_LOCKDOWN_REGISTER Value;
-#ifdef _MSC_VER
-    Value.AsUlong = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c10, c0, 0" : "=r"(Value.AsUlong) : : "cc");
-#endif
-    return Value;
-}
-
-FORCEINLINE
-ARM_TTB_REGISTER
-KeArmTranslationTableRegisterGet(VOID)
-{
-    ARM_TTB_REGISTER Value;
-#ifdef _MSC_VER
-    Value.AsUlong = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c2, c0, 0" : "=r"(Value.AsUlong) : : "cc");
-#endif
-    return Value;
-}
-
-FORCEINLINE
-ARM_CACHE_REGISTER
-KeArmCacheRegisterGet(VOID)
-{
-    ARM_CACHE_REGISTER Value;
-#ifdef _MSC_VER
-    Value.AsUlong = 0;
-#else
-    __asm__ __volatile__ ("mrc p15, 0, %0, c0, c0, 1" : "=r"(Value.AsUlong) : : "cc");
-#endif
-    return Value;
-}
-
-FORCEINLINE
-ARM_STATUS_REGISTER
-KeArmStatusRegisterGet(VOID)
-{
-    ARM_STATUS_REGISTER Value;
-#ifdef _MSC_VER
-    Value.AsUlong = _ReadStatusReg(0);
-#else
-    __asm__ __volatile__ ("mrs %0, cpsr" : "=r"(Value.AsUlong) : : "cc");
-#endif
-    return Value;
-}
-
-FORCEINLINE
-VOID
-KeArmControlRegisterSet(IN ARM_CONTROL_REGISTER ControlRegister)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c1, c0, 0" : : "r"(ControlRegister.AsUlong) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmTranslationTableRegisterSet(IN ARM_TTB_REGISTER Ttb)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c2, c0, 0" : : "r"(Ttb.AsUlong) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmDomainRegisterSet(IN ARM_DOMAIN_REGISTER DomainRegister)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c3, c0, 0" : : "r"(DomainRegister.AsUlong) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmLockdownRegisterSet(IN ARM_LOCKDOWN_REGISTER LockdownRegister)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c10, c0, 0" : : "r"(LockdownRegister.AsUlong) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmFlushTlb(VOID)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c8, c7, 0" : : "r"(0) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmInvalidateTlbEntry(IN PVOID Address)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c8, c7, 1" : : "r"(Address) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmInvalidateAllCaches(VOID)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c7, c7, 0" : : "r"(0) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmFlushIcache(VOID)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c7, c5, 0" : : "r"(0) : "cc");
-#endif
-}
-
-FORCEINLINE
-VOID
-KeArmWaitForInterrupt(VOID)
-{
-#ifdef _MSC_VER
-#else
-    __asm__ __volatile__ ("mcr p15, 0, %0, c7, c0, 4" : : "r"(0) : "cc");
-#endif
-}
+#define KiArmDsb() __asm__ __volatile__("dsb sy" ::: "memory")
+#define KiArmDsbIsh() __asm__ __volatile__("dsb ish" ::: "memory")
+#define KiArmDmb() __asm__ __volatile__("dmb sy" ::: "memory")
+#define KiArmIsb() __asm__ __volatile__("isb sy" ::: "memory")

@@ -207,6 +207,13 @@ NtfsProbePartitionAndOpenVolumeEx(
         goto Done;
     }
 
+    Status = VolumeObject->LoadWimDataSources();
+    if (!NT_SUCCESS(Status))
+    {
+        delete VolumeObject;
+        goto Done;
+    }
+
     *VolumeOut = reinterpret_cast<PNtfsVolume>(VolumeObject);
 
 Done:
@@ -221,6 +228,7 @@ Volume::~Volume()
     CachedBitmapData = NULL;
     delete[] BitmapWorkBuffer;
     BitmapWorkBuffer = NULL;
+    delete MFT;
     while (RecordPoolHead)
     {
         PUCHAR Next = *(PUCHAR*)RecordPoolHead;
@@ -238,11 +246,234 @@ Volume::~Volume()
     }
     delete[] IndexWorkBuffer;
     IndexWorkBuffer = NULL;
+    for (ULONG Index = 0; Index < NTFS_LOOKUP_SLOTS; Index++)
+    {
+        ASSERT(!LookupSlots[Index].Busy);
+        delete[] LookupSlots[Index].Buffer;
+        LookupSlots[Index].Buffer = NULL;
+    }
 
-    delete MFT;
+    while (WimSources)
+    {
+        PNtfsWimDataSource Next = WimSources->Next;
+
+        delete[] WimSources->Extents;
+        delete WimSources;
+        WimSources = Next;
+    }
+
     delete LFS;
     delete[] AttrDefCache;
     delete[] UpcaseTable;
+}
+
+static BOOLEAN
+IsLookupSlotFor(_In_ PNtfsLookupSlot Slot,
+                _In_ ULONGLONG FileReference,
+                _In_ ULONGLONG IndexName,
+                _In_ ULONGLONG Vcn)
+{
+    return Slot->FileReference == FileReference && Slot->IndexName == IndexName && Slot->VCN == Vcn;
+}
+
+/* Under LazyCacheMutex: a free slot holding the node, else a free empty one, else the least recently used. */
+static PNtfsLookupSlot
+PickLookupSlot(_Inout_ PNtfsLookupSlot Slots,
+               _In_ ULONGLONG FileReference,
+               _In_ ULONGLONG IndexName,
+               _In_ ULONGLONG Vcn,
+               _Out_ PBOOLEAN Hit)
+{
+    PNtfsLookupSlot Slot = NULL;
+
+    *Hit = FALSE;
+    for (ULONG Index = 0; Index < NTFS_LOOKUP_SLOTS; Index++)
+    {
+        PNtfsLookupSlot Candidate = &Slots[Index];
+
+        if (Candidate->Busy)
+            continue;
+        if (Candidate->Valid && IsLookupSlotFor(Candidate, FileReference, IndexName, Vcn))
+        {
+            *Hit = TRUE;
+            return Candidate;
+        }
+        if (!Slot || (Slot->Valid && !Candidate->Valid) ||
+            (Slot->Valid == Candidate->Valid && (LONG)(Candidate->LastUse - Slot->LastUse) < 0))
+        {
+            Slot = Candidate;
+        }
+    }
+    return Slot;
+}
+
+static BOOLEAN
+EnsureLookupBuffer(_Inout_ PNtfsLookupSlot Slot,
+                   _In_ ULONG BufferSize)
+{
+    if (!Slot->Buffer || Slot->BufferSize < BufferSize)
+    {
+        delete[] Slot->Buffer;
+        Slot->Buffer = new(PagedPool, TAG_NTFS) UCHAR[BufferSize];
+        Slot->BufferSize = Slot->Buffer ? BufferSize : 0;
+        Slot->Valid = FALSE;
+    }
+    return Slot->Buffer != NULL;
+}
+
+PNtfsLookupSlot
+Volume::AcquireLookupSlot(_In_ ULONGLONG FileReference,
+                          _In_ ULONGLONG IndexName,
+                          _In_ ULONGLONG Vcn,
+                          _In_ ULONG BufferSize,
+                          _Out_ PBOOLEAN Hit,
+                          _In_opt_ PNtfsLookupSlot Previous)
+{
+    PNtfsLookupSlot Slot;
+
+    if (Previous && Previous->Private)
+    {
+        ReleaseLookupSlot(Previous);
+        Previous = NULL;
+    }
+    NtfsAcquireMutex(&LazyCacheMutex);
+    if (Previous)
+    {
+        ASSERT(Previous->Busy);
+        Previous->Busy = FALSE;
+    }
+    Slot = PickLookupSlot(LookupSlots, FileReference, IndexName, Vcn, Hit);
+    if (Slot)
+    {
+        Slot->Busy = TRUE;
+        Slot->LastUse = ++LookupClock;
+    }
+    NtfsReleaseMutex(&LazyCacheMutex);
+
+    if (!Slot)
+    {
+        Slot = new(PagedPool, TAG_NTFS) NtfsLookupSlot();
+        if (!Slot)
+            return NULL;
+        RtlZeroMemory(Slot, sizeof(*Slot));
+        Slot->Private = TRUE;
+        Slot->Busy = TRUE;
+    }
+    if (!EnsureLookupBuffer(Slot, BufferSize))
+    {
+        ReleaseLookupSlot(Slot);
+        return NULL;
+    }
+    *Hit = *Hit && Slot->Valid;
+    ASSERT(!*Hit || IsLookupSlotFor(Slot, FileReference, IndexName, Vcn));
+    return Slot;
+}
+
+BOOLEAN
+Volume::CopyLookupNode(_In_ ULONGLONG FileReference,
+                       _In_ ULONGLONG IndexName,
+                       _In_ ULONGLONG Vcn,
+                       _Out_writes_bytes_(Size) PUCHAR Image,
+                       _In_ ULONG Size)
+{
+    PNtfsLookupSlot Slot;
+    BOOLEAN Hit;
+
+    NtfsAcquireMutex(&LazyCacheMutex);
+    Slot = PickLookupSlot(LookupSlots, FileReference, IndexName, Vcn, &Hit);
+    Hit = Hit && Slot->BufferSize >= Size;
+    if (Hit)
+    {
+        Slot->LastUse = ++LookupClock;
+        RtlCopyMemory(Image, Slot->Buffer, Size);
+    }
+    NtfsReleaseMutex(&LazyCacheMutex);
+    return Hit;
+}
+
+PNtfsLookupSlot
+Volume::BeginLookupStore(_In_ ULONGLONG FileReference,
+                         _In_ ULONGLONG IndexName,
+                         _In_ ULONGLONG Vcn,
+                         _In_ ULONG Size)
+{
+    PNtfsLookupSlot Slot;
+    BOOLEAN Hit;
+
+    NtfsAcquireMutex(&LazyCacheMutex);
+    for (ULONG Index = 0; Index < NTFS_LOOKUP_SLOTS; Index++)
+    {
+        if (IsLookupSlotFor(&LookupSlots[Index], FileReference, IndexName, Vcn))
+            LookupSlots[Index].Valid = FALSE;
+    }
+    Slot = PickLookupSlot(LookupSlots, FileReference, IndexName, Vcn, &Hit);
+    ASSERT(!Hit);
+    if (Slot)
+    {
+        Slot->Busy = TRUE;
+        Slot->Valid = FALSE;
+        Slot->LastUse = ++LookupClock;
+    }
+    NtfsReleaseMutex(&LazyCacheMutex);
+    if (!Slot)
+        return NULL;
+    if (!EnsureLookupBuffer(Slot, Size))
+    {
+        ReleaseLookupSlot(Slot);
+        return NULL;
+    }
+    Slot->FileReference = FileReference;
+    Slot->IndexName = IndexName;
+    Slot->VCN = Vcn;
+    Slot->Table.Valid = FALSE;
+    return Slot;
+}
+
+void
+Volume::EndLookupStore(_In_ PNtfsLookupSlot Slot,
+                       _In_ BOOLEAN Valid)
+{
+    ASSERT(Slot->Busy && !Slot->Private);
+    Slot->Valid = Valid;
+    ReleaseLookupSlot(Slot);
+}
+
+void
+Volume::InvalidateLookupNode(_In_ ULONGLONG FileReference,
+                             _In_ ULONGLONG IndexName,
+                             _In_ ULONGLONG Vcn)
+{
+    NtfsAcquireMutex(&LazyCacheMutex);
+    for (ULONG Index = 0; Index < NTFS_LOOKUP_SLOTS; Index++)
+    {
+        if (IsLookupSlotFor(&LookupSlots[Index], FileReference, IndexName, Vcn))
+            LookupSlots[Index].Valid = FALSE;
+    }
+    NtfsReleaseMutex(&LazyCacheMutex);
+}
+
+void
+Volume::ForgetLookupNodes()
+{
+    NtfsAcquireMutex(&LazyCacheMutex);
+    for (ULONG Index = 0; Index < NTFS_LOOKUP_SLOTS; Index++)
+        LookupSlots[Index].Valid = FALSE;
+    NtfsReleaseMutex(&LazyCacheMutex);
+}
+
+void
+Volume::ReleaseLookupSlot(_In_ PNtfsLookupSlot Slot)
+{
+    ASSERT(Slot->Busy);
+    if (Slot->Private)
+    {
+        delete[] Slot->Buffer;
+        delete Slot;
+        return;
+    }
+    NtfsAcquireMutex(&LazyCacheMutex);
+    Slot->Busy = FALSE;
+    NtfsReleaseMutex(&LazyCacheMutex);
 }
 
 static
@@ -254,10 +485,25 @@ VolumeIsHibernated(_In_ PVolume DiskVolume)
     UCHAR Signature[4];
     ULONG Remaining = sizeof(Signature);
     BOOLEAN Hibernated = FALSE;
+    NTSTATUS Status;
 
-    if (!NT_SUCCESS(DiskVolume->MFT->GetFileRecordFromQuery(Name, &File)))
+    Status = DiskVolume->MFT->GetFileRecordFromQuery(Name, &File);
+    if (Status == STATUS_NOT_FOUND || Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+        Status == STATUS_NO_MORE_FILES)
+    {
         return FALSE;
-    if (NT_SUCCESS(File->CopyData(TypeData, NULL, Signature, &Remaining)) && Remaining == 0)
+    }
+
+    /* A volume whose hibernation file cannot be checked is not proven safe to write */
+    if (!NT_SUCCESS(Status))
+        return TRUE;
+
+    Status = File->CopyData(TypeData, NULL, Signature, &Remaining);
+    if (!NT_SUCCESS(Status))
+    {
+        Hibernated = TRUE;
+    }
+    else if (Remaining == 0)
     {
         Hibernated = (Signature[0] == 'h' && Signature[1] == 'i' && Signature[2] == 'b' && Signature[3] == 'r') ||
                      (Signature[0] == 'H' && Signature[1] == 'I' && Signature[2] == 'B' && Signature[3] == 'R');
@@ -272,6 +518,7 @@ Volume::Initialize(_In_ PUCHAR BootSectorData,
 {
     NtfsInitializeMutex(&RecordPoolMutex);
     NtfsInitializeMutex(&SecurityCacheMutex);
+    NtfsInitializeMutex(&LazyCacheMutex);
 
     BootSector* PartitionBootSector;
     PVolumeInformationEx VolumeInfo;
@@ -302,6 +549,8 @@ Volume::Initialize(_In_ PUCHAR BootSectorData,
                                                   PartitionBootSector->ClustersPerFileRecord);
     if (!MFT)
         return STATUS_INSUFFICIENT_RESOURCES;
+    if (!MFT->IsInitialized())
+        return STATUS_DISK_CORRUPT_ERROR;
 
     // Get the NTFS Major and Minor versions from $Volume.
     Status = MFT->GetFileAttributeFromFileRecordNumber(TypeVolumeInformation,
@@ -312,6 +561,13 @@ Volume::Initialize(_In_ PUCHAR BootSectorData,
 
     if (!NT_SUCCESS(Status))
         return Status;
+
+    if (VolumeInfoAttribute->IsNonResident ||
+        VolumeInfoAttribute->Resident.DataLength < FIELD_OFFSET(VolumeInformationEx, Reserved2))
+    {
+        delete VolumeFile;
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
 
     VolumeInfo = (PVolumeInformationEx)GetResidentDataPointer(VolumeInfoAttribute);
 
@@ -361,6 +617,8 @@ Volume::Initialize(_In_ PUCHAR BootSectorData,
     }
     else if (NT_SUCCESS(Status) && LFS->VolumeRecovered)
     {
+        /* The replay rewrote index nodes that the hibernation check's lookup may have cached. */
+        ForgetLookupNodes();
         delete MFT;
         MFT = new(PagedPool, TAG_MFT) MasterFileTable(this,
                                                       PartitionBootSector->MFTLCN,
@@ -368,6 +626,8 @@ Volume::Initialize(_In_ PUCHAR BootSectorData,
                                                       PartitionBootSector->ClustersPerFileRecord);
         if (!MFT)
             return STATUS_INSUFFICIENT_RESOURCES;
+        if (!MFT->IsInitialized())
+            return STATUS_DISK_CORRUPT_ERROR;
     }
 
     return Status;

@@ -46,6 +46,7 @@
 #include "rpcproxy.h"
 
 #include "wine/debug.h"
+#include "msforward.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL( mscoree );
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -201,6 +202,7 @@ HRESULT WINAPI CorBindToRuntimeHost(LPCWSTR pwszVersion, LPCWSTR pwszBuildFlavor
                                     DWORD startupFlags, REFCLSID rclsid,
                                     REFIID riid, LPVOID *ppv)
 {
+    MSCOREE_FORWARD(HRESULT, CorBindToRuntimeHost, (LPCWSTR pwszVersion, LPCWSTR pwszBuildFlavor, LPCWSTR pwszHostConfigFile, VOID *pReserved, DWORD startupFlags, REFCLSID rclsid, REFIID riid, LPVOID *ppv), (pwszVersion, pwszBuildFlavor, pwszHostConfigFile, pReserved, startupFlags, rclsid, riid, ppv));
     HRESULT ret;
     ICLRRuntimeInfo *info;
 
@@ -321,6 +323,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 
 __int32 WINAPI _CorExeMain2(PBYTE ptrMemory, DWORD cntMemory, LPWSTR imageName, LPWSTR loaderName, LPWSTR cmdLine)
 {
+    MSCOREE_FORWARD(__int32, _CorExeMain2, (PBYTE ptrMemory, DWORD cntMemory, LPWSTR imageName, LPWSTR loaderName, LPWSTR cmdLine), (ptrMemory, cntMemory, imageName, loaderName, cmdLine));
     TRACE("(%p, %lu, %s, %s, %s)\n", ptrMemory, cntMemory, debugstr_w(imageName), debugstr_w(loaderName), debugstr_w(cmdLine));
     FIXME("Directly running .NET applications not supported.\n");
     return -1;
@@ -328,23 +331,27 @@ __int32 WINAPI _CorExeMain2(PBYTE ptrMemory, DWORD cntMemory, LPWSTR imageName, 
 
 void WINAPI CorExitProcess(int exitCode)
 {
+    MSCOREE_FORWARD_VOID(CorExitProcess, (int exitCode), (exitCode));
     TRACE("(%x)\n", exitCode);
     CLRMetaHost_ExitProcess(0, exitCode);
 }
 
 VOID WINAPI _CorImageUnloading(PVOID imageBase)
 {
+    MSCOREE_FORWARD_VOID(_CorImageUnloading, (PVOID imageBase), (imageBase));
     TRACE("(%p): stub\n", imageBase);
 }
 
 HRESULT WINAPI _CorValidateImage(PVOID* imageBase, LPCWSTR imageName)
 {
+    MSCOREE_FORWARD(HRESULT, _CorValidateImage, (PVOID* imageBase, LPCWSTR imageName), (imageBase, imageName));
     TRACE("(%p, %s): stub\n", imageBase, debugstr_w(imageName));
     return E_FAIL;
 }
 
 HRESULT WINAPI GetCORSystemDirectory(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength)
 {
+    MSCOREE_FORWARD(HRESULT, GetCORSystemDirectory, (LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength), (pbuffer, cchBuffer, dwLength));
     ICLRRuntimeInfo *info;
     HRESULT ret;
 
@@ -368,6 +375,7 @@ HRESULT WINAPI GetCORSystemDirectory(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwL
 
 HRESULT WINAPI GetCORVersion(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength)
 {
+    MSCOREE_FORWARD(HRESULT, GetCORVersion, (LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength), (pbuffer, cchBuffer, dwLength));
     ICLRRuntimeInfo *info;
     HRESULT ret;
 
@@ -391,6 +399,7 @@ HRESULT WINAPI GetCORVersion(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength)
 
 HRESULT WINAPI CorIsLatestSvc(int *unk1, int *unk2)
 {
+    MSCOREE_FORWARD(HRESULT, CorIsLatestSvc, (int *unk1, int *unk2), (unk1, unk2));
     ERR_(winediag)("If this function is called, it is likely the result of a broken .NET installation\n");
 
     if (!unk1 || !unk2)
@@ -401,6 +410,7 @@ HRESULT WINAPI CorIsLatestSvc(int *unk1, int *unk2)
 
 HRESULT WINAPI CorGetSvc(void *unk)
 {
+    MSCOREE_FORWARD(HRESULT, CorGetSvc, (void *unk), (unk));
     ERR_(winediag)("If this function is called, it is likely the result of a broken .NET installation\n");
 
     return E_NOTIMPL;
@@ -410,6 +420,7 @@ HRESULT WINAPI GetRequestedRuntimeInfo(LPCWSTR pExe, LPCWSTR pwszVersion, LPCWST
     DWORD startupFlags, DWORD runtimeInfoFlags, LPWSTR pDirectory, DWORD dwDirectory, DWORD *dwDirectoryLength,
     LPWSTR pVersion, DWORD cchBuffer, DWORD *dwlength)
 {
+    MSCOREE_FORWARD(HRESULT, GetRequestedRuntimeInfo, (LPCWSTR pExe, LPCWSTR pwszVersion, LPCWSTR pConfigurationFile, DWORD startupFlags, DWORD runtimeInfoFlags, LPWSTR pDirectory, DWORD dwDirectory, DWORD *dwDirectoryLength, LPWSTR pVersion, DWORD cchBuffer, DWORD *dwlength), (pExe, pwszVersion, pConfigurationFile, startupFlags, runtimeInfoFlags, pDirectory, dwDirectory, dwDirectoryLength, pVersion, cchBuffer, dwlength));
     HRESULT ret;
     ICLRRuntimeInfo *info;
     DWORD length_dummy;
@@ -446,6 +457,7 @@ HRESULT WINAPI GetRequestedRuntimeInfo(LPCWSTR pExe, LPCWSTR pwszVersion, LPCWST
 
 HRESULT WINAPI GetRequestedRuntimeVersion(LPWSTR pExe, LPWSTR pVersion, DWORD cchBuffer, DWORD *dwlength)
 {
+    MSCOREE_FORWARD(HRESULT, GetRequestedRuntimeVersion, (LPWSTR pExe, LPWSTR pVersion, DWORD cchBuffer, DWORD *dwlength), (pExe, pVersion, cchBuffer, dwlength));
     TRACE("(%s, %p, %ld, %p)\n", debugstr_w(pExe), pVersion, cchBuffer, dwlength);
 
     if(!dwlength)
@@ -456,12 +468,14 @@ HRESULT WINAPI GetRequestedRuntimeVersion(LPWSTR pExe, LPWSTR pVersion, DWORD cc
 
 HRESULT WINAPI GetRealProcAddress(LPCSTR procname, void **ppv)
 {
+    MSCOREE_FORWARD(HRESULT, GetRealProcAddress, (LPCSTR procname, void **ppv), (procname, ppv));
     FIXME("(%s, %p)\n", debugstr_a(procname), ppv);
     return CLR_E_SHIM_RUNTIMEEXPORT;
 }
 
 HRESULT WINAPI GetFileVersion(LPCWSTR szFilename, LPWSTR szBuffer, DWORD cchBuffer, DWORD *dwLength)
 {
+    MSCOREE_FORWARD(HRESULT, GetFileVersion, (LPCWSTR szFilename, LPWSTR szBuffer, DWORD cchBuffer, DWORD *dwLength), (szFilename, szBuffer, cchBuffer, dwLength));
     TRACE("(%s, %p, %ld, %p)\n", debugstr_w(szFilename), szBuffer, cchBuffer, dwLength);
 
     if (!szFilename || !dwLength)
@@ -473,6 +487,7 @@ HRESULT WINAPI GetFileVersion(LPCWSTR szFilename, LPWSTR szBuffer, DWORD cchBuff
 
 HRESULT WINAPI LoadLibraryShim( LPCWSTR szDllName, LPCWSTR szVersion, LPVOID pvReserved, HMODULE * phModDll)
 {
+    MSCOREE_FORWARD(HRESULT, LoadLibraryShim, (LPCWSTR szDllName, LPCWSTR szVersion, LPVOID pvReserved, HMODULE * phModDll), (szDllName, szVersion, pvReserved, phModDll));
     HRESULT ret=S_OK;
     WCHAR dll_filename[MAX_PATH];
     WCHAR version[MAX_PATH];
@@ -513,30 +528,35 @@ HRESULT WINAPI LoadLibraryShim( LPCWSTR szDllName, LPCWSTR szVersion, LPVOID pvR
 
 HRESULT WINAPI LockClrVersion(FLockClrVersionCallback hostCallback, FLockClrVersionCallback *pBeginHostSetup, FLockClrVersionCallback *pEndHostSetup)
 {
+    MSCOREE_FORWARD(HRESULT, LockClrVersion, (FLockClrVersionCallback hostCallback, FLockClrVersionCallback *pBeginHostSetup, FLockClrVersionCallback *pEndHostSetup), (hostCallback, pBeginHostSetup, pEndHostSetup));
     FIXME("(%p %p %p): stub\n", hostCallback, pBeginHostSetup, pEndHostSetup);
     return S_OK;
 }
 
 HRESULT WINAPI CoInitializeCor(DWORD fFlags)
 {
+    MSCOREE_FORWARD(HRESULT, CoInitializeCor, (DWORD fFlags), (fFlags));
     FIXME("(0x%08lx): stub\n", fFlags);
     return S_OK;
 }
 
 HRESULT WINAPI GetAssemblyMDImport(LPCWSTR szFileName, REFIID riid, IUnknown **ppIUnk)
 {
+    MSCOREE_FORWARD(HRESULT, GetAssemblyMDImport, (LPCWSTR szFileName, REFIID riid, IUnknown **ppIUnk), (szFileName, riid, ppIUnk));
     FIXME("(%p %s, %s, %p): stub\n", szFileName, debugstr_w(szFileName), debugstr_guid(riid), *ppIUnk);
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 HRESULT WINAPI GetVersionFromProcess(HANDLE hProcess, LPWSTR pVersion, DWORD cchBuffer, DWORD *dwLength)
 {
+    MSCOREE_FORWARD(HRESULT, GetVersionFromProcess, (HANDLE hProcess, LPWSTR pVersion, DWORD cchBuffer, DWORD *dwLength), (hProcess, pVersion, cchBuffer, dwLength));
     FIXME("(%p, %p, %ld, %p): stub\n", hProcess, pVersion, cchBuffer, dwLength);
     return E_NOTIMPL;
 }
 
 HRESULT WINAPI LoadStringRCEx(LCID culture, UINT resId, LPWSTR pBuffer, int iBufLen, int bQuiet, int* pBufLen)
 {
+    MSCOREE_FORWARD(HRESULT, LoadStringRCEx, (LCID culture, UINT resId, LPWSTR pBuffer, int iBufLen, int bQuiet, int* pBufLen), (culture, resId, pBuffer, iBufLen, bQuiet, pBufLen));
     HRESULT res = S_OK;
     if ((iBufLen <= 0) || !pBuffer)
         return E_INVALIDARG;
@@ -560,6 +580,7 @@ HRESULT WINAPI LoadStringRC(UINT resId, LPWSTR pBuffer, int iBufLen, int bQuiet)
 HRESULT WINAPI CorBindToRuntimeEx(LPWSTR szVersion, LPWSTR szBuildFlavor, DWORD nflags, REFCLSID rslsid,
                                   REFIID riid, LPVOID *ppv)
 {
+    MSCOREE_FORWARD(HRESULT, CorBindToRuntimeEx, (LPWSTR szVersion, LPWSTR szBuildFlavor, DWORD nflags, REFCLSID rslsid, REFIID riid, LPVOID *ppv), (szVersion, szBuildFlavor, nflags, rslsid, riid, ppv));
     HRESULT ret;
     ICLRRuntimeInfo *info;
 
@@ -588,6 +609,7 @@ HRESULT WINAPI CorBindToRuntimeEx(LPWSTR szVersion, LPWSTR szBuildFlavor, DWORD 
 
 HRESULT WINAPI CorBindToCurrentRuntime(LPCWSTR filename, REFCLSID rclsid, REFIID riid, LPVOID *ppv)
 {
+    MSCOREE_FORWARD(HRESULT, CorBindToCurrentRuntime, (LPCWSTR filename, REFCLSID rclsid, REFIID riid, LPVOID *ppv), (filename, rclsid, riid, ppv));
     HRESULT ret;
     ICLRRuntimeInfo *info;
 
@@ -640,12 +662,14 @@ STDAPI ClrCreateManagedInstance(LPCWSTR pTypeName, REFIID riid, void **ppObject)
 
 BOOLEAN WINAPI StrongNameSignatureVerification(LPCWSTR filename, DWORD inFlags, DWORD *pOutFlags)
 {
+    MSCOREE_FORWARD(BOOLEAN, StrongNameSignatureVerification, (LPCWSTR filename, DWORD inFlags, DWORD *pOutFlags), (filename, inFlags, pOutFlags));
     FIXME("(%s, 0x%lX, %p): stub\n", debugstr_w(filename), inFlags, pOutFlags);
     return FALSE;
 }
 
 BOOLEAN WINAPI StrongNameSignatureVerificationEx(LPCWSTR filename, BOOLEAN forceVerification, BOOLEAN *pVerified)
 {
+    MSCOREE_FORWARD(BOOLEAN, StrongNameSignatureVerificationEx, (LPCWSTR filename, BOOLEAN forceVerification, BOOLEAN *pVerified), (filename, forceVerification, pVerified));
     FIXME("(%s, %u, %p): stub\n", debugstr_w(filename), forceVerification, pVerified);
     *pVerified = TRUE;
     return TRUE;
@@ -653,12 +677,14 @@ BOOLEAN WINAPI StrongNameSignatureVerificationEx(LPCWSTR filename, BOOLEAN force
 
 BOOLEAN WINAPI StrongNameTokenFromAssembly(LPCWSTR path, BYTE **token, ULONG *size)
 {
+    MSCOREE_FORWARD(BOOLEAN, StrongNameTokenFromAssembly, (LPCWSTR path, BYTE **token, ULONG *size), (path, token, size));
     FIXME("(%s, %p, %p): stub\n", debugstr_w(path), token, size);
     return FALSE;
 }
 
 HRESULT WINAPI CreateDebuggingInterfaceFromVersion(int nDebugVersion, LPCWSTR version, IUnknown **ppv)
 {
+    MSCOREE_FORWARD(HRESULT, CreateDebuggingInterfaceFromVersion, (int nDebugVersion, LPCWSTR version, IUnknown **ppv), (nDebugVersion, version, ppv));
     static const WCHAR v2_0[] = {'v','2','.','0','.','5','0','7','2','7',0};
     HRESULT hr = E_FAIL;
     ICLRRuntimeInfo *runtimeinfo;
@@ -698,6 +724,7 @@ HRESULT WINAPI CreateDebuggingInterfaceFromVersion(int nDebugVersion, LPCWSTR ve
 
 HRESULT WINAPI CLRCreateInstance(REFCLSID clsid, REFIID riid, LPVOID *ppInterface)
 {
+    MSCOREE_FORWARD(HRESULT, CLRCreateInstance, (REFCLSID clsid, REFIID riid, LPVOID *ppInterface), (clsid, riid, ppInterface));
     TRACE("(%s,%s,%p)\n", debugstr_guid(clsid), debugstr_guid(riid), ppInterface);
 
     if (IsEqualGUID(clsid, &CLSID_CLRMetaHost))
@@ -712,6 +739,7 @@ HRESULT WINAPI CLRCreateInstance(REFCLSID clsid, REFIID riid, LPVOID *ppInterfac
 
 HRESULT WINAPI CreateInterface(REFCLSID clsid, REFIID riid, LPVOID *ppInterface)
 {
+    MSCOREE_FORWARD(HRESULT, CreateInterface, (REFCLSID clsid, REFIID riid, LPVOID *ppInterface), (clsid, riid, ppInterface));
     TRACE("(%s,%s,%p)\n", debugstr_guid(clsid), debugstr_guid(riid), ppInterface);
 
     return CLRCreateInstance(clsid, riid, ppInterface);
@@ -719,6 +747,7 @@ HRESULT WINAPI CreateInterface(REFCLSID clsid, REFIID riid, LPVOID *ppInterface)
 
 HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
+    MSCOREE_FORWARD(HRESULT, DllGetClassObject, (REFCLSID rclsid, REFIID riid, LPVOID* ppv), (rclsid, riid, ppv));
     mscorecf *This;
     HRESULT hr;
 
@@ -1004,55 +1033,66 @@ HRESULT WINAPI DllUnregisterServer(void)
 
 void WINAPI CoEEShutDownCOM(void)
 {
+    MSCOREE_FORWARD_VOID(CoEEShutDownCOM, (void), ());
     FIXME("stub.\n");
 }
 
 INT WINAPI ND_RU1( const void *ptr, INT offset )
 {
+    MSCOREE_FORWARD(INT, ND_RU1, (const void *ptr, INT offset), (ptr, offset));
     return *((const BYTE *)ptr + offset);
 }
 
 INT WINAPI ND_RI2( const void *ptr, INT offset )
 {
+    MSCOREE_FORWARD(INT, ND_RI2, (const void *ptr, INT offset), (ptr, offset));
     return *(const SHORT *)((const BYTE *)ptr + offset);
 }
 
 INT WINAPI ND_RI4( const void *ptr, INT offset )
 {
+    MSCOREE_FORWARD(INT, ND_RI4, (const void *ptr, INT offset), (ptr, offset));
     return *(const INT *)((const BYTE *)ptr + offset);
 }
 
 INT64 WINAPI ND_RI8( const void *ptr, INT offset )
 {
+    MSCOREE_FORWARD(INT64, ND_RI8, (const void *ptr, INT offset), (ptr, offset));
     return *(const INT64 *)((const BYTE *)ptr + offset);
 }
 
 void WINAPI ND_WU1( void *ptr, INT offset, BYTE val )
 {
+    MSCOREE_FORWARD_VOID(ND_WU1, (void *ptr, INT offset, BYTE val), (ptr, offset, val));
     *((BYTE *)ptr + offset) = val;
 }
 
 void WINAPI ND_WI2( void *ptr, INT offset, SHORT val )
 {
+    MSCOREE_FORWARD_VOID(ND_WI2, (void *ptr, INT offset, SHORT val), (ptr, offset, val));
     *(SHORT *)((BYTE *)ptr + offset) = val;
 }
 
 void WINAPI ND_WI4( void *ptr, INT offset, INT val )
 {
+    MSCOREE_FORWARD_VOID(ND_WI4, (void *ptr, INT offset, INT val), (ptr, offset, val));
     *(INT *)((BYTE *)ptr + offset) = val;
 }
 
 void WINAPI ND_WI8( void *ptr, INT offset, INT64 val )
 {
+    MSCOREE_FORWARD_VOID(ND_WI8, (void *ptr, INT offset, INT64 val), (ptr, offset, val));
     *(INT64 *)((BYTE *)ptr + offset) = val;
 }
 
 void WINAPI ND_CopyObjDst( const void *src, void *dst, INT offset, INT size )
 {
+    MSCOREE_FORWARD_VOID(ND_CopyObjDst, (const void *src, void *dst, INT offset, INT size), (src, dst, offset, size));
     memcpy( (BYTE *)dst + offset, src, size );
 }
 
 void WINAPI ND_CopyObjSrc( const void *src, INT offset, void *dst, INT size )
 {
+    MSCOREE_FORWARD_VOID(ND_CopyObjSrc, (const void *src, INT offset, void *dst, INT size), (src, offset, dst, size));
     memcpy( dst, (const BYTE *)src + offset, size );
 }

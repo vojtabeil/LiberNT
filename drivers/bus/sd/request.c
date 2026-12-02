@@ -541,7 +541,7 @@ SdBusAdma2ScatterGatherCallback(
  *
  * @return NTSTATUS from GetScatterGatherList.
  */
-static NTSTATUS
+NTSTATUS
 SdBusGetScatterGatherListAtDispatch(
     _In_ PFDO_EXTENSION FdoExtension,
     _In_ PMDL Mdl,
@@ -592,7 +592,7 @@ SdBusGetScatterGatherListAtDispatch(
  * @param[in] ScatterGatherList  SG list previously returned by HAL mapping.
  * @param[in] WriteToDevice      Original DMA direction used for mapping.
  */
-static VOID
+VOID
 SdBusPutScatterGatherListAtDispatch(
     _In_ PFDO_EXTENSION FdoExtension,
     _In_ PSCATTER_GATHER_LIST ScatterGatherList,
@@ -2478,6 +2478,43 @@ SdBusSetHostBusWidth(
     }
     SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostControl);
     FdoExtension->CurrentBusWidth = BusWidth;
+}
+
+VOID
+SdBusSetHostHighSpeed(
+    _In_ PFDO_EXTENSION FdoExtension,
+    _In_ BOOLEAN HighSpeed)
+{
+    UCHAR HostControl;
+
+    ASSERT(!HighSpeed || (FdoExtension->HostCapabilities & SDHCI_CAP_HIGH_SPEED));
+    FdoExtension->HostHighSpeed = HighSpeed;
+    if (FdoExtension->HostType != SdBusHostSdhci)
+    {
+        return;
+    }
+
+    HostControl = SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL);
+    if (HighSpeed)
+    {
+        HostControl |= SDHCI_HC_HIGH_SPEED;
+    }
+    else
+    {
+        HostControl &= ~SDHCI_HC_HIGH_SPEED;
+    }
+    SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostControl);
+}
+
+BOOLEAN
+SdBusHostIsHighSpeed(
+    _In_ PFDO_EXTENSION FdoExtension)
+{
+    if (FdoExtension->HostType == SdBusHostSdhci)
+    {
+        return (SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL) & SDHCI_HC_HIGH_SPEED) != 0;
+    }
+    return FdoExtension->HostHighSpeed;
 }
 
 static VOID

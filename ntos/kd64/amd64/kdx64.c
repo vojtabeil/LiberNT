@@ -1,27 +1,14 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         GPL - See COPYING in the top level directory
- * FILE:            ntoskrnl/kd64/amd64/kdx64.c
- * PURPOSE:         KD support routines for AMD64
- * PROGRAMMERS:     Timo Kreuzer (timo.kreuzer@reactos.org)
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     amd64 kernel debugger target: context, control space, MSRs and I/O space
+ * COPYRIGHT:   Copyright Timo Kreuzer <timo.kreuzer@reactos.org>
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
-
-ULONG
-NTAPI
-HalpKdReadPciConfig(
-    _In_ ULONG BusNumber,
-    _In_ ULONG SlotNumber,
-    _Out_writes_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Offset,
-    _In_ ULONG Length);
-
-/* FUNCTIONS *****************************************************************/
 
 static
 VOID
@@ -56,41 +43,34 @@ KdpRestoreLegacyFloatingState(
 
 VOID
 NTAPI
-KdpGetStateChange(IN PDBGKD_MANIPULATE_STATE64 State,
-                  IN PCONTEXT Context)
+KdpGetStateChange(
+    _In_ PDBGKD_MANIPULATE_STATE64 State,
+    _In_ PCONTEXT Context)
 {
     PKPRCB Prcb;
     ULONG i;
 
-    /* Check for success */
     if (NT_SUCCESS(State->u.Continue2.ContinueStatus))
     {
-        /* Check if we're tracing */
         if (State->u.Continue2.ControlSet.TraceFlag)
         {
-            /* Enable TF */
             Context->EFlags |= EFLAGS_TF;
         }
         else
         {
-            /* Remove it */
             Context->EFlags &= ~EFLAGS_TF;
         }
 
-        /* Loop all processors */
-        for (i = 0; i < KeNumberProcessors; i++)
+        for (i = 0; i < KeProcessorCount; i++)
         {
-            /* Get the PRCB and update DR7 and DR6 */
             Prcb = KiProcessorBlock[i];
             Prcb->ProcessorState.SpecialRegisters.KernelDr7 =
                 State->u.Continue2.ControlSet.Dr7;
             Prcb->ProcessorState.SpecialRegisters.KernelDr6 = 0;
         }
 
-        /* Check if we have new symbol information */
         if (State->u.Continue2.ControlSet.CurrentSymbolStart != 1)
         {
-            /* Update it */
             KdpCurrentSymbolStart =
                 State->u.Continue2.ControlSet.CurrentSymbolStart;
             KdpCurrentSymbolEnd= State->u.Continue2.ControlSet.CurrentSymbolEnd;
@@ -102,124 +82,27 @@ KdpGetStateChange(IN PDBGKD_MANIPULATE_STATE64 State,
 
 VOID
 NTAPI
-KdpSetContextState(IN PDBGKD_ANY_WAIT_STATE_CHANGE WaitStateChange,
-                   IN PCONTEXT Context)
+KdpSetContextState(
+    _In_ PDBGKD_ANY_WAIT_STATE_CHANGE WaitStateChange,
+    _In_ PCONTEXT Context)
 {
     KdpCaptureLegacyFloatingState(Context);
 
-    /* Copy i386 specific debug registers */
     WaitStateChange->ControlReport.Dr6 = Context->Dr6;
     WaitStateChange->ControlReport.Dr7 = Context->Dr7;
 
-    /* Copy i386 specific segments */
     WaitStateChange->ControlReport.SegCs = (USHORT)Context->SegCs;
     WaitStateChange->ControlReport.SegDs = (USHORT)Context->SegDs;
     WaitStateChange->ControlReport.SegEs = (USHORT)Context->SegEs;
     WaitStateChange->ControlReport.SegFs = (USHORT)Context->SegFs;
 
-    /* Copy EFlags */
     WaitStateChange->ControlReport.EFlags = Context->EFlags;
 
-    /* Set Report Flags */
     WaitStateChange->ControlReport.ReportFlags = REPORT_INCLUDES_SEGS;
     if (WaitStateChange->ControlReport.SegCs == KGDT64_R0_CODE)
     {
         WaitStateChange->ControlReport.ReportFlags |= REPORT_STANDARD_CS;
     }
-}
-
-NTSTATUS
-NTAPI
-KdpSysReadMsr(
-    _In_ ULONG Msr,
-    _Out_ PULONGLONG MsrValue)
-{
-    /* Use SEH to protect from invalid MSRs */
-    _SEH2_TRY
-    {
-        *MsrValue = __readmsr(Msr);
-    }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        _SEH2_YIELD(return STATUS_NO_SUCH_DEVICE);
-    }
-    _SEH2_END;
-
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS
-NTAPI
-KdpSysWriteMsr(
-    _In_ ULONG Msr,
-    _In_ PULONGLONG MsrValue)
-{
-    /* Use SEH to protect from invalid MSRs */
-    _SEH2_TRY
-    {
-        __writemsr(Msr, *MsrValue);
-    }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        _SEH2_YIELD(return STATUS_NO_SUCH_DEVICE);
-    }
-    _SEH2_END;
-
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS
-NTAPI
-KdpSysReadBusData(
-    _In_ BUS_DATA_TYPE BusDataType,
-    _In_ ULONG BusNumber,
-    _In_ ULONG SlotNumber,
-    _In_ ULONG Offset,
-    _Out_writes_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _Out_ PULONG ActualLength)
-{
-    ULONG Read;
-
-    /* A processor frozen by NMI may hold the PCI configuration lock, so a stopped machine never waits on it */
-    if (KdEnteredDebugger && (BusDataType == PCIConfiguration))
-    {
-        Read = HalpKdReadPciConfig(BusNumber, SlotNumber, Buffer, Offset, Length);
-        if (Read == MAXULONG)
-        {
-            *ActualLength = 0;
-            return STATUS_DEVICE_BUSY;
-        }
-    }
-    else
-    {
-        Read = HalGetBusDataByOffset(BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
-    }
-
-    *ActualLength = Read;
-    return (Read != 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-
-NTSTATUS
-NTAPI
-KdpSysWriteBusData(
-    _In_ BUS_DATA_TYPE BusDataType,
-    _In_ ULONG BusNumber,
-    _In_ ULONG SlotNumber,
-    _In_ ULONG Offset,
-    _In_reads_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _Out_ PULONG ActualLength)
-{
-    /* FIXME: on a stopped machine this waits for a PCI configuration lock a frozen processor may hold */
-    *ActualLength = HalSetBusDataByOffset(BusDataType,
-                                          BusNumber,
-                                          SlotNumber,
-                                          Buffer,
-                                          Offset,
-                                          Length);
-
-    return (*ActualLength != 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 /* KdpSysReadControlSpace/KdpSysWriteControlSpace live in kd64/kdcontrol.c,
@@ -236,18 +119,14 @@ KdpSysReadIoSpace(
     _In_ ULONG DataSize,
     _Out_ PULONG ActualDataSize)
 {
-    /* Verify parameters */
     if (InterfaceType != Isa || BusNumber != 0 || AddressSpace != 1)
     {
-        /* No data was read */
         *ActualDataSize = 0;
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Check for correct alignment */
     if ((IoAddress & (DataSize - 1)))
     {
-        /* Invalid alignment */
         *ActualDataSize = 0;
         return STATUS_DATATYPE_MISALIGNMENT;
     }
@@ -255,30 +134,28 @@ KdpSysReadIoSpace(
     switch (DataSize)
     {
         case sizeof(UCHAR):
-            /* Read one UCHAR */
+
             *(PUCHAR)DataValue = READ_PORT_UCHAR((PUCHAR)IoAddress);
             break;
 
         case sizeof(USHORT):
-            /* Read one USHORT */
+
             *(PUSHORT)DataValue = READ_PORT_USHORT((PUSHORT)IoAddress);
             break;
 
         case sizeof(ULONG):
-            /* Read one ULONG */
+
             *(PULONG)DataValue = READ_PORT_ULONG((PULONG)IoAddress);
             break;
 
         default:
-            /* Invalid data size */
+
             *ActualDataSize = 0;
             return STATUS_INVALID_PARAMETER;
     }
 
-    /* Return the size of the data */
     *ActualDataSize = DataSize;
 
-    /* Success! */
     return STATUS_SUCCESS;
 }
 
@@ -293,18 +170,14 @@ KdpSysWriteIoSpace(
     _In_ ULONG DataSize,
     _Out_ PULONG ActualDataSize)
 {
-    /* Verify parameters */
     if (InterfaceType != Isa || BusNumber != 0 || AddressSpace != 1)
     {
-        /* No data was written */
         *ActualDataSize = 0;
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Check for correct alignment */
     if ((IoAddress & (DataSize - 1)))
     {
-        /* Invalid alignment */
         *ActualDataSize = 0;
         return STATUS_DATATYPE_MISALIGNMENT;
     }
@@ -312,62 +185,38 @@ KdpSysWriteIoSpace(
     switch (DataSize)
     {
         case sizeof(UCHAR):
-            /* Write one UCHAR */
+
             WRITE_PORT_UCHAR((PUCHAR)IoAddress, *(PUCHAR)DataValue);
             break;
 
         case sizeof(USHORT):
-            /* Write one USHORT */
+
             WRITE_PORT_USHORT((PUSHORT)IoAddress, *(PUSHORT)DataValue);
             break;
 
         case sizeof(ULONG):
-            /* Write one ULONG */
+
             WRITE_PORT_ULONG((PULONG)IoAddress, *(PULONG)DataValue);
             break;
 
         default:
-            /* Invalid data size */
+
             *ActualDataSize = 0;
             return STATUS_INVALID_PARAMETER;
     }
 
-    /* Return the size of the data */
     *ActualDataSize = DataSize;
 
-    /* Success! */
     return STATUS_SUCCESS;
 }
 
 NTSTATUS
 NTAPI
-KdpSysCheckLowMemory(IN ULONG Flags)
+KdpSysCheckLowMemory(
+    _In_ ULONG Flags)
 {
     UNREFERENCED_PARAMETER(Flags);
 
     /* /NOLOWMEM is not honoured, so no pattern below 4 GB can have been corrupted */
     return STATUS_SUCCESS;
 }
-
-NTSTATUS
-NTAPI
-KdpAllowDisable(VOID)
-{
-    ULONG i;
-
-    /* Loop every processor */
-    for (i = 0; i < KeNumberProcessors; i++)
-    {
-        PKPROCESSOR_STATE ProcessorState = &KiProcessorBlock[i]->ProcessorState;
-
-        /* If any processor breakpoints are active,
-         * we can't allow running without a debugger */
-        if (ProcessorState->SpecialRegisters.KernelDr7 & 0xFF)
-            return STATUS_ACCESS_DENIED;
-    }
-
-    /* No processor breakpoints, allow disabling the debugger */
-    return STATUS_SUCCESS;
-}
-
-/* EOF */

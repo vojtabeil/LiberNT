@@ -3,12 +3,18 @@ list(APPEND SOURCE
     CertControlStore.c
     CertEnumSystemStoreLocation.c
     CertUpdateStore.c
+    ChainNotBefore.c
     ChainRevocation.c
     Countersign.c
     CryptProtectMemory.c
+    CryptStringToBinary.c
     FindOIDInfo.c
     GeneralizedTime.c
+    NameToStr.c
+    OtherName.c
     RevocationTimeout.c
+    RootProgram.c
+    StrToName.c
     testlist.c)
 
 add_executable(crypt32_apitest ${SOURCE})

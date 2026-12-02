@@ -41,12 +41,19 @@ typedef struct _MI_CONTROL_AREA
     BOOLEAN Image;
     BOOLEAN Image64;
     BOOLEAN Physical;
+    BOOLEAN CfgScp;
     PVOID BasedAddress;
     ULONG64 ImageSize;
     SECTION_IMAGE_INFORMATION ImageInformation;
     PMI_IMAGE_WINDOW ImageWindow;
     ULONG64 ImageWindowBase;
+    ULONG64 ImageWindowSize;
+    LONG SigningState;
 } MI_CONTROL_AREA, *PMI_CONTROL_AREA;
+
+#define MI_IMAGE_SIGNING_UNKNOWN    0
+#define MI_IMAGE_SIGNING_VERIFIED   1
+#define MI_IMAGE_SIGNING_UNVERIFIED 2
 
 typedef struct _MI_SECTION_OBJECT
 {
@@ -75,6 +82,9 @@ typedef struct _MI_PROCESS_REFERENCE
 
 NTSTATUS MiReferenceTargetProcess(_In_ HANDLE ProcessHandle, _In_ ACCESS_MASK Access,
                                   _Out_ PMI_PROCESS_REFERENCE Reference);
+NTSTATUS MiReferenceTargetProcessForQuery(_In_ HANDLE ProcessHandle, _Out_ PMI_PROCESS_REFERENCE Reference);
+NTSTATUS MiReferenceProcessHandleForQuery(_In_ HANDLE ProcessHandle, _In_ KPROCESSOR_MODE PreviousMode,
+                                          _Out_ PEPROCESS *Process);
 VOID MiReleaseTargetProcess(_Inout_ PMI_PROCESS_REFERENCE Reference);
 
 #define MI_PROCESS_OF(Process)  ((PMI_PROCESS)(Process)->Vm.Instance.VmWorkingSetList)
@@ -166,7 +176,7 @@ VOID MiShrinkUserStackToGuard(_In_ PEPROCESS Process, _In_ ULONG64 Base, _In_ UL
 NTSTATUS MiWaitForMemory(_In_ NTSTATUS Status, _Inout_ PULONG Attempts);
 NTSTATUS MiControlRead(_In_opt_ PVOID Context, _In_ ULONG64 Offset, _In_ ULONG Length, _Out_ PVOID Buffer);
 NTSTATUS MiControlReadPages(_In_opt_ PVOID Context, _In_ ULONG64 Offset,
-                            _In_ const ULONG *Frames, _In_ ULONG PageCount);
+                            _In_ const ULONG *Frames, _In_ ULONG PageCount, _Out_ PULONG Transferred);
 NTSTATUS MiControlReadAsync(_In_opt_ PVOID Context, _In_ ULONG64 Offset, _In_ ULONG Frame,
                             _In_ PVOID Buffer, _In_ MI_READ_COMPLETION Completion,
                             _In_opt_ PVOID CompletionContext);
@@ -199,7 +209,7 @@ VOID MiSyncProcessCounters(_Inout_ PEPROCESS Process);
 BOOLEAN MiChargeProcessCommit(_In_ PVOID Owner, _In_ LONG64 Pages);
 VOID MiReturnProcessCommit(_In_ PVOID Owner, _In_ LONG64 Pages);
 BOOLEAN MiDynamicCodeBlocked(_In_ PEPROCESS Process);
-NTSTATUS MiValidateImageSigningPolicy(_In_ PFILE_OBJECT FileObject);
+NTSTATUS MiValidateImageSigningPolicy(_In_ PFILE_OBJECT FileObject, _Inout_ PLONG SigningState);
 BOOLEAN MiFrameIsRam(_In_ ULONG64 Frame);
 BOOLEAN MiSecureRangeConflict(_In_ PEPROCESS Process, _In_ ULONG64 Start, _In_ ULONG64 End, _In_ BOOLEAN Release,
                               _In_ ULONG NewProtection);
@@ -209,6 +219,7 @@ VOID MiVadRangeForAddress(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Address, _O
 BOOLEAN MiAddressIsImageView(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Address);
 NTSTATUS MiQuerySectionName(_In_ HANDLE ProcessHandle, _In_ PVOID BaseAddress, _Out_ PVOID MemoryInformation,
                             _In_ SIZE_T MemoryInformationLength, _Out_opt_ PSIZE_T ReturnLength);
-VOID MiSessionAddProcess(_Inout_ PEPROCESS NewProcess);
+BOOLEAN MiSessionAddProcess(_Inout_ PEPROCESS NewProcess);
 VOID MiSessionRemoveProcess(_Inout_ PEPROCESS Process);
+VOID MiSessionProcessCleaned(_Inout_ PEPROCESS Process);
 VOID MiSignalMemoryAvailable(VOID);

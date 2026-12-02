@@ -11,11 +11,7 @@
 DBG_DEFAULT_CHANNEL(UserInput);
 
 /* LastRITEventTickCount update cycle has been adjusted from 60s to 1s since NT6 */
-#if (NTDDI_VERSION < NTDDI_VISTA)
-#define LAST_RIT_EVENT_UPDATE_INTERVAL 60000UL
-#else
 #define LAST_RIT_EVENT_UPDATE_INTERVAL 1000UL
-#endif
 
 #define MOUSE_INPUT_BUFFER_SIZE 64
 
@@ -569,20 +565,31 @@ InputDevicesStop(VOID)
 
 static
 NTSTATUS
+InputDeviceOpenSynchronous(
+    _In_ PINPUT_DEVICE Device,
+    _Out_ PHANDLE Handle)
+{
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    IO_STATUS_BLOCK Block;
+
+    InitializeObjectAttributes(&ObjectAttributes, &Device->Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    return ZwOpenFile(Handle, SYNCHRONIZE | FILE_READ_DATA, &ObjectAttributes, &Block,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+}
+
+static
+NTSTATUS
 InputDeviceControl(
     _In_ PINPUT_DEVICE Device,
     _In_ ULONG IoControlCode,
     _In_reads_bytes_(InputLength) PVOID Input,
     _In_ ULONG InputLength)
 {
-    OBJECT_ATTRIBUTES ObjectAttributes;
     IO_STATUS_BLOCK Block;
     HANDLE Handle;
     NTSTATUS Status;
 
-    InitializeObjectAttributes(&ObjectAttributes, &Device->Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwOpenFile(&Handle, SYNCHRONIZE | FILE_READ_DATA, &ObjectAttributes, &Block,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+    Status = InputDeviceOpenSynchronous(Device, &Handle);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -634,6 +641,8 @@ InputKeyboardConnected(
     _In_ PINPUT_DEVICE_STATE State,
     _In_ PINPUT_DEVICE Device)
 {
+    HANDLE Handle;
+
     if (gKeyboardConnected)
     {
         UserEnterShared();
@@ -646,8 +655,11 @@ InputKeyboardConnected(
     gKeyboardConnected = TRUE;
     TRACE("Keyboard connected!\n");
     InputDeviceLock(State);
-    if (Device->Handle)
-        UserInitKeyboard(Device->Handle);
+    if (Device->Handle && NT_SUCCESS(InputDeviceOpenSynchronous(Device, &Handle)))
+    {
+        UserInitKeyboard(Handle);
+        ZwClose(Handle);
+    }
     InputDeviceUnlock(State);
     UserEnterExclusive();
     UserRegisterHotKey(PWND_BOTTOM, IDHK_WINKEY, MOD_WIN, 0);
@@ -668,6 +680,7 @@ InputDeviceAttach(
     OBJECT_ATTRIBUTES ObjectAttributes, EventAttributes;
     IO_STATUS_BLOCK Iosb;
     PINPUT_DEVICE Device;
+    HANDLE Handle;
     ULONG Index, Free = INPUT_MAX_DEVICES;
     NTSTATUS Status;
 
@@ -735,8 +748,11 @@ InputDeviceAttach(
     else
     {
         InputDeviceLock(State);
-        if (Device->Handle)
-            RawInputSetMouseAttributes(Device->Handle);
+        if (Device->Handle && NT_SUCCESS(InputDeviceOpenSynchronous(Device, &Handle)))
+        {
+            RawInputSetMouseAttributes(Handle);
+            ZwClose(Handle);
+        }
         InputDeviceUnlock(State);
     }
     RawInputUpdateDevices();
@@ -918,7 +934,8 @@ InputDevicesProcess(VOID)
         if (!Device->Keyboard)
         {
             TRACE("MouseEvent\n");
-            InputProcessMouse(Device);
+            if (!gbConsoleInputHeld)
+                InputProcessMouse(Device);
             continue;
         }
 
@@ -929,9 +946,18 @@ InputDevicesProcess(VOID)
         IntLastInputTick(TRUE);
 
         UserEnterExclusive();
-        RawInputSetSourceDevice(&Device->Path);
-        UserProcessKeyboardInput(&Device->Data.Keyboard);
-        RawInputSetSourceDevice(NULL);
+        if (gbConsoleInputHeld)
+        {
+            if (hwndSAS)
+                UserPostMessage(hwndSAS, WM_LOGONNOTIFY, LN_CONSOLE_KEY,
+                                MAKELPARAM(Device->Data.Keyboard.MakeCode, Device->Data.Keyboard.Flags));
+        }
+        else
+        {
+            RawInputSetSourceDevice(&Device->Path);
+            UserProcessKeyboardInput(&Device->Data.Keyboard);
+            RawInputSetSourceDevice(NULL);
+        }
         UserLeave();
     }
 }
@@ -983,9 +1009,13 @@ RawInputThreadMain(VOID)
     StartTheTimers();
     UserLeave();
 
-    HidInputStart();
-    TouchInputStart();
-    InputDevicesStart();
+    ASSERT(ReadPointerAcquire((PVOID volatile *)&gpDisplaySession) != NULL);
+    if (gbConsoleSession)
+    {
+        HidInputStart();
+        TouchInputStart();
+        InputDevicesStart();
+    }
 
     PoRequestShutdownEvent(&ShutdownEvent);
     for (;;)
@@ -1041,6 +1071,11 @@ RawInputThreadMain(VOID)
                     ASSERT(FALSE);
                 }
             }
+            else if ((Status == STATUS_ALERTED || Status == STATUS_USER_APC) &&
+                     PsIsThreadTerminating(PsGetCurrentThread()))
+            {
+                break;
+            }
         }
 
         InputDevicesProcess();
@@ -1085,6 +1120,18 @@ InitInputImpl(
     KeInitializeTimer(MasterTimer);
 
     return STATUS_SUCCESS;
+}
+
+VOID
+NTAPI
+FreeInputImpl(VOID)
+{
+    if (MasterTimer)
+    {
+        KeCancelTimer(MasterTimer);
+        ExFreePoolWithTag(MasterTimer, USERTAG_SYSTEM);
+        MasterTimer = NULL;
+    }
 }
 
 BOOL FASTCALL

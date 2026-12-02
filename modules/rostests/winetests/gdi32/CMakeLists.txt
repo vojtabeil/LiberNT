@@ -1,6 +1,6 @@
 
 remove_definitions(-DWINVER=${REACTOS_TARGET_NT} -D_WIN32_WINNT=${REACTOS_TARGET_NT})
-remove_definitions(-DDXGKDDI_INTERFACE_VERSION=0x1052)
+remove_definitions(-DDXGKDDI_INTERFACE_VERSION=0x11007)
 
 include_directories(BEFORE ${REACTOS_SOURCE_DIR}/sdk/include/wine)
 
@@ -41,7 +41,7 @@ endif()
 
 set_module_type(gdi32_winetest win32cui)
 target_link_libraries(gdi32_winetest oldnames)
-add_importlibs(gdi32_winetest gdi32 gdi32_vista user32 setupapi advapi32 msvcrt kernel32 ntdll)
+add_importlibs(gdi32_winetest gdi32 user32 setupapi advapi32 msvcrt kernel32 ntdll)
 
 if(MSVC)
     add_importlibs(gdi32_winetest ntdll)

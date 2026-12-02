@@ -1,339 +1,201 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         BSD - See COPYING.ARM in the top level directory
- * FILE:            ntoskrnl/ke/arm/usercall.c
- * PURPOSE:         Implements system calls and user-mode callbacks for ARM
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     ARMv7 user APCs, user exception dispatch and user mode callbacks
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
-/* INCLUDES *******************************************************************/
-
 #include <ntoskrnl.h>
+#include "kiarm.h"
 #define NDEBUG
 #include <debug.h>
 
-/* GLOBALS ********************************************************************/
-
-//
-// System call wrapper generator
-//
-#define BUILD_SYSCALLS \
-SYSCALL(00, ()) \
-SYSCALL(01, (_1)) \
-SYSCALL(02, (_1, _2)) \
-SYSCALL(03, (_1, _2, _3)) \
-SYSCALL(04, (_1, _2, _3, _4 )) \
-SYSCALL(05, (_1, _2, _3, _4, _5)) \
-SYSCALL(06, (_1, _2, _3, _4, _5, _6)) \
-SYSCALL(07, (_1, _2, _3, _4, _5, _6, _7)) \
-SYSCALL(08, (_1, _2, _3, _4, _5, _6, _7, _8)) \
-SYSCALL(09, (_1, _2, _3, _4, _5, _6, _7, _8, _9)) \
-SYSCALL(0A, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a)) \
-SYSCALL(0B, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b)) \
-SYSCALL(0C, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b, c)) \
-SYSCALL(0D, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b, c, d)) \
-SYSCALL(0E, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b, c, d, e)) \
-SYSCALL(0F, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b, c, d, e, f)) \
-SYSCALL(10, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b, c, d, e, f, _10)) \
-SYSCALL(11, (_1, _2, _3, _4, _5, _6, _7, _8, _9, a, b, c, d, e, f, _10, _11))
-
-//
-// Generate function pointer definitions
-//
-#define PROTO
-#include "ke_i.h"
-BUILD_SYSCALLS
-
-//
-// Generate function code
-//
-#define FUNC
-#include "ke_i.h"
-BUILD_SYSCALLS
-
-/* SYSTEM CALL STUBS **********************************************************/
-
-typedef NTSTATUS (*PKI_SYSCALL_PARAM_HANDLER)(IN PVOID p, IN PVOID *g);
-PKI_SYSCALL_PARAM_HANDLER KiSyscallHandlers[0x12] =
+/*
+ * User stack layouts the ntdll dispatchers read (Windows on ARM, as Wine's
+ * KiUserApcDispatcher/KiUserExceptionDispatcher/KiUserCallbackDispatcher do):
+ *   APC:       routine, context, argument 1, argument 2, alertable, pad, CONTEXT
+ *   exception: CONTEXT, EXCEPTION_RECORD
+ *   callback:  UCALLOUT_FRAME
+ */
+typedef struct _KI_ARM_USER_APC_FRAME
 {
-    KiSyscall00Param,
-    KiSyscall01Param,
-    KiSyscall02Param,
-    KiSyscall03Param,
-    KiSyscall04Param,
-    KiSyscall05Param,
-    KiSyscall06Param,
-    KiSyscall07Param,
-    KiSyscall08Param,
-    KiSyscall09Param,
-    KiSyscall0AParam,
-    KiSyscall0BParam,
-    KiSyscall0CParam,
-    KiSyscall0DParam,
-    KiSyscall0EParam,
-    KiSyscall0FParam,
-    KiSyscall10Param,
-    KiSyscall11Param,
-};
+    ULONG NormalRoutine;
+    ULONG NormalContext;
+    ULONG SystemArgument1;
+    ULONG SystemArgument2;
+    ULONG Alertable;
+    ULONG Pad;
+    CONTEXT Context;
+} KI_ARM_USER_APC_FRAME, *PKI_ARM_USER_APC_FRAME;
 
-/* FUNCIONS *******************************************************************/
+typedef struct _KI_ARM_USER_EXCEPTION_FRAME
+{
+    CONTEXT Context;
+    EXCEPTION_RECORD ExceptionRecord;
+} KI_ARM_USER_EXCEPTION_FRAME, *PKI_ARM_USER_EXCEPTION_FRAME;
 
+C_ASSERT(sizeof(CONTEXT) == 0x1A0);
+C_ASSERT(FIELD_OFFSET(KI_ARM_USER_APC_FRAME, Context) == 0x18);
+C_ASSERT(FIELD_OFFSET(KI_ARM_USER_EXCEPTION_FRAME, ExceptionRecord) == 0x1A0);
+
+VOID NTAPI KiArmEnterCallout(_Inout_ PKCALLOUT_FRAME CalloutFrame);
+
+/* Point a user trap frame at a Thumb entry of ntdll with a fresh CPSR. */
+static
 VOID
-KiSystemService(IN PKTHREAD Thread,
-                IN PKTRAP_FRAME TrapFrame,
-                IN ULONG Instruction)
+KiArmRedirectUserTrapFrame(
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG_PTR Entry,
+    _In_ ULONG_PTR Stack)
 {
-    ULONG Id, Number, ArgumentCount, i;
-    PKPCR Pcr;
-    ULONG_PTR ServiceTable, Offset;
-    PKSERVICE_TABLE_DESCRIPTOR DescriptorTable;
-    PVOID SystemCall;
-    PVOID* Argument;
-    PVOID Arguments[0x11]; // Maximum 17 arguments
-    KIRQL OldIrql;
-    ASSERT(TrapFrame->Reserved == 0xBADB0D00);
-
-    //
-    // Increase count of system calls
-    //
-    Pcr = KeGetPcr();
-    Pcr->CurrentPrcb->KeSystemCalls++;
-
-    //
-    // Get the system call ID
-    //
-    Id = Instruction & 0xFFFFF;
-    //DPRINT1("[SWI] (%x) %p (%d) \n", Id, Thread, Thread->PreviousMode);
-
-    //
-    // Get the descriptor table
-    //
-    ServiceTable = (ULONG_PTR)Thread->ServiceTable;
-    Offset = ((Id >> SERVICE_TABLE_SHIFT) & SERVICE_TABLE_MASK);
-    ServiceTable += Offset;
-    DescriptorTable = (PVOID)ServiceTable;
-
-    //
-    // Get the service call number and validate it
-    //
-    Number = Id & SERVICE_NUMBER_MASK;
-    if (Number > DescriptorTable->Limit)
-    {
-        //
-        // Check if this is a GUI call
-        //
-        UNIMPLEMENTED;
-        ASSERT(FALSE);
-    }
-
-    //
-    // Save the function responsible for handling this system call
-    //
-    SystemCall = (PVOID)DescriptorTable->Base[Number];
-
-    //
-    // Check if this is a GUI call
-    //
-    if (Offset & SERVICE_TABLE_TEST)
-    {
-        //
-        // TODO
-        //
-        UNIMPLEMENTED;
-        ASSERT(FALSE);
-    }
-
-    //
-    // Check how many arguments this system call takes
-    //
-    ArgumentCount = DescriptorTable->Number[Number] / 4;
-    ASSERT(ArgumentCount <= 17);
-
-    //
-    // Copy the register-arguments first
-    // First four arguments are in a1, a2, a3, a4
-    //
-    Argument = (PVOID*)&TrapFrame->R0;
-    for (i = 0; (i < ArgumentCount) && (i < 4); i++)
-    {
-        //
-        // Copy them into the kernel stack
-        //
-        Arguments[i] = *Argument;
-        Argument++;
-    }
-
-    //
-    // If more than four, we'll have some on the user stack
-    //
-    if (ArgumentCount > 4)
-    {
-        //
-        // Check where the stack is
-        //
-        if (Thread->PreviousMode == UserMode)
-        {
-            //
-            // FIXME-USER: Validate the user stack
-            //
-            ASSERT(FALSE);
-            Argument = (PVOID*)TrapFrame->Sp;
-        }
-        else
-        {
-            //
-            // We were called from the kernel
-            //
-            Argument = (PVOID*)(TrapFrame + 1);
-        }
-
-        //
-        // Copy the rest
-        //
-        for (i = 4; i < ArgumentCount; i++)
-        {
-            //
-            // Copy into kernel stack
-            //
-            Arguments[i] = *Argument;
-            Argument++;
-        }
-    }
-
-    //
-    // We can safely enable interrupts here
-    //
-    _enable();
-
-    //
-    // Do the system call and save result in EAX
-    //
-    TrapFrame->R0 = KiSyscallHandlers[ArgumentCount]((PVOID)SystemCall,
-                                                     (PVOID)Arguments);
-
-    //
-    // Check if this was a user call
-    //
-    if (KiGetPreviousMode(TrapFrame) == UserMode)
-    {
-        //
-        // Make sure we didn't return at elevated IRQL
-        //
-        OldIrql = KeGetCurrentIrql();
-        if (OldIrql != PASSIVE_LEVEL)
-        {
-            //
-            // Forcibly put us in a sane state
-            //
-            KeGetPcr()->CurrentIrql = 0;
-            _disable();
-
-            //
-            // Fail
-            //
-            KeBugCheckEx(IRQL_GT_ZERO_AT_SYSTEM_SERVICE,
-                         (ULONG_PTR)SystemCall,
-                         OldIrql,
-                         0,
-                         0);
-        }
-
-        //
-        // Make sure we're not attached and that APCs are not disabled
-        //
-        if ((KeGetCurrentThread()->ApcStateIndex != CurrentApcEnvironment) ||
-            (KeGetCurrentThread()->CombinedApcDisable != 0))
-        {
-            //
-            // Fail
-            //
-            KeBugCheckEx(APC_INDEX_MISMATCH,
-                         (ULONG_PTR)SystemCall,
-                         KeGetCurrentThread()->ApcStateIndex,
-                         KeGetCurrentThread()->CombinedApcDisable,
-                         0);
-        }
-    }
-
-    //
-    // Restore the old trap frame
-    //
-    Thread->TrapFrame = KiGetLinkedTrapFrame(TrapFrame);
+    TrapFrame->Sp = (ULONG)Stack;
+    TrapFrame->Pc = (ULONG)(Entry & ~(ULONG_PTR)1);
+    TrapFrame->Cpsr = CPSR_MODE_USER | CPSR_THUMB;
 }
 
 VOID
 NTAPI
-KiInitializeUserApc(IN PKEXCEPTION_FRAME ExceptionFrame,
-                    IN PKTRAP_FRAME TrapFrame,
-                    IN PKNORMAL_ROUTINE NormalRoutine,
-                    IN PVOID NormalContext,
-                    IN PVOID SystemArgument1,
-                    IN PVOID SystemArgument2)
+KiInitializeUserApc(
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKNORMAL_ROUTINE NormalRoutine,
+    _In_ PVOID NormalContext,
+    _In_ PVOID SystemArgument1,
+    _In_ PVOID SystemArgument2)
 {
-    CONTEXT Context = { 0 };
+    KI_ARM_USER_APC_FRAME Local;
+    PKI_ARM_USER_APC_FRAME UserFrame;
+    EXCEPTION_RECORD Record;
     ULONG_PTR Stack;
-    ULONG ContextLength;
-    DPRINT1("User APC: %p %p %p\n", NormalContext, SystemArgument1, SystemArgument2);
 
-    //
-    // Build the user mode context
-    //
-    Context.ContextFlags = CONTEXT_FULL;
-    KeTrapFrameToContext(TrapFrame, ExceptionFrame, &Context);
+    ASSERT(KiIsUserModeTrap(TrapFrame));
+    RtlZeroMemory(&Local, sizeof(Local));
+    Local.Context.ContextFlags = CONTEXT_FULL;
+    KeTrapFrameToContext(TrapFrame, ExceptionFrame, &Local.Context);
+    Local.NormalRoutine = (ULONG)(ULONG_PTR)NormalRoutine;
+    Local.NormalContext = (ULONG)(ULONG_PTR)NormalContext;
+    Local.SystemArgument1 = (ULONG)(ULONG_PTR)SystemArgument1;
+    Local.SystemArgument2 = (ULONG)(ULONG_PTR)SystemArgument2;
+    Local.Alertable = TRUE;
 
-    //
-    // Setup the context on the user stack
-    //
-    ContextLength = sizeof(CONTEXT);
-    Stack = (ULONG_PTR)(Context.Sp & ~7) - ContextLength;
-
-    //
-    // Make sure the stack is valid, and copy the context
-    //
-    ProbeForWrite((PVOID)Stack, ContextLength, sizeof(QUAD));
-    RtlMoveMemory((PVOID)Stack, &Context, sizeof(CONTEXT));
-
-    //
-    // Setup the trap frame when we return to user mode
-    //
-    TrapFrame->R0 = (ULONG)NormalContext;
-    TrapFrame->R1 = (ULONG)SystemArgument1;
-    TrapFrame->R2 = (ULONG)SystemArgument2;
-    TrapFrame->R3 = (ULONG)NormalRoutine;
-    TrapFrame->Sp = Stack;
-    TrapFrame->Lr = (ULONG)KeUserApcDispatcher;
+    Stack = ((ULONG_PTR)Local.Context.Sp - sizeof(Local)) & ~(ULONG_PTR)7;
+    UserFrame = (PKI_ARM_USER_APC_FRAME)Stack;
+    _SEH2_TRY
+    {
+        ProbeForWrite(UserFrame, sizeof(*UserFrame), 8);
+        RtlCopyMemory(UserFrame, &Local, sizeof(*UserFrame));
+        KiArmRedirectUserTrapFrame(TrapFrame, (ULONG_PTR)KeUserApcDispatcher, Stack);
+    }
+    _SEH2_EXCEPT((RtlCopyMemory(&Record, _SEH2_GetExceptionInformation()->ExceptionRecord, sizeof(Record)),
+                  EXCEPTION_EXECUTE_HANDLER))
+    {
+        Record.ExceptionAddress = (PVOID)(ULONG_PTR)TrapFrame->Pc;
+        KiDispatchException(&Record, ExceptionFrame, TrapFrame, UserMode, TRUE);
+    }
+    _SEH2_END;
 }
 
-NTSTATUS
-NTAPI
-KeUserModeCallback(IN ULONG RoutineIndex,
-                   IN PVOID Argument,
-                   IN ULONG ArgumentLength,
-                   OUT PVOID *Result,
-                   OUT PULONG ResultLength)
+BOOLEAN
+KiDispatchExceptionToUser(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PCONTEXT Context,
+    _In_ PEXCEPTION_RECORD ExceptionRecord)
 {
-    ASSERT(FALSE);
-    return STATUS_NOT_IMPLEMENTED;
+    PKI_ARM_USER_EXCEPTION_FRAME UserFrame;
+    ULONG_PTR Stack;
+    BOOLEAN Delivered = TRUE;
+
+    Stack = ((ULONG_PTR)Context->Sp - sizeof(*UserFrame)) & ~(ULONG_PTR)7;
+    UserFrame = (PKI_ARM_USER_EXCEPTION_FRAME)Stack;
+    _SEH2_TRY
+    {
+        ProbeForWrite(UserFrame, sizeof(*UserFrame), 8);
+        RtlCopyMemory(&UserFrame->Context, Context, sizeof(*Context));
+        RtlCopyMemory(&UserFrame->ExceptionRecord, ExceptionRecord, sizeof(*ExceptionRecord));
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Delivered = FALSE;
+    }
+    _SEH2_END;
+
+    if (Delivered)
+        KiArmRedirectUserTrapFrame(TrapFrame, (ULONG_PTR)KeUserExceptionDispatcher, Stack);
+    return Delivered;
 }
 
-NTSTATUS
-NTAPI
-KiCallUserMode(
-    IN PVOID *OutputBuffer,
-    IN PULONG OutputLength)
+VOID
+KiSetupUserCalloutFrame(
+    _Out_ PUCALLOUT_FRAME UserCalloutFrame,
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG ApiNumber,
+    _In_ PVOID Buffer,
+    _In_ ULONG BufferLength)
 {
-    ASSERT(FALSE);
-    return STATUS_NOT_IMPLEMENTED;
+    UserCalloutFrame->Buffer = Buffer;
+    UserCalloutFrame->Length = BufferLength;
+    UserCalloutFrame->ApiNumber = ApiNumber;
+    UserCalloutFrame->OriginalLr = TrapFrame->Lr;
+    UserCalloutFrame->MachineFrame.Sp = TrapFrame->Sp;
+    UserCalloutFrame->MachineFrame.Pc = TrapFrame->Pc;
 }
 
-NTSTATUS
+/*
+ * Called by KiArmCallUserMode with the callout frame built on the kernel stack.
+ * Copies the caller's user trap record below it, points it at the callback
+ * dispatcher and leaves for user mode; NtCallbackReturn comes back through
+ * KiCallbackReturn.
+ */
+DECLSPEC_NORETURN
+VOID
 NTAPI
-NtCallbackReturn(
-    _In_ PVOID Result,
-    _In_ ULONG ResultLength,
+KiArmEnterCallout(
+    _Inout_ PKCALLOUT_FRAME CalloutFrame)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+    PKTRAP_FRAME CallerFrame = Thread->TrapFrame;
+    PKI_ARM_TRAP_RECORD Record;
+
+    ASSERT(CallerFrame && KiIsUserModeTrap(CallerFrame));
+
+    CalloutFrame->TrapFrame = (ULONG)(ULONG_PTR)CallerFrame;
+    CalloutFrame->Param5 = (ULONG)(ULONG_PTR)Thread->CallbackStack;
+    CalloutFrame->Pad = (ULONG)(ULONG_PTR)Thread->InitialStack;
+
+    Record = (PKI_ARM_TRAP_RECORD)CalloutFrame - 1;
+    RtlCopyMemory(Record, KI_ARM_TRAP_RECORD(CallerFrame), sizeof(*Record));
+    Record->TrapFrame.VfpState = &Record->VfpState;
+    Record->TrapFrame.TrapFrame = (ULONG)(ULONG_PTR)CallerFrame;
+    Record->TrapFrame.PreviousMode = UserMode;
+    KiArmRedirectUserTrapFrame(&Record->TrapFrame, (ULONG_PTR)KeUserCallbackDispatcher, CallerFrame->Sp);
+
+    _disable();
+    Thread->CallbackStack = CalloutFrame;
+    Thread->InitialStack = Record + 1;
+    Thread->TrapFrame = &Record->TrapFrame;
+    KiArmRestoreTrapFrame(&Record->TrapFrame);
+}
+
+VOID
+KiLeaveCallout(
+    _Inout_ PKTHREAD Thread,
+    _In_ PKCALLOUT_FRAME CalloutFrame,
+    _Inout_ PKTRAP_FRAME CallerFrame,
     _In_ NTSTATUS CallbackStatus)
 {
-    ASSERT(FALSE);
-    return STATUS_NOT_IMPLEMENTED;
-}
+    PKTRAP_FRAME CallbackFrame = Thread->TrapFrame;
+    PKI_ARM_TRAP_RECORD CallerRecord = KI_ARM_TRAP_RECORD(CallerFrame);
+    ULONG Link;
 
+    /* A callback that faulted in user mode hands back the state it reached. */
+    if (CallbackStatus == STATUS_CALLBACK_POP_STACK)
+    {
+        Link = CallerFrame->TrapFrame;
+        RtlCopyMemory(CallerRecord, KI_ARM_TRAP_RECORD(CallbackFrame), sizeof(*CallerRecord));
+        CallerFrame->VfpState = &CallerRecord->VfpState;
+        CallerFrame->TrapFrame = Link;
+    }
+
+    Thread->InitialStack = (PVOID)(ULONG_PTR)CalloutFrame->Pad;
+    Thread->CallbackStack = (PVOID)(ULONG_PTR)CalloutFrame->Param5;
+}

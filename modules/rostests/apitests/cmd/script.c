@@ -1,7 +1,7 @@
 /*
  * PROJECT:     LiberNT API tests
  * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
- * PURPOSE:     Test cmd.exe batch scripts: echo-on display, %*, syntax errors and FOR /F code pages
+ * PURPOSE:     Test cmd.exe batch scripts: echo-on display, %*, syntax errors, IF redirections, FOR /F code pages and start arguments
  * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
@@ -344,6 +344,22 @@ static void test_exit_codes(void)
     delete_file("bat1.cmd");
 }
 
+static void test_if_redirections(void)
+{
+    write_file("ifredir.cmd",
+        "@echo off\r\n"
+        "if not exist nothere echo a>ifa.txt 2>&1\r\n"
+        "if not exist nothere (\r\n"
+        "    echo y\r\n"
+        "    echo b>ifb.txt 2>&1\r\n"
+        ")\r\n"
+        "echo after\r\n");
+    check_cmd(__LINE__, "cmd /c ifredir.cmd", NULL, 0, "y\r\nafter\r\n", TRUE);
+    check_file(__LINE__, "ifa.txt", "a\r\n");
+    check_file(__LINE__, "ifb.txt", "b\r\n");
+    delete_file("ifredir.cmd");
+}
+
 /* FOR /F reads a file in the console code page that chcp sets (Windows 11: found under 65001, not under 437) */
 static void test_for_f_code_page(void)
 {
@@ -374,9 +390,115 @@ static void test_for_f_code_page(void)
     DeleteFileW(path);
 }
 
+/* DIR takes a path that starts with two backslashes as it is, not as a path on the current drive */
+static void test_dir_double_backslash(void)
+{
+    char cmdline[2 * MAX_PATH];
+
+    write_file("unc.txt", "x");
+    StringCbPrintfA(cmdline, sizeof(cmdline), "cmd /c \"dir /b \\\\?\\%s\\unc.txt\"", s_dir);
+    check_cmd(__LINE__, cmdline, NULL, 0, "unc.txt\r\n", TRUE);
+    delete_file("unc.txt");
+}
+
+/* Without /O, DIR lists in enumeration order and prints each link's own print name, not the tail of a longer one */
+static void test_dir_symlink_target(void)
+{
+    char target[MAX_PATH], link[MAX_PATH], cmdline[2 * MAX_PATH], output[4096], expected[MAX_PATH + 16];
+    const char *first, *second;
+    DWORD exit_code = 0;
+    BOOL result;
+
+    write_file("t.txt", "x");
+    StringCbPrintfA(target, sizeof(target), "%s\\a_much_longer_symlink_target_name.txt", s_dir);
+    StringCbPrintfA(link, sizeof(link), "%s\\a.lnk", s_dir);
+    result = CreateSymbolicLinkA(link, target, 0);
+    if (!result && GetLastError() == ERROR_PRIVILEGE_NOT_HELD)
+    {
+        skip("the token cannot create symbolic links\n");
+        delete_file("t.txt");
+        return;
+    }
+    ok(result, "CreateSymbolicLinkA(a.lnk) failed with %lu\n", GetLastError());
+    StringCbPrintfA(link, sizeof(link), "%s\\b.lnk", s_dir);
+    StringCbPrintfA(target, sizeof(target), "%s\\t.txt", s_dir);
+    ok(CreateSymbolicLinkA(link, target, 0), "CreateSymbolicLinkA(b.lnk) failed with %lu\n", GetLastError());
+    StringCbPrintfA(expected, sizeof(expected), "b.lnk [%s]\r\n", target);
+
+    StringCbPrintfA(cmdline, sizeof(cmdline), "cmd /c \"dir %s\\*.lnk\"", s_dir);
+    ok(run_cmd(cmdline, NULL, &exit_code, output, sizeof(output)), "cannot run %s\n", cmdline);
+    ok(exit_code == 0, "dir exited with %lu\n", exit_code);
+    first = strstr(output, "a.lnk [");
+    second = strstr(output, "b.lnk [");
+    ok(first != NULL, "no target printed for a.lnk:\n%s\n", output);
+    ok(second != NULL && first < second, "a.lnk is not listed before b.lnk:\n%s\n", output);
+    ok(strstr(output, expected) != NULL, "wrong target printed for b.lnk:\n%s\n", output);
+
+    delete_file("a.lnk");
+    delete_file("b.lnk");
+    delete_file("t.txt");
+}
+
+static void write_own_command_line(void)
+{
+    char line[1024];
+    int length;
+    HANDLE file;
+    DWORD written;
+
+    length = WideCharToMultiByte(CP_ACP, 0, GetCommandLineW(), -1, line, sizeof(line), NULL, NULL);
+    if (length <= 0)
+        return;
+    file = CreateFileA("cmdline.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    WriteFile(file, line, length - 1, &written, NULL);
+    CloseHandle(file);
+}
+
+static void test_start_passes_arguments_verbatim(void)
+{
+    static const char arguments[] = "/S /v\"/qn REBOOT=R\"";
+    char self[MAX_PATH], script[2 * MAX_PATH], path[MAX_PATH], line[1024];
+    const char *tail;
+    HANDLE file;
+    DWORD got = 0;
+
+    GetModuleFileNameA(NULL, self, sizeof(self));
+    StringCbPrintfA(script, sizeof(script), "@echo off\r\nstart \"\" /wait \"%s\" script cmdline %s\r\n", self, arguments);
+    write_file("startargs.cmd", script);
+    check_cmd(__LINE__, "cmd /c startargs.cmd", NULL, 0, "", TRUE);
+    delete_file("startargs.cmd");
+
+    StringCbPrintfA(path, sizeof(path), "%s\\cmdline.txt", s_dir);
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "The program started by start did not run, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    ReadFile(file, line, sizeof(line) - 1, &got, NULL);
+    line[got] = 0;
+    CloseHandle(file);
+    DeleteFileA(path);
+
+    tail = strstr(line, " script cmdline ");
+    ok(tail != NULL, "Unexpected command line '%s'\n", line);
+    if (tail)
+        ok(!strcmp(tail + strlen(" script cmdline "), arguments), "start passed '%s', expected '%s'\n",
+           tail + strlen(" script cmdline "), arguments);
+}
+
 START_TEST(script)
 {
     char temp[MAX_PATH];
+    char **argv;
+    int argc;
+
+    argc = winetest_get_mainargs(&argv);
+    if (argc >= 3 && !strcmp(argv[2], "cmdline"))
+    {
+        write_own_command_line();
+        return;
+    }
 
     GetTempPathA(sizeof(temp), temp);
     StringCbPrintfA(s_dir, sizeof(s_dir), "%scmd_script_test", temp);
@@ -387,7 +509,11 @@ START_TEST(script)
     test_all_arguments();
     test_syntax_errors();
     test_exit_codes();
+    test_if_redirections();
     test_for_f_code_page();
+    test_dir_double_backslash();
+    test_dir_symlink_target();
+    test_start_passes_arguments_verbatim();
 
     RemoveDirectoryA(s_dir);
 }

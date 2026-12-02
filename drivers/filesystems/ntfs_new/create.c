@@ -441,6 +441,33 @@ NtfsCheckFileAccess(
 
 static
 NTSTATUS
+NtfsCheckCachedFileAccess(
+    _In_ PNtfsFileRecord File,
+    _In_ PACCESS_STATE AccessState,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_ ACCESS_MASK PreviouslyGrantedAccess,
+    _In_ KPROCESSOR_MODE AccessMode,
+    _Out_ PACCESS_MASK GrantedAccess)
+{
+    PPRIVILEGE_SET Privileges = NULL;
+    NTSTATUS Status;
+
+    Status = NtfsCheckCachedRecordAccess(File,
+                                         &AccessState->SubjectSecurityContext,
+                                         DesiredAccess,
+                                         PreviouslyGrantedAccess,
+                                         AccessMode,
+                                         GrantedAccess,
+                                         &Privileges);
+    if (NT_SUCCESS(Status) && Privileges)
+        Status = SeAppendPrivileges(AccessState, Privileges);
+    if (Privileges)
+        SeFreePrivileges(Privileges);
+    return Status;
+}
+
+static
+NTSTATUS
 NtfsCheckTraverseAccess(
     _In_ PNtfsMasterFileTable Mft,
     _In_ PUNICODE_STRING Name,
@@ -552,7 +579,8 @@ NtfsCheckOpenAccess(
     _Inout_ PIO_SECURITY_CONTEXT SecurityContext,
     _In_ ULONG Disposition,
     _In_ BOOLEAN CreateStream,
-    _In_ KPROCESSOR_MODE AccessMode)
+    _In_ KPROCESSOR_MODE AccessMode,
+    _In_ BOOLEAN CachedOnly)
 {
     PACCESS_STATE AccessState = SecurityContext->AccessState;
     PNtfsFileRecord Parent = NULL;
@@ -579,6 +607,24 @@ NtfsCheckOpenAccess(
     if (DesiredAccess & MAXIMUM_ALLOWED)
         ParentAccess |= DELETE | FILE_READ_ATTRIBUTES;
     ParentAccess &= ~PreviouslyGrantedAccess;
+    if (CachedOnly)
+    {
+        ASSERT(!(DesiredAccess & MAXIMUM_ALLOWED));
+        Status = NtfsCheckCachedFileAccess(File, AccessState,
+                                           (DesiredAccess | ExtraAccess) & ~PreviouslyGrantedAccess,
+                                           PreviouslyGrantedAccess,
+                                           AccessMode, &GrantedAccess);
+        goto Granted;
+    }
+    if (ParentAccess && !(DesiredAccess & MAXIMUM_ALLOWED))
+    {
+        Status = NtfsCheckFileAccess(File, AccessState,
+                                     (DesiredAccess | ExtraAccess) & ~PreviouslyGrantedAccess,
+                                     PreviouslyGrantedAccess,
+                                     AccessMode, &GrantedAccess);
+        if (NT_SUCCESS(Status))
+            goto Granted;
+    }
     if (ParentAccess && (AccessMode != KernelMode) &&
         NtfsSplitParentName(Name, &ParentLength, &LeafName, &LeafLength))
     {
@@ -613,6 +659,7 @@ NtfsCheckOpenAccess(
                                  (DesiredAccess | ExtraAccess) & ~PreviouslyGrantedAccess,
                                  PreviouslyGrantedAccess,
                                  AccessMode, &GrantedAccess);
+Granted:
     if (NT_SUCCESS(Status))
     {
         if (!(DesiredAccess & MAXIMUM_ALLOWED))
@@ -749,14 +796,7 @@ NtfsOpenNamedDataStream(
         Status = STATUS_DELETE_PENDING;
         goto Done;
     }
-    ExAcquireFastMutex(&VolCB->VolumeStateMutex);
-    if (VolCB->Dismounting || VolCB->Dismounted)
-        Status = STATUS_VOLUME_DISMOUNTED;
-    else if (VolCB->VolumeLockOwner)
-        Status = STATUS_ACCESS_DENIED;
-    else
-        Status = STATUS_SUCCESS;
-    ExReleaseFastMutex(&VolCB->VolumeStateMutex);
+    Status = NtfsQueryVolumeOpenState(VolCB);
     if (!NT_SUCCESS(Status))
         goto Done;
     Status = NtfsRefreshDirectoryRecord(VolCB, FileCB);
@@ -790,7 +830,8 @@ NtfsOpenNamedDataStream(
                                  SecurityContext,
                                  StreamExisted ? Disposition : FILE_CREATE,
                                  !StreamExisted,
-                                 AccessMode);
+                                 AccessMode,
+                                 FALSE);
     if (!NT_SUCCESS(Status))
         goto Done;
     if (!StreamExisted || Overwrite)
@@ -955,6 +996,8 @@ NtfsTakeCachedLookupParent(
     USHORT NameLength;
 
     *File = NULL;
+    if (!ExIsResourceAcquiredExclusiveLite(&VolCB->MetadataResource))
+        return FALSE;
     if (VolCB->CachedLookupParent &&
         VolCB->CachedLookupParentGeneration != VolCB->DirGeneration)
     {
@@ -1021,6 +1064,8 @@ NtfsLookupInCachedParent(
     if (VolCB->CachedLookupParent &&
         VolCB->CachedLookupParentGeneration != VolCB->DirGeneration)
     {
+        if (!ExIsResourceAcquiredExclusiveLite(&VolCB->MetadataResource))
+            return FALSE;
         NtfsFileRecordDestroy(VolCB->CachedLookupParent);
         VolCB->CachedLookupParent = NULL;
         VolCB->CachedLookupParentPathLength = 0;
@@ -1069,7 +1114,8 @@ NtfsRememberLookupParent(
     ULONG RemainingNameLength;
     NTSTATUS Status;
 
-    if (!NtfsSplitParentName(Name,
+    if (!ExIsResourceAcquiredExclusiveLite(&VolCB->MetadataResource) ||
+        !NtfsSplitParentName(Name,
                              &ParentLength,
                              &LeafName,
                              &LeafLength) ||
@@ -1131,6 +1177,126 @@ NtfsIsDirectoryIndexName(
     return RtlEqualUnicodeString(&StreamName, &IndexName, TRUE);
 }
 
+C_ASSERT(FIELD_OFFSET(StreamContextBlock, PagingIoResource) ==
+         FIELD_OFFSET(StreamContextBlock, MainResource) + sizeof(ERESOURCE));
+C_ASSERT(FIELD_OFFSET(StreamContextBlock, HeaderMutex) ==
+         FIELD_OFFSET(StreamContextBlock, PagingIoResource) + sizeof(ERESOURCE));
+
+/*
+ * Stream contexts are recycled through a per-volume lookaside list with their
+ * two resources kept initialized, so an open and its close do not initialize
+ * and delete resources each time.
+ */
+PVOID
+NTAPI
+NtfsAllocateStreamContext(
+    _In_ POOL_TYPE PoolType,
+    _In_ SIZE_T NumberOfBytes,
+    _In_ ULONG Tag)
+{
+    PStreamContextBlock StreamCB;
+
+    ASSERT(NumberOfBytes == sizeof(StreamContextBlock));
+    StreamCB = ExAllocatePoolZero(PoolType, NumberOfBytes, Tag);
+    if (!StreamCB)
+        return NULL;
+    if (!NT_SUCCESS(ExInitializeResourceLite(&StreamCB->MainResource)))
+    {
+        ExFreePoolWithTag(StreamCB, Tag);
+        return NULL;
+    }
+    if (!NT_SUCCESS(ExInitializeResourceLite(&StreamCB->PagingIoResource)))
+    {
+        ExDeleteResourceLite(&StreamCB->MainResource);
+        ExFreePoolWithTag(StreamCB, Tag);
+        return NULL;
+    }
+    return StreamCB;
+}
+
+VOID
+NTAPI
+NtfsFreeStreamContext(
+    _In_ PVOID Buffer)
+{
+    PStreamContextBlock StreamCB = Buffer;
+
+    ExDeleteResourceLite(&StreamCB->MainResource);
+    ExDeleteResourceLite(&StreamCB->PagingIoResource);
+    ExFreePool(StreamCB);
+}
+
+static
+VOID
+NtfsResetStreamContext(
+    _Out_ PStreamContextBlock StreamCB)
+{
+    ASSERT(!ExIsResourceAcquiredSharedLite(&StreamCB->MainResource));
+    ASSERT(!ExIsResourceAcquiredSharedLite(&StreamCB->PagingIoResource));
+    RtlZeroMemory(StreamCB, FIELD_OFFSET(StreamContextBlock, MainResource));
+    RtlZeroMemory(&StreamCB->HeaderMutex, sizeof(*StreamCB) - FIELD_OFFSET(StreamContextBlock, HeaderMutex));
+    ExReinitializeResourceLite(&StreamCB->MainResource);
+    ExReinitializeResourceLite(&StreamCB->PagingIoResource);
+}
+
+static
+PStreamContextBlock
+NtfsLookupStreamContextLocked(
+    _In_ PLIST_ENTRY Bucket,
+    _In_ ULONGLONG FileReference,
+    _In_ AttributeType RequestedType,
+    _In_ PCUNICODE_STRING StreamName,
+    _In_ AttributeType BaseType,
+    _In_ PCUNICODE_STRING BaseStreamName,
+    _Out_ PBOOLEAN FileDeletePending,
+    _Out_ PBOOLEAN FileDeleted)
+{
+    PStreamContextBlock StreamCB;
+    PLIST_ENTRY Entry;
+
+    *FileDeletePending = FALSE;
+    *FileDeleted = FALSE;
+    for (Entry = Bucket->Flink;
+         Entry != Bucket;
+         Entry = Entry->Flink)
+    {
+        StreamCB = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
+        if (StreamCB->FileReference == FileReference)
+        {
+            if (StreamCB->RequestedType == BaseType &&
+                RtlEqualUnicodeString(&StreamCB->RequestedStream, BaseStreamName, TRUE))
+            {
+                *FileDeletePending |= StreamCB->DeletePending;
+                *FileDeleted |= StreamCB->Deleted;
+            }
+        }
+        if (StreamCB->FileReference == FileReference &&
+            StreamCB->RequestedType == RequestedType &&
+            RtlEqualUnicodeString(&StreamCB->RequestedStream,
+                                  StreamName,
+                                  TRUE))
+        {
+            ASSERT(StreamCB->ReferenceCount > 0);
+            return StreamCB;
+        }
+    }
+    return NULL;
+}
+
+static
+VOID
+NtfsDestroyStreamContext(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ PStreamContextBlock StreamCB)
+{
+    ASSERT(IsListEmpty(&StreamCB->NativeScb.CcbList));
+    ASSERT(IsListEmpty(&StreamCB->NativeScb.ChildLcbList));
+    FsRtlUninitializeFileLock(&StreamCB->FileLock);
+    if (StreamCB->RequestedStream.Buffer)
+        ExFreePool(StreamCB->RequestedStream.Buffer);
+    ExFreeToNPagedLookasideList(&VolCB->StreamLookaside, StreamCB);
+}
+
 PStreamContextBlock
 NtfsReferenceStreamContext(
     _In_ PVolumeContextBlock VolCB,
@@ -1140,14 +1306,14 @@ NtfsReferenceStreamContext(
 {
     PFileRecordHeader Header;
     PStreamContextBlock StreamCB;
-    PLIST_ENTRY Entry;
+    PStreamContextBlock Existing;
     PLIST_ENTRY Bucket;
     ULONGLONG FileReference;
     UNICODE_STRING StreamName;
     UNICODE_STRING BaseStreamName;
     PAttribute DataAttribute;
-    BOOLEAN FileDeletePending = FALSE;
-    BOOLEAN FileDeleted = FALSE;
+    BOOLEAN FileDeletePending;
+    BOOLEAN FileDeleted;
     AttributeType BaseType;
 
     if (!VolCB || !File)
@@ -1161,43 +1327,23 @@ NtfsReferenceStreamContext(
     RtlInitUnicodeString(&StreamName, RequestedStream);
     BaseType = Header->Flags & FR_IS_DIRECTORY ? TypeIndexAllocation : TypeData;
     RtlInitUnicodeString(&BaseStreamName, Header->Flags & FR_IS_DIRECTORY ? L"$I30" : NULL);
-
-    ExAcquireFastMutex(&VolCB->StreamListMutex);
     Bucket = NtfsStreamHashBucket(VolCB, FileReference);
-    for (Entry = Bucket->Flink;
-         Entry != Bucket;
-         Entry = Entry->Flink)
-    {
-        StreamCB = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
-        if (StreamCB->FileReference == FileReference)
-        {
-            if (StreamCB->RequestedType == BaseType &&
-                RtlEqualUnicodeString(&StreamCB->RequestedStream, &BaseStreamName, TRUE))
-            {
-                FileDeletePending |= StreamCB->DeletePending;
-                FileDeleted |= StreamCB->Deleted;
-            }
-        }
-        if (StreamCB->FileReference == FileReference &&
-            StreamCB->RequestedType == RequestedType &&
-            RtlEqualUnicodeString(&StreamCB->RequestedStream,
-                                  &StreamName,
-                                  TRUE))
-        {
-            StreamCB->ReferenceCount++;
-            ExReleaseFastMutex(&VolCB->StreamListMutex);
-            return StreamCB;
-        }
-    }
 
-    StreamCB = (PStreamContextBlock)ExAllocatePoolZero(NonPagedPoolNx,
-                                                        sizeof(*StreamCB),
-                                                        TAG_NTFS);
-    if (!StreamCB)
+    NtfsLockStreamBucket(VolCB, FileReference);
+    Existing = NtfsLookupStreamContextLocked(Bucket, FileReference, RequestedType, &StreamName,
+                                             BaseType, &BaseStreamName, &FileDeletePending, &FileDeleted);
+    if (Existing)
     {
-        ExReleaseFastMutex(&VolCB->StreamListMutex);
-        return NULL;
+        Existing->ReferenceCount++;
+        NtfsUnlockStreamBucket(VolCB, FileReference);
+        return Existing;
     }
+    NtfsUnlockStreamBucket(VolCB, FileReference);
+
+    StreamCB = (PStreamContextBlock)ExAllocateFromNPagedLookasideList(&VolCB->StreamLookaside);
+    if (!StreamCB)
+        return NULL;
+    NtfsResetStreamContext(StreamCB);
 
     if (StreamName.Length != 0)
     {
@@ -1209,8 +1355,7 @@ NtfsReferenceStreamContext(
                                          TAG_NTFS);
         if (!StreamCB->RequestedStream.Buffer)
         {
-            ExFreePool(StreamCB);
-            ExReleaseFastMutex(&VolCB->StreamListMutex);
+            ExFreeToNPagedLookasideList(&VolCB->StreamLookaside, StreamCB);
             return NULL;
         }
         RtlCopyMemory(StreamCB->RequestedStream.Buffer,
@@ -1222,29 +1367,11 @@ NtfsReferenceStreamContext(
     }
 
     StreamCB->FileReference = FileReference;
-    StreamCB->DeletePending = FileDeletePending;
-    StreamCB->Deleted = FileDeleted;
     StreamCB->RequestedType = RequestedType;
     StreamCB->ReferenceCount = 1;
     InitializeListHead(&StreamCB->NativeScb.CcbList);
     InitializeListHead(&StreamCB->NativeScb.ChildLcbList);
-    if (!NT_SUCCESS(ExInitializeResourceLite(&StreamCB->MainResource)))
-    {
-        if (StreamCB->RequestedStream.Buffer)
-            ExFreePool(StreamCB->RequestedStream.Buffer);
-        ExFreePool(StreamCB);
-        ExReleaseFastMutex(&VolCB->StreamListMutex);
-        return NULL;
-    }
-    if (!NT_SUCCESS(ExInitializeResourceLite(&StreamCB->PagingIoResource)))
-    {
-        ExDeleteResourceLite(&StreamCB->MainResource);
-        if (StreamCB->RequestedStream.Buffer)
-            ExFreePool(StreamCB->RequestedStream.Buffer);
-        ExFreePool(StreamCB);
-        ExReleaseFastMutex(&VolCB->StreamListMutex);
-        return NULL;
-    }
+    KeInitializeEvent(&StreamCB->DirectExtendDone, NotificationEvent, TRUE);
     ExInitializeFastMutex(&StreamCB->HeaderMutex);
     FsRtlSetupAdvancedHeader(&StreamCB->CommonFCBHeader, &StreamCB->HeaderMutex);
     StreamCB->CommonFCBHeader.Resource = &StreamCB->MainResource;
@@ -1267,9 +1394,21 @@ NtfsReferenceStreamContext(
             StreamCB->CommonFCBHeader.ValidDataLength.QuadPart = DataAttribute->Resident.DataLength;
         }
     }
-    InsertTailList(&VolCB->StreamList, &StreamCB->ListEntry);
+
+    NtfsLockStreamBucket(VolCB, FileReference);
+    Existing = NtfsLookupStreamContextLocked(Bucket, FileReference, RequestedType, &StreamName,
+                                             BaseType, &BaseStreamName, &FileDeletePending, &FileDeleted);
+    if (Existing)
+    {
+        Existing->ReferenceCount++;
+        NtfsUnlockStreamBucket(VolCB, FileReference);
+        NtfsDestroyStreamContext(VolCB, StreamCB);
+        return Existing;
+    }
+    StreamCB->DeletePending = FileDeletePending;
+    StreamCB->Deleted = FileDeleted;
     InsertTailList(Bucket, &StreamCB->HashEntry);
-    ExReleaseFastMutex(&VolCB->StreamListMutex);
+    NtfsUnlockStreamBucket(VolCB, FileReference);
     return StreamCB;
 }
 
@@ -1280,28 +1419,18 @@ NtfsDereferenceStreamContext(
 {
     BOOLEAN FreeContext = FALSE;
 
-    ExAcquireFastMutex(&VolCB->StreamListMutex);
+    NtfsLockStreamBucket(VolCB, StreamCB->FileReference);
     ASSERT(StreamCB->ReferenceCount > 0);
     StreamCB->ReferenceCount--;
     if (StreamCB->ReferenceCount == 0)
     {
-        RemoveEntryList(&StreamCB->ListEntry);
         RemoveEntryList(&StreamCB->HashEntry);
         FreeContext = TRUE;
     }
-    ExReleaseFastMutex(&VolCB->StreamListMutex);
+    NtfsUnlockStreamBucket(VolCB, StreamCB->FileReference);
 
     if (FreeContext)
-    {
-        ASSERT(IsListEmpty(&StreamCB->NativeScb.CcbList));
-        ASSERT(IsListEmpty(&StreamCB->NativeScb.ChildLcbList));
-        FsRtlUninitializeFileLock(&StreamCB->FileLock);
-        ExDeleteResourceLite(&StreamCB->MainResource);
-        ExDeleteResourceLite(&StreamCB->PagingIoResource);
-        if (StreamCB->RequestedStream.Buffer)
-            ExFreePool(StreamCB->RequestedStream.Buffer);
-        ExFreePool(StreamCB);
-    }
+        NtfsDestroyStreamContext(VolCB, StreamCB);
 }
 
 NTSTATUS
@@ -1359,6 +1488,107 @@ NtfsReferenceNameParent(
             Status = STATUS_INSUFFICIENT_RESOURCES;
     }
     if (Parent && !Borrowed)
+        NtfsFileRecordDestroy(Parent);
+    return Status;
+}
+
+static
+PStreamContextBlock
+NtfsFindStreamContext(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ ULONGLONG FileReference,
+    _In_ AttributeType RequestedType,
+    _In_ PCWSTR RequestedStream)
+{
+    PStreamContextBlock StreamCB;
+    UNICODE_STRING StreamName;
+    PLIST_ENTRY Bucket;
+    PLIST_ENTRY Entry;
+
+    RtlInitUnicodeString(&StreamName, RequestedStream);
+    NtfsLockStreamBucket(VolCB, FileReference);
+    Bucket = NtfsStreamHashBucket(VolCB, FileReference);
+    for (Entry = Bucket->Flink; Entry != Bucket; Entry = Entry->Flink)
+    {
+        StreamCB = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
+        if (StreamCB->FileReference == FileReference &&
+            StreamCB->RequestedType == RequestedType &&
+            RtlEqualUnicodeString(&StreamCB->RequestedStream, &StreamName, TRUE))
+        {
+            StreamCB->ReferenceCount++;
+            NtfsUnlockStreamBucket(VolCB, FileReference);
+            return StreamCB;
+        }
+    }
+    NtfsUnlockStreamBucket(VolCB, FileReference);
+    return NULL;
+}
+
+static
+NTSTATUS
+NtfsReferenceParentByLink(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ PNtfsFileRecord File,
+    _In_ PUNICODE_STRING Name,
+    _Out_ PStreamContextBlock* ParentStream,
+    _Out_ PUNICODE_STRING LeafName)
+{
+    PNtfsMasterFileTable Mft = NtfsVolumeGetMft(VolCB->DiskVolume);
+    PNtfsFileRecord Parent = NULL;
+    ULONGLONG ParentReference = 0;
+    ULONGLONG Candidate;
+    UNICODE_STRING LinkName;
+    USHORT ParentLength;
+    USHORT LeafLength;
+    USHORT Index;
+    ULONG Context = 0;
+    ULONG Matches = 0;
+    NTSTATUS Status;
+
+    *ParentStream = NULL;
+    RtlZeroMemory(LeafName, sizeof(*LeafName));
+    if (!NtfsSplitParentName(Name, &ParentLength, &LeafName->Buffer, &LeafLength))
+        return STATUS_OBJECT_PATH_INVALID;
+    for (Index = 0; Index < LeafLength; Index++)
+    {
+        if (LeafName->Buffer[Index] == L':')
+            break;
+    }
+    if (Index == 0)
+        return STATUS_OBJECT_NAME_INVALID;
+    LeafName->Length = LeafName->MaximumLength = Index * sizeof(WCHAR);
+
+    for (;;)
+    {
+        Status = NtfsMasterFileTableEnumerateLinks(Mft, File, &Context, &Candidate, &LinkName);
+        if (Status == STATUS_NO_MORE_ENTRIES)
+            break;
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (RtlEqualUnicodeString(&LinkName, LeafName, TRUE) &&
+            (Matches == 0 || Candidate != ParentReference))
+        {
+            ParentReference = Candidate;
+            Matches++;
+        }
+    }
+    if (Matches != 1)
+        return STATUS_NOT_FOUND;
+
+    *ParentStream = NtfsFindStreamContext(VolCB, ParentReference, TypeIndexAllocation, L"$I30");
+    if (*ParentStream)
+        return STATUS_SUCCESS;
+
+    Status = NtfsMasterFileTableGetFileRecordByReference(Mft, ParentReference, &Parent);
+    if (NT_SUCCESS(Status) && !(NtfsFileRecordGetHeader(Parent)->Flags & FR_IS_DIRECTORY))
+        Status = STATUS_NOT_A_DIRECTORY;
+    if (NT_SUCCESS(Status))
+    {
+        *ParentStream = NtfsReferenceStreamContext(VolCB, Parent, TypeIndexAllocation, L"$I30");
+        if (!*ParentStream)
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (Parent)
         NtfsFileRecordDestroy(Parent);
     return Status;
 }
@@ -1488,6 +1718,36 @@ NtfsLookupChildLink(_In_ PVolumeContextBlock VolCB,
     return NULL;
 }
 
+static
+BOOLEAN
+NtfsIsLinkDeletePending(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ PNtfsFileRecord File,
+    _In_ PUNICODE_STRING Name)
+{
+    PStreamContextBlock ParentStream;
+    PNTFS_NATIVE_LCB Lcb = NULL;
+    UNICODE_STRING LeafName;
+    UNICODE_STRING LinkName;
+    BOOLEAN Pending = FALSE;
+
+    ASSERT(ExIsResourceAcquiredExclusiveLite(&VolCB->MetadataResource));
+    if (!NT_SUCCESS(NtfsReferenceNameParent(VolCB, Name, &ParentStream, &LeafName)))
+        return FALSE;
+    if (NT_SUCCESS(NtfsMasterFileTableGetLinkName(NtfsVolumeGetMft(VolCB->DiskVolume), File,
+                                                  ParentStream->FileReference, &LeafName, &LinkName)))
+    {
+        Lcb = NtfsLookupChildLink(VolCB, ParentStream, NtfsFileRecordGetReference(File), &LinkName);
+    }
+    if (Lcb)
+    {
+        Pending = CONTAINING_RECORD(CONTAINING_RECORD(Lcb->CcbList.Flink, NTFS_NATIVE_CCB, LcbEntry),
+                                    FileContextBlock, NativeCcb)->DeletePending;
+    }
+    NtfsDereferenceStreamContext(VolCB, ParentStream);
+    return Pending;
+}
+
 NTSTATUS
 NtfsFindOpenLink(_In_ PVolumeContextBlock VolCB,
                  _In_ PFileContextBlock FileCB,
@@ -1514,6 +1774,38 @@ NtfsFindOpenLink(_In_ PVolumeContextBlock VolCB,
 }
 
 static
+PNTFS_LCB_ENTRY
+NtfsAllocateLinkEntry(
+    _In_ PCUNICODE_STRING LinkName)
+{
+    PNTFS_LCB_ENTRY LinkEntry;
+
+    ASSERT(LinkName->Length <= LinkName->MaximumLength);
+    LinkEntry = ExAllocatePoolZero(NonPagedPoolNx, sizeof(*LinkEntry), TAG_NTFS);
+    if (!LinkEntry)
+        return NULL;
+    LinkEntry->Lcb.FileName.Buffer = ExAllocatePoolWithTag(PagedPool, LinkName->Length, TAG_NTFS);
+    if (!LinkEntry->Lcb.FileName.Buffer)
+    {
+        ExFreePoolWithTag(LinkEntry, TAG_NTFS);
+        return NULL;
+    }
+    RtlCopyMemory(LinkEntry->Lcb.FileName.Buffer, LinkName->Buffer, LinkName->Length);
+    LinkEntry->Lcb.FileName.Length = LinkEntry->Lcb.FileName.MaximumLength = LinkName->Length;
+    return LinkEntry;
+}
+
+static
+VOID
+NtfsFreeLinkEntry(
+    _In_ PNTFS_LCB_ENTRY LinkEntry)
+{
+    ASSERT(LinkEntry->Lcb.FileName.Buffer != NULL);
+    ExFreePoolWithTag(LinkEntry->Lcb.FileName.Buffer, TAG_NTFS);
+    ExFreePoolWithTag(LinkEntry, TAG_NTFS);
+}
+
+static
 NTSTATUS
 NtfsRegisterOpenLink(
     _In_ PVolumeContextBlock VolCB,
@@ -1523,15 +1815,21 @@ NtfsRegisterOpenLink(
     PStreamContextBlock ParentStream = NULL;
     PNTFS_NATIVE_LCB Lcb = NULL;
     PNTFS_LCB_ENTRY LinkEntry;
+    PNTFS_LCB_ENTRY SpareLink = NULL;
     PNTFS_NATIVE_CCB Ccb = &FileCB->NativeCcb;
     UNICODE_STRING LeafName;
     UNICODE_STRING LinkName;
+    BOOLEAN LinksLocked = FALSE;
     NTSTATUS Status;
 
     if (!(FileCB->CreateOptions & FILE_OPEN_BY_FILE_ID) &&
         FileCB->FileName.Length > sizeof(WCHAR))
     {
-        Status = NtfsReferenceNameParent(VolCB, &FileCB->FileName, &ParentStream, &LeafName);
+        Status = STATUS_NOT_FOUND;
+        if (!ExIsResourceAcquiredExclusiveLite(&VolCB->MetadataResource))
+            Status = NtfsReferenceParentByLink(VolCB, FileCB->FileRec, &FileCB->FileName, &ParentStream, &LeafName);
+        if (!NT_SUCCESS(Status))
+            Status = NtfsReferenceNameParent(VolCB, &FileCB->FileName, &ParentStream, &LeafName);
         if (!NT_SUCCESS(Status))
             return Status;
         Status = NtfsMasterFileTableGetLinkName(NtfsVolumeGetMft(VolCB->DiskVolume),
@@ -1539,6 +1837,8 @@ NtfsRegisterOpenLink(
                                                &LeafName, &LinkName);
         if (!NT_SUCCESS(Status))
             goto Failure;
+        SpareLink = NtfsAllocateLinkEntry(&LinkName);
+        LinksLocked = NtfsLockOpenLinks(VolCB);
         Lcb = NtfsLookupChildLink(VolCB, ParentStream, FileCB->StreamCB->FileReference, &LinkName);
         if (Lcb &&
             CONTAINING_RECORD(CONTAINING_RECORD(Lcb->CcbList.Flink, NTFS_NATIVE_CCB, LcbEntry),
@@ -1549,44 +1849,53 @@ NtfsRegisterOpenLink(
         }
         if (Lcb)
         {
-            NtfsDereferenceStreamContext(VolCB, ParentStream);
-            ParentStream = NULL;
             if (Lcb->CleanupCount == MAXULONG)
-                return STATUS_INSUFFICIENT_RESOURCES;
+            {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto Failure;
+            }
         }
         else
         {
-            LinkEntry = ExAllocatePoolZero(NonPagedPoolNx, sizeof(*LinkEntry), TAG_NTFS);
-            if (!LinkEntry)
+            if (!SpareLink)
             {
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto Failure;
             }
+            LinkEntry = SpareLink;
+            SpareLink = NULL;
             Lcb = &LinkEntry->Lcb;
-            Lcb->FileName.Buffer = ExAllocatePoolWithTag(PagedPool, LinkName.Length, TAG_NTFS);
-            if (!Lcb->FileName.Buffer)
-            {
-                ExFreePoolWithTag(LinkEntry, TAG_NTFS);
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto Failure;
-            }
-            RtlCopyMemory(Lcb->FileName.Buffer, LinkName.Buffer, LinkName.Length);
-            Lcb->FileName.Length = Lcb->FileName.MaximumLength = LinkName.Length;
+            ASSERT(RtlEqualUnicodeString(&Lcb->FileName, &LinkName, FALSE));
             Lcb->ParentScb = &ParentStream->NativeScb;
             InitializeListHead(&Lcb->CcbList);
             InsertTailList(&ParentStream->NativeScb.ChildLcbList, &Lcb->ParentEntry);
             InsertTailList(NtfsLinkHashBucket(VolCB, Lcb->ParentScb, &Lcb->FileName), &LinkEntry->HashEntry);
+            ParentStream = NULL;
         }
         InsertTailList(&Lcb->CcbList, &Ccb->LcbEntry);
         Lcb->CleanupCount++;
+    }
+    else
+    {
+        LinksLocked = NtfsLockOpenLinks(VolCB);
     }
     Ccb->Lcb = Lcb;
     Ccb->FileName = FileCB->FileName;
     Ccb->FileObject = FileObject;
     InsertTailList(&FileCB->StreamCB->NativeScb.CcbList, &Ccb->StreamEntry);
+    if (!Lcb)
+        InterlockedIncrement(&VolCB->LinklessOpenCount);
+    NtfsUnlockOpenLinks(VolCB, LinksLocked);
+    if (SpareLink)
+        NtfsFreeLinkEntry(SpareLink);
+    if (ParentStream)
+        NtfsDereferenceStreamContext(VolCB, ParentStream);
     return STATUS_SUCCESS;
 
 Failure:
+    NtfsUnlockOpenLinks(VolCB, LinksLocked);
+    if (SpareLink)
+        NtfsFreeLinkEntry(SpareLink);
     if (ParentStream)
         NtfsDereferenceStreamContext(VolCB, ParentStream);
     return Status;
@@ -1620,14 +1929,26 @@ NtfsRemoveOpenLink(_In_ PVolumeContextBlock VolCB,
 {
     PNTFS_NATIVE_CCB Ccb = &FileCB->NativeCcb;
     PNTFS_NATIVE_LCB Lcb;
+    PNTFS_LCB_ENTRY FreeLink = NULL;
+    PStreamContextBlock ParentStream = NULL;
+    BOOLEAN Acquired;
+    BOOLEAN Locked;
 
     KeEnterCriticalRegion();
-    NtfsAcquireMetadata(VolCB);
+    Acquired = NtfsAcquireMetadataSharedUnlessHeld(VolCB);
+    Locked = NtfsLockOpenLinks(VolCB);
     if (Ccb->StreamEntry.Flink)
     {
         RemoveEntryList(&Ccb->StreamEntry);
         Ccb->StreamEntry.Flink = Ccb->StreamEntry.Blink = NULL;
         Lcb = Ccb->Lcb;
+        if (!Lcb)
+        {
+            LONG Linkless = InterlockedDecrement(&VolCB->LinklessOpenCount);
+
+            ASSERT(Linkless >= 0);
+            UNREFERENCED_PARAMETER(Linkless);
+        }
         if (Lcb)
         {
             if (!FileCB->CleanupComplete)
@@ -1638,8 +1959,7 @@ NtfsRemoveOpenLink(_In_ PVolumeContextBlock VolCB,
             RemoveEntryList(&Ccb->LcbEntry);
             if (IsListEmpty(&Lcb->CcbList))
             {
-                PStreamContextBlock ParentStream =
-                    CONTAINING_RECORD(Lcb->ParentScb, StreamContextBlock, NativeScb);
+                ParentStream = CONTAINING_RECORD(Lcb->ParentScb, StreamContextBlock, NativeScb);
 
                 ASSERT(Lcb->CleanupCount == 0);
                 if (!NtfsIsLinkDetached(Lcb))
@@ -1647,15 +1967,21 @@ NtfsRemoveOpenLink(_In_ PVolumeContextBlock VolCB,
                     RemoveEntryList(&Lcb->ParentEntry);
                     RemoveEntryList(&CONTAINING_RECORD(Lcb, NTFS_LCB_ENTRY, Lcb)->HashEntry);
                 }
-                ExFreePoolWithTag(Lcb->FileName.Buffer, TAG_NTFS);
-                ExFreePoolWithTag(CONTAINING_RECORD(Lcb, NTFS_LCB_ENTRY, Lcb), TAG_NTFS);
-                NtfsDereferenceStreamContext(VolCB, ParentStream);
+                FreeLink = CONTAINING_RECORD(Lcb, NTFS_LCB_ENTRY, Lcb);
             }
         }
         Ccb->Lcb = NULL;
         Ccb->FileObject = NULL;
     }
-    NtfsReleaseMetadata(VolCB);
+    NtfsUnlockOpenLinks(VolCB, Locked);
+    ASSERT((FreeLink == NULL) == (ParentStream == NULL));
+    if (FreeLink)
+    {
+        NtfsFreeLinkEntry(FreeLink);
+        NtfsDereferenceStreamContext(VolCB, ParentStream);
+    }
+    if (Acquired)
+        NtfsReleaseMetadataShared(VolCB);
     KeLeaveCriticalRegion();
 }
 
@@ -1664,15 +1990,19 @@ NtfsCheckDirectoryOpenChildren(_In_ PVolumeContextBlock VolCB,
                                _In_ ULONGLONG DirectoryReference)
 {
     PLIST_ENTRY Entry;
+    ULONG Bucket;
     ULONGLONG* Parents;
     SIZE_T Count = 0;
     SIZE_T Index = 0;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    ExAcquireFastMutex(&VolCB->StreamListMutex);
-    for (Entry = VolCB->StreamList.Flink; Entry != &VolCB->StreamList; Entry = Entry->Flink)
-        Count++;
-    ExReleaseFastMutex(&VolCB->StreamListMutex);
+    NtfsLockAllStreamBuckets(VolCB);
+    for (Bucket = 0; Bucket < NTFS_STREAM_HASH_BUCKETS; Bucket++)
+    {
+        for (Entry = VolCB->StreamHash[Bucket].Flink; Entry != &VolCB->StreamHash[Bucket]; Entry = Entry->Flink)
+            Count++;
+    }
+    NtfsUnlockAllStreamBuckets(VolCB);
     if (Count == 0)
         return STATUS_SUCCESS;
     if (Count > MAXULONG_PTR / sizeof(*Parents))
@@ -1680,27 +2010,31 @@ NtfsCheckDirectoryOpenChildren(_In_ PVolumeContextBlock VolCB,
     Parents = ExAllocatePoolWithTag(PagedPool, Count * sizeof(*Parents), TAG_NTFS);
     if (!Parents)
         return STATUS_INSUFFICIENT_RESOURCES;
-    ExAcquireFastMutex(&VolCB->StreamListMutex);
-    for (Entry = VolCB->StreamList.Flink; Entry != &VolCB->StreamList; Entry = Entry->Flink)
+    NtfsLockAllStreamBuckets(VolCB);
+    for (Bucket = 0; Bucket < NTFS_STREAM_HASH_BUCKETS && Index < Count; Bucket++)
     {
-        PStreamContextBlock Stream = CONTAINING_RECORD(Entry, StreamContextBlock, ListEntry);
-        PLIST_ENTRY Child;
-
-        for (Child = Stream->NativeScb.ChildLcbList.Flink;
-             Child != &Stream->NativeScb.ChildLcbList;
-             Child = Child->Flink)
+        for (Entry = VolCB->StreamHash[Bucket].Flink;
+             Entry != &VolCB->StreamHash[Bucket] && Index < Count;
+             Entry = Entry->Flink)
         {
-            PNTFS_NATIVE_LCB Lcb = CONTAINING_RECORD(Child, NTFS_NATIVE_LCB, ParentEntry);
+            PStreamContextBlock Stream = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
+            PLIST_ENTRY Child;
 
-            if (Lcb->CleanupCount != 0)
+            for (Child = Stream->NativeScb.ChildLcbList.Flink;
+                 Child != &Stream->NativeScb.ChildLcbList;
+                 Child = Child->Flink)
             {
-                ASSERT(Index < Count);
-                Parents[Index++] = Stream->FileReference;
-                break;
+                PNTFS_NATIVE_LCB Lcb = CONTAINING_RECORD(Child, NTFS_NATIVE_LCB, ParentEntry);
+
+                if (Lcb->CleanupCount != 0)
+                {
+                    Parents[Index++] = Stream->FileReference;
+                    break;
+                }
             }
         }
     }
-    ExReleaseFastMutex(&VolCB->StreamListMutex);
+    NtfsUnlockAllStreamBuckets(VolCB);
     Count = Index;
     for (Index = 0; Index < Count; Index++)
     {
@@ -1775,12 +2109,12 @@ NtfsCompleteFailedCreate(
                 PVolumeContextBlock Vol =
                     (PVolumeContextBlock)VolumeDeviceObject->DeviceExtension;
 
-                ExAcquireFastMutex(&Vol->StreamListMutex);
+                NtfsLockStreamBucket(Vol, FileCB->StreamCB->FileReference);
                 IoRemoveShareAccess(IoGetCurrentIrpStackLocation(Irp)->FileObject,
                                     &FileCB->StreamCB->ShareAccess);
                 if (FileCB->PagingFileOpen)
                     FileCB->StreamCB->PagingFile = FALSE;
-                ExReleaseFastMutex(&Vol->StreamListMutex);
+                NtfsUnlockStreamBucket(Vol, FileCB->StreamCB->FileReference);
                 FileCB->ShareAccessSet = FALSE;
                 InterlockedDecrement(&FileCB->StreamCB->UncleanCount);
             }
@@ -1914,7 +2248,7 @@ NtfsOpenVolume(
     if (NT_SUCCESS(Status))
     {
         VolCB->VolumeHandleCount++;
-        VolCB->OpenHandleCount++;
+        InterlockedIncrement(&VolCB->OpenHandleCount);
         FileObject->FsContext = FileCB;
         FileObject->Vpb = IrpSp->DeviceObject->Vpb;
     }
@@ -1936,6 +2270,45 @@ Complete:
     Irp->IoStatus.Status = Status;
     IoCompleteRequest(Irp, IO_DISK_INCREMENT);
     return Status;
+}
+
+static
+BOOLEAN
+NtfsCanOpenShared(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION IrpSp,
+    _In_ UINT8 Disposition,
+    _In_ BOOLEAN OpenTargetDirectory,
+    _In_ PNTFS_TXF_OPEN TxfOpen)
+{
+    const ACCESS_MASK ReadAccess = FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE |
+                                   FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    PIO_SECURITY_CONTEXT SecurityContext = IrpSp->Parameters.Create.SecurityContext;
+    PACCESS_STATE AccessState = SecurityContext->AccessState;
+    PUNICODE_STRING Name = &IrpSp->FileObject->FileName;
+    KPROCESSOR_MODE AccessMode = (IrpSp->Flags & SL_FORCE_ACCESS_CHECK) ? UserMode : Irp->RequestorMode;
+    USHORT Index;
+
+    if (Disposition != FILE_OPEN || OpenTargetDirectory || TxfOpen->Txf ||
+        (IrpSp->Parameters.Create.Options & (FILE_OPEN_BY_FILE_ID | FILE_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT)) ||
+        (SecurityContext->DesiredAccess & ~ReadAccess) ||
+        (AccessState && (AccessState->PreviouslyGrantedAccess & ~ReadAccess)) ||
+        ExIsResourceAcquiredSharedLite(&VolCB->MetadataResource))
+    {
+        return FALSE;
+    }
+    if (AccessMode != KernelMode &&
+        (!AccessState || !(AccessState->Flags & TOKEN_HAS_TRAVERSE_PRIVILEGE)))
+    {
+        return FALSE;
+    }
+    for (Index = 0; Index < Name->Length / sizeof(WCHAR); Index++)
+    {
+        if (Name->Buffer[Index] == L':')
+            return FALSE;
+    }
+    return TRUE;
 }
 
 static
@@ -1979,6 +2352,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     BOOLEAN NamedDataStream = FALSE;
     BOOLEAN StreamExisted = TRUE;
     BOOLEAN StreamCreated = FALSE;
+    BOOLEAN SharedOpen = FALSE;
+    BOOLEAN PreparedAllocation = FALSE;
 
     if (VolumeDeviceObject == NtfsDiskFileSystemDeviceObject)
     {
@@ -2012,12 +2387,12 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
 
     if (IrpSp->Parameters.Create.Options & FILE_OPEN_BY_FILE_ID)
         Status = NtfsResolveFileIdName(VolCB, FileObject);
-    else
+    else if (FileObject->RelatedFileObject)
     {
         USHORT RelativeNameLength = FileObject->FileName.Length;
 
         KeEnterCriticalRegion();
-        NtfsAcquireMetadata(VolCB);
+        NtfsAcquireCreateMetadata(VolCB, !ExIsResourceAcquiredSharedLite(&VolCB->MetadataResource));
         Status = NtfsNormalizeRelatedName(FileObject);
         if (NT_SUCCESS(Status) && FileObject->RelatedFileObject)
         {
@@ -2031,6 +2406,10 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         }
         NtfsReleaseMetadata(VolCB);
         KeLeaveCriticalRegion();
+    }
+    else
+    {
+        Status = STATUS_SUCCESS;
     }
     if (!NT_SUCCESS(Status))
         return NtfsCompleteCreate(Irp, Status, 0);
@@ -2049,15 +2428,9 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         Status = NtfsTxfPrepareCreate(VolumeDeviceObject, Irp, TxfOpen);
     if (!NT_SUCCESS(Status))
         return NtfsCompleteCreate(Irp, Status, 0);
+    SharedOpen = NtfsCanOpenShared(VolCB, Irp, IrpSp, Disposition, OpenTargetDirectory, TxfOpen);
 
-    ExAcquireFastMutex(&VolCB->VolumeStateMutex);
-    if (VolCB->Dismounting || VolCB->Dismounted)
-        Status = STATUS_VOLUME_DISMOUNTED;
-    else if (VolCB->VolumeLockOwner)
-        Status = STATUS_ACCESS_DENIED;
-    else
-        Status = STATUS_SUCCESS;
-    ExReleaseFastMutex(&VolCB->VolumeStateMutex);
+    Status = NtfsQueryVolumeOpenState(VolCB);
     if (!NT_SUCCESS(Status))
     {
         Irp->IoStatus.Information = 0;
@@ -2090,7 +2463,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
             return NtfsCompleteCreate(Irp, STATUS_OBJECT_NAME_INVALID, 0);
     }
     KeEnterCriticalRegion();
-    NtfsAcquireMetadata(VolCB);
+    NtfsAcquireCreateMetadata(VolCB, SharedOpen);
+LookupName:
     if (!(CreateOptions & FILE_OPEN_BY_FILE_ID))
     {
         Status = NtfsCheckTraverseAccess(Mft, &FileObject->FileName,
@@ -2445,9 +2819,14 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                     break;
                 }
             }
+            if (IsDirectory && RootName)
+                Status = STATUS_ACCESS_DENIED;
+            else if (NtfsIsLinkDeletePending(VolCB, CurrentFile, &FileObject->FileName))
+                Status = STATUS_DELETE_PENDING;
+            else
+                Status = STATUS_OBJECT_NAME_COLLISION;
             NtfsReleaseMetadata(VolCB);
             KeLeaveCriticalRegion();
-            Status = IsDirectory && RootName ? STATUS_ACCESS_DENIED : STATUS_OBJECT_NAME_COLLISION;
             return NtfsCompleteFailedCreate(VolumeDeviceObject, Irp, NULL, CurrentFile, CachedRecord, Status);
         }
         if (IsDirectory &&
@@ -2466,6 +2845,29 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     else
     {
         // The file was not found.
+
+        if (Status == STATUS_OBJECT_NAME_NOT_FOUND && !OpenTargetDirectory && !CurrentFile && !CachedRecord &&
+            !PreparedAllocation && (Disposition == FILE_CREATE || Disposition == FILE_OPEN_IF ||
+                                    Disposition == FILE_OVERWRITE_IF || Disposition == FILE_SUPERSEDE))
+        {
+            ULONGLONG Offset;
+            ULONG Size;
+
+            ASSERT(!SharedOpen);
+            PreparedAllocation = TRUE;
+            if (NtfsGetAllocationRecordOffset(Mft, &Offset, &Size) && NtfsReadAheadMetadata(VolCB, Offset, Size))
+            {
+                Status = NtfsQueryVolumeOpenState(VolCB);
+                if (!NT_SUCCESS(Status))
+                {
+                    NtfsReleaseMetadata(VolCB);
+                    KeLeaveCriticalRegion();
+                    return NtfsCompleteCreate(Irp, Status, 0);
+                }
+                RemainingNameLength = 0;
+                goto LookupName;
+            }
+        }
 
         FileExisted = FALSE;
         if (Status == STATUS_OBJECT_PATH_NOT_FOUND || Status == STATUS_OBJECT_NAME_INVALID)
@@ -2604,7 +3006,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                 &LeafString,
                                 &Tunnel);
                             Status =
-                                NtfsMasterFileTableCreateFileInDirectory(
+                                NtfsMasterFileTableCreateFileInDirectoryEx(
                                     Mft,
                                     VolCB->CachedLookupParent,
                                     LeafName,
@@ -2615,6 +3017,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                     TRUE,
                                     Tunnel.Valid ? Tunnel.ShortBuffer : NULL,
                                     Tunnel.ShortName.Length / sizeof(WCHAR),
+                                    (const UCHAR*)NewDescriptor,
+                                    NewDescriptor ? RtlLengthSecurityDescriptor(NewDescriptor) : 0,
                                     &CurrentFile);
                         }
                     }
@@ -2632,32 +3036,16 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                         &NewDescriptor);
                     if (NT_SUCCESS(Status))
                     {
-                        Status = NtfsMasterFileTableCreateFile(
+                        Status = NtfsMasterFileTableCreateFileEx(
                             Mft,
                             FileObject->FileName.Buffer,
                             FileObject->FileName.Length / sizeof(WCHAR),
                             !!(IrpSp->Parameters.Create.Options &
                                FILE_DIRECTORY_FILE),
                             FileAttributes,
+                            (const UCHAR*)NewDescriptor,
+                            NewDescriptor ? RtlLengthSecurityDescriptor(NewDescriptor) : 0,
                             &CurrentFile);
-                    }
-                }
-                if (NT_SUCCESS(Status) && NewDescriptor)
-                {
-                    Status = NtfsFileRecordSetSecurityDescriptor(
-                        CurrentFile,
-                        (const UCHAR*)NewDescriptor,
-                        RtlLengthSecurityDescriptor(NewDescriptor));
-                    if (!NT_SUCCESS(Status))
-                    {
-                        NtfsMasterFileTableDeleteFile(
-                            Mft,
-                            FileObject->FileName.Buffer,
-                            FileObject->FileName.Length / sizeof(WCHAR),
-                            !!(IrpSp->Parameters.Create.Options &
-                               FILE_DIRECTORY_FILE));
-                        NtfsFileRecordDestroy(CurrentFile);
-                        CurrentFile = NULL;
                     }
                 }
                 if (NewDescriptor)
@@ -2735,8 +3123,6 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         }
     }
     ResolvedGeneration = VolCB->DirGeneration;
-    NtfsReleaseMetadata(VolCB);
-    KeLeaveCriticalRegion();
 
     // Create file context block.
     /*
@@ -2745,15 +3131,12 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
      * header, resources and mutex intact and only its per-open half reset.
      */
     FileCB = NULL;
-    ExAcquireFastMutex(&VolCB->IdleFcbMutex);
-    if (!IsListEmpty(&VolCB->IdleFcbList))
     {
-        PLIST_ENTRY Idle = RemoveHeadList(&VolCB->IdleFcbList);
+        PSLIST_ENTRY Idle = InterlockedPopEntrySList(&VolCB->IdleFcbList);
 
-        VolCB->IdleFcbCount--;
-        FileCB = CONTAINING_RECORD(Idle, FileContextBlock, IdleLink);
+        if (Idle)
+            FileCB = CONTAINING_RECORD(Idle, FileContextBlock, IdleLink);
     }
-    ExReleaseFastMutex(&VolCB->IdleFcbMutex);
 
     if (FileCB)
     {
@@ -2767,6 +3150,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                                        TAG_NTFS);
         if (!FileCB)
         {
+            NtfsReleaseMetadata(VolCB);
+            KeLeaveCriticalRegion();
             return NtfsCompleteFailedCreate(VolumeDeviceObject,
                                             Irp,
                                             NULL,
@@ -2802,6 +3187,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     }
     if (!FileNameBuffer)
     {
+        NtfsReleaseMetadata(VolCB);
+        KeLeaveCriticalRegion();
         return NtfsCompleteFailedCreate(VolumeDeviceObject,
                                         Irp,
                                         FileCB,
@@ -2825,6 +3212,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
 
     if (!NT_SUCCESS(Status))
     {
+        NtfsReleaseMetadata(VolCB);
+        KeLeaveCriticalRegion();
         return NtfsCompleteFailedCreate(VolumeDeviceObject,
                                         Irp,
                                         FileCB,
@@ -2833,8 +3222,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                         Status);
     }
 
-    KeEnterCriticalRegion();
-    NtfsAcquireMetadata(VolCB);
+    if (ResolvedGeneration != VolCB->DirGeneration)
+        NtfsUpgradeCreateMetadata(VolCB, &SharedOpen);
     FileCB->CachedRecord = CachedRecord;
     FileCB->FileRec = CurrentFile;
     FileCB->AutomaticTimestampMask = NTFS_AUTOMATIC_TIMESTAMP_FIELDS;
@@ -2862,6 +3251,12 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         {
             Status = STATUS_OBJECT_NAME_NOT_FOUND;
         }
+        else if (Status == STATUS_NOT_FOUND ||
+                 Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+                 Status == STATUS_OBJECT_PATH_NOT_FOUND)
+        {
+            Status = NtfsTranslateNotFoundStatus(Mft, &FileCB->FileName);
+        }
         if (ResolvedFile)
             NtfsFileRecordDestroy(ResolvedFile);
         if (!NT_SUCCESS(Status))
@@ -2888,6 +3283,10 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
             {
                 Status = STATUS_FILE_CORRUPT_ERROR;
             }
+            else if (Status == STATUS_NOT_FOUND)
+            {
+                Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            }
             if (IdentityRecord)
                 NtfsFileRecordDestroy(IdentityRecord);
         }
@@ -2900,6 +3299,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         }
         ResolvedGeneration = VolCB->DirGeneration;
     }
+    ASSERT(ExIsResourceAcquiredSharedLite(&VolCB->MetadataResource));
+    FileCB->OpenGeneration = ResolvedGeneration;
     FileCB->LastAccessStampPending = NtfsShouldStampLastAccess(FileCB);
     FileCB->CreateOptions = IrpSp->Parameters.Create.Options;
     FileCB->PagingFileOpen = BooleanFlagOn(IrpSp->Flags, SL_OPEN_PAGING_FILE);
@@ -2926,7 +3327,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                      OpenTargetDirectory ? FILE_OPEN :
                                          (NamedDataStream && !StreamExisted ? FILE_CREATE : Disposition),
                                      NamedDataStream && !StreamExisted,
-                                     (IrpSp->Flags & SL_FORCE_ACCESS_CHECK) ? UserMode : Irp->RequestorMode);
+                                     (IrpSp->Flags & SL_FORCE_ACCESS_CHECK) ? UserMode : Irp->RequestorMode,
+                                     FALSE);
         if (!NT_SUCCESS(Status))
         {
             NtfsReleaseMetadata(VolCB);
@@ -2958,6 +3360,24 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         if (Privileges)
             SeFreePrivileges(Privileges);
     }
+    /* The WIM that backs pointer files of this volume stays unchanged while the volume is mounted */
+    if (FileExisted &&
+        !OpenTargetDirectory &&
+        NtfsVolumeIsWimDataSource(DiskVolume, NtfsFileRecordGetNumber(CurrentFile)) &&
+        ((FileCB->DesiredAccess & DELETE) ||
+         (IrpSp->Parameters.Create.Options & FILE_DELETE_ON_CLOSE) ||
+         Disposition == FILE_SUPERSEDE ||
+         (!NamedDataStream &&
+          ((FileCB->DesiredAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA)) ||
+           Disposition == FILE_OVERWRITE ||
+           Disposition == FILE_OVERWRITE_IF))))
+    {
+        NtfsReleaseMetadata(VolCB);
+        KeLeaveCriticalRegion();
+        return NtfsCompleteFailedCreate(VolumeDeviceObject, Irp, FileCB, CurrentFile, CachedRecord,
+                                        STATUS_SHARING_VIOLATION);
+    }
+
     /* A read-only file may still be opened to change its attributes, but it
      * cannot be opened for data writes or an overwriting disposition. */
     if (FileExisted &&
@@ -3084,7 +3504,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     {
         LARGE_INTEGER ZeroSize;
 
-        ExAcquireFastMutex(&VolCB->StreamListMutex);
+        NtfsLockStreamBucket(VolCB, FileCB->StreamCB->FileReference);
         Status = FileCB->StreamCB->PagingFile
             ? STATUS_SHARING_VIOLATION
             : IoCheckShareAccess(FileCB->DesiredAccess,
@@ -3092,7 +3512,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                  FileObject,
                                  &FileCB->StreamCB->ShareAccess,
                                  FALSE);
-        ExReleaseFastMutex(&VolCB->StreamListMutex);
+        NtfsUnlockStreamBucket(VolCB, FileCB->StreamCB->FileReference);
         if (!NT_SUCCESS(Status))
         {
             return NtfsCompleteFailedCreate(VolumeDeviceObject,
@@ -3116,7 +3536,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     }
 
     KeEnterCriticalRegion();
-    NtfsAcquireMetadata(VolCB);
+    NtfsAcquireCreateMetadata(VolCB, SharedOpen);
     if (FileCB->DeletePending || FileCB->StreamCB->DeletePending ||
         FileCB->StreamCB->Deleted)
     {
@@ -3124,7 +3544,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     }
     else
     {
-        ExAcquireFastMutex(&VolCB->StreamListMutex);
+        NtfsLockStreamBucket(VolCB, FileCB->StreamCB->FileReference);
         Status = FileCB->StreamCB->PagingFile
             ? STATUS_SHARING_VIOLATION
             : IoCheckShareAccess(FileCB->DesiredAccess,
@@ -3138,7 +3558,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
             FileCB->StreamCB->PagingFile = FileCB->PagingFileOpen;
             InterlockedIncrement(&FileCB->StreamCB->UncleanCount);
         }
-        ExReleaseFastMutex(&VolCB->StreamListMutex);
+        NtfsUnlockStreamBucket(VolCB, FileCB->StreamCB->FileReference);
     }
     NtfsReleaseMetadata(VolCB);
     KeLeaveCriticalRegion();
@@ -3158,7 +3578,9 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         USHORT PathChars;
 
         KeEnterCriticalRegion();
-        NtfsAcquireMetadata(VolCB);
+        NtfsAcquireCreateMetadata(VolCB, SharedOpen);
+        if (ResolvedGeneration != VolCB->DirGeneration)
+            NtfsUpgradeCreateMetadata(VolCB, &SharedOpen);
         DirectoryMetadataAcquired = TRUE;
         PathChars = (USHORT)(FileCB->FileName.Length / sizeof(WCHAR));
         ExAcquireFastMutex(&VolCB->DirCacheMutex);
@@ -3226,6 +3648,8 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
             else if (NT_SUCCESS(Status))
             {
                 FileCB->FileDirDirect = TRUE;
+                FileCB->DirRecordGeneration = VolCB->DirGeneration;
+                FileCB->DirRecordCurrent = TRUE;
             }
         }
         if (!NT_SUCCESS(Status))
@@ -3273,17 +3697,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
      * dismount. If either operation won the race while the name was being
      * resolved, do not expose a new handle after that boundary.
      */
-    ExAcquireFastMutex(&VolCB->VolumeStateMutex);
-    if (VolCB->Dismounting || VolCB->Dismounted)
-        Status = STATUS_VOLUME_DISMOUNTED;
-    else if (VolCB->VolumeLockOwner)
-        Status = STATUS_ACCESS_DENIED;
-    else
-    {
-        VolCB->OpenHandleCount++;
-        Status = STATUS_SUCCESS;
-    }
-    ExReleaseFastMutex(&VolCB->VolumeStateMutex);
+    Status = NtfsAddOpenHandle(VolCB);
     if (!NT_SUCCESS(Status))
     {
         return NtfsCompleteFailedCreate(VolumeDeviceObject,
@@ -3329,10 +3743,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
         KeLeaveCriticalRegion();
         if (!NT_SUCCESS(Status))
         {
-            ExAcquireFastMutex(&VolCB->VolumeStateMutex);
-            if (VolCB->OpenHandleCount > 0)
-                VolCB->OpenHandleCount--;
-            ExReleaseFastMutex(&VolCB->VolumeStateMutex);
+            NtfsRemoveOpenHandle(VolCB);
             FileObject->FsContext = NULL;
             FileObject->FsContext2 = NULL;
             FileObject->SectionObjectPointer = NULL;
@@ -3361,10 +3772,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                          &Overwritten);
         if (!NT_SUCCESS(Status))
         {
-            ExAcquireFastMutex(&VolCB->VolumeStateMutex);
-            if (VolCB->OpenHandleCount > 0)
-                VolCB->OpenHandleCount--;
-            ExReleaseFastMutex(&VolCB->VolumeStateMutex);
+            NtfsRemoveOpenHandle(VolCB);
             FileObject->FsContext = NULL;
             FileObject->FsContext2 = NULL;
             FileObject->SectionObjectPointer = NULL;
@@ -3382,6 +3790,7 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
          Disposition == FILE_OVERWRITE_IF))
     {
         KeEnterCriticalRegion();
+        ExAcquireResourceExclusiveLite(NtfsGetPagingIoResource(FileCB), TRUE);
         NtfsAcquireMetadata(VolCB);
         Status = NtfsFileRecordSetFileDataSize(FileCB->FileRec, FileCB->RequestedType, FileCB->RequestedStream, 0);
         if (NT_SUCCESS(Status) && !FileCB->RequestedStream)
@@ -3394,13 +3803,11 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
             Status = NtfsFileRecordSetBasicInformation(FileCB->FileRec, &OverwriteBasic);
         }
         NtfsReleaseMetadata(VolCB);
+        ExReleaseResourceLite(NtfsGetPagingIoResource(FileCB));
         KeLeaveCriticalRegion();
         if (!NT_SUCCESS(Status))
         {
-            ExAcquireFastMutex(&VolCB->VolumeStateMutex);
-            if (VolCB->OpenHandleCount > 0)
-                VolCB->OpenHandleCount--;
-            ExReleaseFastMutex(&VolCB->VolumeStateMutex);
+            NtfsRemoveOpenHandle(VolCB);
             FileObject->FsContext = NULL;
             FileObject->FsContext2 = NULL;
             FileObject->SectionObjectPointer = NULL;
@@ -3460,6 +3867,254 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
     Irp->IoStatus.Status = STATUS_SUCCESS;
     IoCompleteRequest(Irp, IO_DISK_INCREMENT);
     return STATUS_SUCCESS;
+}
+
+static
+BOOLEAN
+NtfsQueryOpenAnswerable(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ PNtfsFileRecord File,
+    _In_ ULONG Options)
+{
+    ULONGLONG FileReference = NtfsFileRecordGetReference(File);
+    BOOLEAN IsDirectory = !!(NtfsFileRecordGetHeader(File)->Flags & FR_IS_DIRECTORY);
+    BOOLEAN Settled = TRUE;
+    PLIST_ENTRY Bucket;
+    PLIST_ENTRY Entry;
+
+    ASSERT(ExIsResourceAcquiredSharedLite(&VolCB->MetadataResource));
+
+    if (NtfsFileRecordGetHeader(File)->BaseFileRecord != 0)
+        return FALSE;
+    switch (NtfsFileRecordGetNumber(File))
+    {
+        case _LogFile:
+        case _Bitmap:
+        case _Boot:
+        case _BadClus:
+            return FALSE;
+    }
+    if (NtfsFileRecordGetAttribute(File, TypeReparsePoint, NULL))
+        return FALSE;
+    if ((Options & FILE_DIRECTORY_FILE) && !IsDirectory)
+        return FALSE;
+    if ((Options & FILE_NON_DIRECTORY_FILE) && IsDirectory)
+        return FALSE;
+
+    NtfsLockStreamBucket(VolCB, FileReference);
+    Bucket = NtfsStreamHashBucket(VolCB, FileReference);
+    for (Entry = Bucket->Flink; Entry != Bucket; Entry = Entry->Flink)
+    {
+        PStreamContextBlock Stream = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
+
+        if (Stream->FileReference == FileReference &&
+            (ReadAcquire(&Stream->UncleanCount) != 0 || Stream->SizePending ||
+             Stream->DeletePending || Stream->Deleted || Stream->Unlinked))
+        {
+            Settled = FALSE;
+            break;
+        }
+    }
+    NtfsUnlockStreamBucket(VolCB, FileReference);
+    return Settled;
+}
+
+/* Anything but a plain, settled FILE_OPEN of a stream-less name goes back to the create IRP */
+static
+BOOLEAN
+NtfsQueryOpenFromRecord(
+    _In_ PVolumeContextBlock VolCB,
+    _In_ PNtfsFileRecord File,
+    _In_ PFILE_OBJECT FileObject,
+    _In_ ULONG Options,
+    _Inout_ PIO_SECURITY_CONTEXT SecurityContext,
+    _In_ KPROCESSOR_MODE AccessMode,
+    _In_ BOOLEAN CachedOnly,
+    _Out_ PFILE_NETWORK_OPEN_INFORMATION NetworkInformation)
+{
+    NtfsFileBasicInformation Information;
+    PAttribute DataAttribute;
+
+    ASSERT(ExIsResourceAcquiredSharedLite(&VolCB->MetadataResource));
+    ASSERT(CachedOnly || ExIsResourceAcquiredExclusiveLite(&VolCB->MetadataResource));
+
+    if (CachedOnly && NtfsFileRecordHasAttributeList(File))
+        return FALSE;
+    if (!NtfsQueryOpenAnswerable(VolCB, File, Options) ||
+        !NT_SUCCESS(NtfsFileRecordGetBasicInformation(File, &Information)))
+    {
+        return FALSE;
+    }
+
+    if (NtfsFileRecordGetHeader(File)->Flags & FR_IS_DIRECTORY)
+        DataAttribute = NtfsFileRecordGetAttribute(File, TypeIndexAllocation, (PWSTR)L"$I30");
+    else
+        DataAttribute = NtfsFileRecordGetAttribute(File, TypeData, NULL);
+
+    NetworkInformation->CreationTime.QuadPart = Information.CreationTime;
+    NetworkInformation->LastAccessTime.QuadPart = Information.LastAccessTime;
+    NetworkInformation->LastWriteTime.QuadPart = Information.LastWriteTime;
+    NetworkInformation->ChangeTime.QuadPart = Information.ChangeTime;
+    NetworkInformation->FileAttributes = Information.FileAttributes;
+    if (DataAttribute && DataAttribute->IsNonResident)
+    {
+        NetworkInformation->EndOfFile.QuadPart = DataAttribute->NonResident.DataSize;
+        NetworkInformation->AllocationSize.QuadPart = NtfsAttributeGetPhysicalAllocationSize(DataAttribute);
+    }
+    else
+    {
+        NetworkInformation->EndOfFile.QuadPart = DataAttribute ? DataAttribute->Resident.DataLength : 0;
+        NetworkInformation->AllocationSize.QuadPart = 0;
+    }
+
+    return NT_SUCCESS(NtfsCheckOpenAccess(NtfsVolumeGetMft(VolCB->DiskVolume), File, &FileObject->FileName,
+                                          SecurityContext, FILE_OPEN, FALSE, AccessMode, CachedOnly));
+}
+
+BOOLEAN
+NtfsQueryOpen(
+    _In_ PDEVICE_OBJECT VolumeDeviceObject,
+    _Inout_ PIRP Irp,
+    _Out_ PFILE_NETWORK_OPEN_INFORMATION NetworkInformation)
+{
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    PIO_SECURITY_CONTEXT SecurityContext = IrpSp->Parameters.Create.SecurityContext;
+    ULONG Options = IrpSp->Parameters.Create.Options;
+    PNtfsCachedRecord CachedRecord = NULL;
+    PNtfsFileRecord CurrentFile = NULL;
+    PVolumeContextBlock VolCB;
+    PNtfsMasterFileTable Mft;
+    KPROCESSOR_MODE AccessMode;
+    ULONG RemainingNameLength = 0;
+    USHORT NameLength;
+    BOOLEAN Answered = FALSE;
+    BOOLEAN Usable;
+    NTSTATUS Status;
+    USHORT Index;
+
+    if (VolumeDeviceObject == NtfsDiskFileSystemDeviceObject)
+        return FALSE;
+
+    ASSERT(IrpSp->MajorFunction == IRP_MJ_CREATE);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
+
+    if (!FileObject || FileObject->RelatedFileObject || !FileObject->FileName.Buffer ||
+        FileObject->FileName.Length < 2 * sizeof(WCHAR) ||
+        (FileObject->FileName.Length & (sizeof(WCHAR) - 1)) != 0)
+    {
+        return FALSE;
+    }
+    if (((Options >> 24) & 0xFF) != FILE_OPEN ||
+        (Options & (FILE_OPEN_BY_FILE_ID | FILE_DELETE_ON_CLOSE)) ||
+        (IrpSp->Flags & (SL_OPEN_TARGET_DIRECTORY | SL_OPEN_PAGING_FILE)) ||
+        !SecurityContext ||
+        (SecurityContext->DesiredAccess & ~(FILE_READ_ATTRIBUTES | SYNCHRONIZE)) ||
+        IoGetTransactionParameterBlock(FileObject))
+    {
+        return FALSE;
+    }
+
+    NameLength = FileObject->FileName.Length / sizeof(WCHAR);
+    if (FileObject->FileName.Buffer[0] != L'\\' || FileObject->FileName.Buffer[NameLength - 1] == L'\\')
+        return FALSE;
+    for (Index = 0; Index < NameLength; Index++)
+    {
+        if (FileObject->FileName.Buffer[Index] == L':')
+            return FALSE;
+    }
+    if (!NT_SUCCESS(NtfsValidateCreateName(&FileObject->FileName, FALSE)))
+        return FALSE;
+
+    VolCB = (PVolumeContextBlock)VolumeDeviceObject->DeviceExtension;
+    if (ReadAcquire(&VolCB->TxfRecoveryPending) || ReadAcquire(&VolCB->TxfActiveCount) != 0)
+        return FALSE;
+    Usable = NT_SUCCESS(NtfsQueryVolumeOpenState(VolCB));
+    if (!Usable)
+        return FALSE;
+
+    AccessMode = (IrpSp->Flags & SL_FORCE_ACCESS_CHECK) ? UserMode : Irp->RequestorMode;
+    Mft = NtfsVolumeGetMft(VolCB->DiskVolume);
+
+    KeEnterCriticalRegion();
+    if ((!SecurityContext->AccessState || AccessMode == KernelMode ||
+         (SecurityContext->AccessState->Flags & TOKEN_HAS_TRAVERSE_PRIVILEGE)) &&
+        !ExIsResourceAcquiredSharedLite(&VolCB->MetadataResource))
+    {
+        NtfsAcquireMetadataShared(VolCB);
+        if (!NtfsIsNameKnownMissing(VolCB, FileObject->FileName.Buffer, NameLength))
+        {
+            CachedRecord = NtfsAcquireCachedRecord(VolCB, FileObject->FileName.Buffer, NameLength);
+            if (CachedRecord)
+            {
+                Answered = NtfsQueryOpenFromRecord(VolCB, CachedRecord->Record, FileObject, Options,
+                                                   SecurityContext, AccessMode, TRUE, NetworkInformation);
+                NtfsReleaseCachedRecord(VolCB, CachedRecord);
+                CachedRecord = NULL;
+            }
+        }
+        NtfsReleaseMetadataShared(VolCB);
+        if (Answered)
+        {
+            KeLeaveCriticalRegion();
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            Irp->IoStatus.Information = FILE_OPENED;
+            return TRUE;
+        }
+    }
+
+    NtfsAcquireMetadata(VolCB);
+    Status = NtfsCheckTraverseAccess(Mft, &FileObject->FileName, 0, 0, FALSE,
+                                     SecurityContext->AccessState, AccessMode);
+    if (NT_SUCCESS(Status) && !NtfsIsNameKnownMissing(VolCB, FileObject->FileName.Buffer, NameLength))
+    {
+        CachedRecord = NtfsAcquireCachedRecord(VolCB, FileObject->FileName.Buffer, NameLength);
+        if (CachedRecord)
+        {
+            CurrentFile = CachedRecord->Record;
+        }
+        else
+        {
+            Status = NtfsMasterFileTableGetFileRecordFromQueryEx(Mft, FileObject->FileName.Buffer, NameLength,
+                                                                TRUE, &RemainingNameLength, &CurrentFile);
+            if (!NT_SUCCESS(Status) || RemainingNameLength != 0)
+            {
+                if (CurrentFile)
+                    NtfsFileRecordDestroy(CurrentFile);
+                CurrentFile = NULL;
+            }
+            else if (!(NtfsFileRecordGetHeader(CurrentFile)->Flags & FR_IS_DIRECTORY))
+            {
+                CachedRecord = NtfsCacheRecord(VolCB, FileObject->FileName.Buffer, NameLength, CurrentFile);
+                if (CachedRecord && CachedRecord->Record != CurrentFile)
+                {
+                    NtfsFileRecordDestroy(CurrentFile);
+                    CurrentFile = CachedRecord->Record;
+                }
+            }
+        }
+
+        if (CurrentFile)
+        {
+            Answered = NtfsQueryOpenFromRecord(VolCB, CurrentFile, FileObject, Options, SecurityContext,
+                                               AccessMode, FALSE, NetworkInformation);
+        }
+
+        if (CachedRecord)
+            NtfsReleaseCachedRecord(VolCB, CachedRecord);
+        else if (CurrentFile)
+            NtfsFileRecordDestroy(CurrentFile);
+    }
+    NtfsReleaseMetadata(VolCB);
+    KeLeaveCriticalRegion();
+
+    if (!Answered)
+        return FALSE;
+
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = FILE_OPENED;
+    return TRUE;
 }
 
 NTSTATUS

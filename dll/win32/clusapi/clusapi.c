@@ -22,6 +22,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "clusapi.h"
 #include "wine/debug.h"
 
@@ -67,9 +68,72 @@ DWORD WINAPI GetNodeClusterState(LPCWSTR lpszNodeName, LPDWORD pdwClusterState)
  */
 HCLUSTER WINAPI OpenCluster(LPCWSTR lpszClusterName)
 {
-    FIXME("(%s) stub!\n", debugstr_w(lpszClusterName));
+    TRACE("(%s)\n", debugstr_w(lpszClusterName));
 
-    return (HCLUSTER)0xdeadbeef;
+    /* No cluster service runs here: fail as Windows does on a node outside a cluster
+     * (GetNodeClusterState reports ClusterStateNotInstalled) */
+    SetLastError(EPT_S_NOT_REGISTERED);
+    return NULL;
+}
+
+/***********************************************************************
+ *             OpenClusterEx   (CLUSAPI.@)
+ *
+ */
+HCLUSTER WINAPI OpenClusterEx(LPCWSTR lpszClusterName, DWORD DesiredAccess, DWORD *GrantedAccess)
+{
+    TRACE("(%s, %#lx, %p)\n", debugstr_w(lpszClusterName), DesiredAccess, GrantedAccess);
+
+    if (GrantedAccess)
+        *GrantedAccess = 0;
+    return OpenCluster(lpszClusterName);
+}
+
+/***********************************************************************
+ *             OpenClusterGroup   (CLUSAPI.@)
+ *
+ */
+HGROUP WINAPI OpenClusterGroup(HCLUSTER hCluster, LPCWSTR lpszGroupName)
+{
+    TRACE("(%p, %s)\n", hCluster, debugstr_w(lpszGroupName));
+
+    /* OpenCluster never hands out a cluster handle */
+    SetLastError(ERROR_INVALID_HANDLE);
+    return NULL;
+}
+
+/***********************************************************************
+ *             OpenClusterGroupEx   (CLUSAPI.@)
+ *
+ */
+HGROUP WINAPI OpenClusterGroupEx(HCLUSTER hCluster, LPCWSTR lpszGroupName, DWORD DesiredAccess, DWORD *GrantedAccess)
+{
+    if (GrantedAccess)
+        *GrantedAccess = 0;
+    return OpenClusterGroup(hCluster, lpszGroupName);
+}
+
+/***********************************************************************
+ *             OpenClusterResource   (CLUSAPI.@)
+ *
+ */
+HRESOURCE WINAPI OpenClusterResource(HCLUSTER hCluster, LPCWSTR lpszResourceName)
+{
+    TRACE("(%p, %s)\n", hCluster, debugstr_w(lpszResourceName));
+
+    SetLastError(ERROR_INVALID_HANDLE);
+    return NULL;
+}
+
+/***********************************************************************
+ *             OpenClusterResourceEx   (CLUSAPI.@)
+ *
+ */
+HRESOURCE WINAPI OpenClusterResourceEx(HCLUSTER hCluster, LPCWSTR lpszResourceName, DWORD DesiredAccess, DWORD *GrantedAccess)
+{
+    if (GrantedAccess)
+        *GrantedAccess = 0;
+    return OpenClusterResource(hCluster, lpszResourceName);
 }
 
 /***********************************************************************

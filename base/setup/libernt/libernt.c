@@ -27,6 +27,7 @@ HANDLE ProcessHeap;
 SETUPDATA SetupData;
 
 PPARTENTRY InstallPartition = NULL;
+static BOOLEAN InstallVolumeFormatted = FALSE;
 #define InstallVolume (InstallPartition->Volume)
 
 PPARTENTRY SystemPartition = NULL;
@@ -217,6 +218,8 @@ FsVolCallback(
             FmtInfo->QuickFormat = VolCreate->QuickFormat;
             FmtInfo->ClusterSize = VolCreate->ClusterSize;
             FmtInfo->Callback = FormatCallback;
+            if (InstallPartition && FmtInfo->Volume == InstallVolume)
+                InstallVolumeFormatted = TRUE;
 
             SendMessageW(UiContext.hWndProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             SendMessageW(UiContext.hWndProgress, PBM_SETPOS, 0, 0);
@@ -477,6 +480,96 @@ done:
     return ExitCode;
 }
 
+typedef struct _UPGRADE_SECURITY_ITEMS
+{
+    PCWSTR VolumeRoot;
+    SIZE_T RootLength;
+    PFILESEC_ITEM Items;
+    ULONG Count;
+    ULONG Capacity;
+    BOOLEAN Failed;
+} UPGRADE_SECURITY_ITEMS, *PUPGRADE_SECURITY_ITEMS;
+
+static VOID
+NTAPI
+CollectUpgradeTarget(
+    _In_opt_ PVOID Context,
+    _In_ PCWSTR Target,
+    _In_ BOOLEAN Directory)
+{
+    PUPGRADE_SECURITY_ITEMS Collect = Context;
+    PFILESEC_ITEM Grown;
+    PWSTR Copy;
+    SIZE_T Length;
+
+    ASSERT(Collect != NULL);
+    if (Collect->Failed || _wcsnicmp(Target, Collect->VolumeRoot, Collect->RootLength) != 0)
+        return;
+
+    if (Collect->Count == Collect->Capacity)
+    {
+        ULONG Capacity = Collect->Capacity ? Collect->Capacity * 2 : 1024;
+
+        Grown = Collect->Items ? HeapReAlloc(ProcessHeap, 0, Collect->Items, Capacity * sizeof(*Grown))
+                               : HeapAlloc(ProcessHeap, 0, Capacity * sizeof(*Grown));
+        if (!Grown)
+        {
+            Collect->Failed = TRUE;
+            return;
+        }
+        Collect->Items = Grown;
+        Collect->Capacity = Capacity;
+    }
+
+    Length = wcslen(Target + Collect->RootLength) + 1;
+    Copy = HeapAlloc(ProcessHeap, 0, Length * sizeof(WCHAR));
+    if (!Copy)
+    {
+        Collect->Failed = TRUE;
+        return;
+    }
+    StringCchCopyW(Copy, Length, Target + Collect->RootLength);
+
+    ASSERT(Collect->Count < Collect->Capacity);
+    Collect->Items[Collect->Count].Path = Copy;
+    Collect->Items[Collect->Count].Directory = Directory;
+    Collect->Count++;
+}
+
+/* The files the upgrade lays down get the image's security, as on a new installation */
+static NTSTATUS
+ApplyUpgradeFileSecurity(
+    _In_ PUSETUP_DATA pSetupData)
+{
+    UPGRADE_SECURITY_ITEMS Collect = { 0 };
+    NTSTATUS Status;
+    ULONG Index;
+
+    Collect.VolumeRoot = pSetupData->DestinationRootPath.Buffer;
+    Collect.RootLength = wcslen(Collect.VolumeRoot);
+    ASSERT(Collect.RootLength != 0 && Collect.VolumeRoot[Collect.RootLength - 1] == L'\\');
+
+    CollectUpgradeTarget(&Collect, pSetupData->DestinationPath.Buffer, TRUE);
+    Status = EnumerateUpgradeTargets(pSetupData, CollectUpgradeTarget, &Collect);
+    if (NT_SUCCESS(Status) && Collect.Failed)
+        Status = STATUS_NO_MEMORY;
+
+    /* TODO: files the new image does not ship keep the security an older image gave them */
+    if (NT_SUCCESS(Status))
+    {
+        Status = InstallApplyFileSecurityToItems(Collect.VolumeRoot,
+                                                 pSetupData->InstallationDirectory,
+                                                 Collect.Count,
+                                                 Collect.Items);
+    }
+
+    for (Index = 0; Index < Collect.Count; Index++)
+        HeapFree(ProcessHeap, 0, (PVOID)Collect.Items[Index].Path);
+    if (Collect.Items)
+        HeapFree(ProcessHeap, 0, Collect.Items);
+    return Status;
+}
+
 static DWORD
 ConfigureInstalledSystem(
     _In_ PSETUPDATA pSetupData)
@@ -542,6 +635,22 @@ ConfigureInstalledSystem(
     SecureZeroMemory(Settings, cchSettings * sizeof(WCHAR));
     HeapFree(ProcessHeap, 0, Settings);
     SecureZeroMemory(pSetupData->Password, sizeof(pSetupData->Password));
+
+    if (Error == ERROR_SUCCESS)
+    {
+        if (pSetupData->bUpgrade)
+        {
+            Status = ApplyUpgradeFileSecurity(&pSetupData->USetupData);
+        }
+        else
+        {
+            Status = InstallApplyFileSecurity(pSetupData->USetupData.DestinationRootPath.Buffer,
+                                              pSetupData->USetupData.InstallationDirectory,
+                                              InstallVolumeFormatted);
+        }
+        if (!NT_SUCCESS(Status))
+            Error = RtlNtStatusToDosError(Status);
+    }
 
     return Error;
 }
@@ -640,8 +749,7 @@ PrepareAndDoCopyThread(
                                  pSetupData->PartitionList,
                                  InstallVolume->Info.DriveLetter,
                                  pSetupData->SelectedLanguageId,
-                                 RegistryStatus,
-                                 NULL);
+                                 RegistryStatus);
     if (ErrorNumber != NOT_AN_ERROR)
     {
         ReportStepFailure(IDS_CREATE_REGISTRY, (ULONG)ErrorNumber);
@@ -876,35 +984,28 @@ static VOID
 LoadUnattendedAccountSettings(
     _Inout_ PSETUPDATA pSetupData)
 {
-    WCHAR Path[MAX_PATH];
+    PUSETUP_DATA Unattend = &pSetupData->USetupData;
     WCHAR Value[MAX_PATH];
-    PWSTR Name;
-    DWORD Length;
 
-    Length = GetModuleFileNameW(NULL, Path, ARRAYSIZE(Path));
-    if (Length == 0 || Length >= ARRAYSIZE(Path) || !(Name = wcsrchr(Path, L'\\')))
-        return;
-    *Name = UNICODE_NULL;
-    if (FAILED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\unattend.inf")))
-        return;
-
-    if (GetPrivateProfileStringW(L"Unattend", L"ComputerName", L"", Value, ARRAYSIZE(Value), Path) &&
-        IsValidSetupComputerName(Value))
+    /* CheckUnattendedSetup read these from the unattend.inf that enabled the unattended setup, which is
+     * not always the one next to this program: a removable or CD drive can carry it */
+    if (*Unattend->UnattendComputerName && IsValidSetupComputerName(Unattend->UnattendComputerName))
     {
+        StringCchCopyW(Value, ARRAYSIZE(Value), Unattend->UnattendComputerName);
         CharUpperW(Value);
         StringCchCopyW(pSetupData->ComputerName, ARRAYSIZE(pSetupData->ComputerName), Value);
     }
 
-    GetPrivateProfileStringW(L"Unattend", L"UserName", L"User", Value, ARRAYSIZE(Value), Path);
+    StringCchCopyW(Value, ARRAYSIZE(Value), *Unattend->UnattendUserName ? Unattend->UnattendUserName : L"User");
     if (IsValidSetupUserName(Value))
         StringCchCopyW(pSetupData->UserName, ARRAYSIZE(pSetupData->UserName), Value);
 
-    GetPrivateProfileStringW(L"Unattend", L"UserPassword", L"",
-                             pSetupData->Password, ARRAYSIZE(pSetupData->Password), Path);
+    StringCchCopyW(pSetupData->Password, ARRAYSIZE(pSetupData->Password), Unattend->UnattendUserPassword);
+    SecureZeroMemory(Unattend->UnattendUserPassword, sizeof(Unattend->UnattendUserPassword));
 
-    pSetupData->TimeZoneIndex = GetPrivateProfileIntW(L"Unattend", L"TimeZoneIndex",
-                                                      pSetupData->TimeZoneIndex, Path);
-    pSetupData->AutoDaylight = !GetPrivateProfileIntW(L"Unattend", L"DisableAutoDaylightTimeSet", 0, Path);
+    if (Unattend->UnattendTimeZoneIndex >= 0)
+        pSetupData->TimeZoneIndex = (DWORD)Unattend->UnattendTimeZoneIndex;
+    pSetupData->AutoDaylight = Unattend->UnattendDisableAutoDaylightTimeSet <= 0;
 }
 
 static BOOL
@@ -1236,34 +1337,48 @@ HotkeyThread(
     return 0;
 }
 
+static DECLSPEC_NORETURN VOID
+SetupLibMissing(
+    _In_ PCWSTR DllName)
+{
+    WCHAR Text[MAX_PATH + 128];
+
+    LoadPrintfW(Text, ARRAYSIZE(Text), IDS_SETUPLIB_MISSING, DllName);
+    SetupMessage(NULL, TD_ERROR_ICON, TDCBF_CLOSE_BUTTON, IDCLOSE, NULL, Text);
+    ExitProcess(ERROR_MOD_NOT_FOUND);
+}
+
 static FARPROC
 WINAPI
 SetupDelayHook(
     unsigned dliNotify,
     PDelayLoadInfo pdli)
 {
-    static CHAR DllPath[MAX_PATH];
-    WCHAR ModulePath[MAX_PATH];
+    WCHAR DllPath[MAX_PATH];
+    HMODULE Module;
     PWCHAR Name;
     DWORD Length;
 
+    ASSERT(pdli != NULL);
+    ASSERT(pdli->szDll != NULL);
+
     if (dliNotify == dliNotePreLoadLibrary && _stricmp(pdli->szDll, "setuplib.dll") == 0)
     {
-        Length = GetModuleFileNameW(NULL, ModulePath, ARRAYSIZE(ModulePath));
-        if (Length && Length < ARRAYSIZE(ModulePath) && (Name = wcsrchr(ModulePath, L'\\')) != NULL)
+        Length = GetModuleFileNameW(NULL, DllPath, ARRAYSIZE(DllPath));
+        if (Length && Length < ARRAYSIZE(DllPath) && (Name = wcsrchr(DllPath, L'\\')) != NULL &&
+            SUCCEEDED(StringCchCopyW(Name, ARRAYSIZE(DllPath) - (Name - DllPath), L"\\system32\\setuplib.dll")))
         {
-            *Name = UNICODE_NULL;
-            if (SUCCEEDED(StringCchPrintfA(DllPath, ARRAYSIZE(DllPath), "%S\\system32\\%s", ModulePath, pdli->szDll)))
-                pdli->szDll = DllPath;
+            Module = LoadLibraryW(DllPath);
+            if (!Module)
+                SetupLibMissing(DllPath);
+            return (FARPROC)Module;
         }
     }
     else if (dliNotify == dliFailLoadLib)
     {
-        WCHAR Text[MAX_PATH + 128];
-
-        LoadPrintfW(Text, ARRAYSIZE(Text), IDS_SETUPLIB_MISSING, pdli->szDll);
-        SetupMessage(NULL, TD_ERROR_ICON, TDCBF_CLOSE_BUTTON, IDCLOSE, NULL, Text);
-        ExitProcess(ERROR_MOD_NOT_FOUND);
+        if (!MultiByteToWideChar(CP_ACP, 0, pdli->szDll, -1, DllPath, ARRAYSIZE(DllPath)))
+            DllPath[0] = UNICODE_NULL;
+        SetupLibMissing(DllPath);
     }
 
     return NULL;
@@ -1330,6 +1445,8 @@ wWinMain(
     HRESULT hrCom;
     ULONG Error;
     ULONG UpgradeResult = ERROR_GEN_FAILURE;
+
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
     SetupData.bUpgradeOnly = (wcsstr(lpszCmdLine, L"/upgrade") != NULL);
     if (IsSetupAlreadyRunning(hInst))

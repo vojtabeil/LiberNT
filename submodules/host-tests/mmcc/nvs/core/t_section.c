@@ -1111,8 +1111,8 @@ SectionUnusedCache(void)
     static MI_FILE_OPS OwnedOps = { .Read = OwnedRead, .Write = OwnedWrite, .Release = OwnedRelease };
     TEST_WORLD World;
     MI_ADDRESS_SPACE A;
-    OWNED_FILE Owned[3];
-    PMI_SEGMENT Segment[3];
+    OWNED_FILE Owned[4];
+    PMI_SEGMENT Segment[4];
     ULONG64 Base;
     NTSTATUS Status;
     ULONG i;
@@ -1124,12 +1124,15 @@ SectionUnusedCache(void)
     SectionUnusedExceededCalls = 0;
     SpaceCreate(&World, 0, &A);
 
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < 4; i++)
     {
         FileCreate(&Owned[i].File, 8 * 4096);
         CHECK(NT_SUCCESS(MiSegmentCreate(&World.System, MiSegmentDataFile, 8 * 4096, MI_PROT_READWRITE, &OwnedOps,
                                          &Owned[i], NULL, 0, &Segment[i])));
     }
+
+    MiSegmentDereference(Segment[3]);
+    CHECK(Owned[3].Released == 1 && World.System.UnusedSegmentCount == 0);
 
     Base = 0;
     CHECK(NT_SUCCESS(Map(&A, Segment[0], &Base, 0, 0, MI_PROT_READWRITE)));
@@ -1155,6 +1158,8 @@ SectionUnusedCache(void)
     MiSegmentDereference(Segment[0]);
     CHECK(World.System.UnusedSegmentCount == 1);
 
+    CHECK(NT_SUCCESS(MiSegmentMakeResident(Segment[1], 0, 0x1000)));
+    CHECK(NT_SUCCESS(MiSegmentMakeResident(Segment[2], 0, 0x1000)));
     MiSegmentDereference(Segment[1]);
     CHECK(World.System.UnusedSegmentCount == 2 && Owned[0].Released == 0 && Owned[1].Released == 0);
     CHECK(SectionUnusedExceededCalls == 0);
@@ -1181,6 +1186,74 @@ SectionUnusedCache(void)
     CHECK(World.System.UnusedSegmentCount == 1);
 
     CHECK(MiSegmentPurgeUnused(&World.System, ~0u) == 1);
+    CHECK(Owned[2].Released == 1 && World.System.UnusedSegmentCount == 0);
+    CHECK(IsListEmpty(&World.System.SegmentList));
+
+    SpaceDestroy(&World, 0, &A);
+    WorldExpectClean(&World, 512);
+    for (i = 0; i < 4; i++)
+        FileDestroy(&Owned[i].File);
+    WorldDestroy(&World);
+}
+
+static
+void
+SectionCloseWhenUnused(void)
+{
+    static MI_FILE_OPS OwnedOps = { .Read = OwnedRead, .Write = OwnedWrite, .Release = OwnedRelease };
+    TEST_WORLD World;
+    MI_ADDRESS_SPACE A;
+    OWNED_FILE Owned[3];
+    PMI_SEGMENT Segment[3];
+    ULONG64 Base;
+    NTSTATUS Status;
+    ULONG i;
+
+    memset(Owned, 0, sizeof(Owned));
+    WorldCreate(&World, 512, 1, 1000);
+    World.System.UnusedSegmentLimit = 8;
+    SpaceCreate(&World, 0, &A);
+
+    for (i = 0; i < 3; i++)
+    {
+        FileCreate(&Owned[i].File, 8 * 4096);
+        CHECK(NT_SUCCESS(MiSegmentCreate(&World.System, MiSegmentDataFile, 8 * 4096, MI_PROT_READWRITE, &OwnedOps,
+                                         &Owned[i], NULL, 0, &Segment[i])));
+        CHECK(!Segment[i]->CloseWhenUnused);
+    }
+
+    Base = 0;
+    CHECK(NT_SUCCESS(Map(&A, Segment[0], &Base, 0, 0, MI_PROT_READWRITE)));
+    CHECK(NT_SUCCESS(UserWrite64(&World, 0, Base + 0x3000, 0xDE1A7ED)));
+    MiSegmentDereference(Segment[0]);
+
+    CHECK(MiSegmentTryReference(Segment[0]));
+    MiSegmentCloseWhenUnused(Segment[0]);
+    CHECK(Segment[0]->CloseWhenUnused);
+    CHECK(!MiSegmentDereferenceAndClose(Segment[0]));
+    CHECK(Owned[0].Released == 0 && Segment[0]->State == MI_SEGMENT_ACTIVE);
+    CHECK(UserRead64(&World, 0, Base + 0x3000, &Status) == 0xDE1A7ED);
+
+    CHECK(NT_SUCCESS(MiUnmapView(&A, Base)));
+    CHECK(Owned[0].Released == 1 && Owned[0].ReadsAfterRelease == 0);
+    CHECK(World.System.UnusedSegmentCount == 0);
+    CHECK(*(ULONG64 *)(Owned[0].File.Data + 0x3000) == 0xDE1A7ED);
+
+    Base = 0;
+    CHECK(NT_SUCCESS(Map(&A, Segment[1], &Base, 0, 0, MI_PROT_READWRITE)));
+    CHECK(UserRead64(&World, 0, Base + 0x2000, &Status) == *(ULONG64 *)(Owned[1].File.Data + 0x2000));
+    MiSegmentDereference(Segment[1]);
+    CHECK(NT_SUCCESS(MiUnmapView(&A, Base)));
+    CHECK(Owned[1].Released == 0 && Segment[1]->State == MI_SEGMENT_UNUSED);
+    CHECK(World.System.UnusedSegmentCount == 1);
+
+    CHECK(MiSegmentTryReference(Segment[1]));
+    MiSegmentCloseWhenUnused(Segment[1]);
+    CHECK(MiSegmentDereferenceAndClose(Segment[1]));
+    CHECK(Owned[1].Released == 1 && World.System.UnusedSegmentCount == 0);
+
+    MiSegmentCloseWhenUnused(Segment[2]);
+    MiSegmentDereference(Segment[2]);
     CHECK(Owned[2].Released == 1 && World.System.UnusedSegmentCount == 0);
     CHECK(IsListEmpty(&World.System.SegmentList));
 
@@ -1280,7 +1353,7 @@ typedef struct _CLUSTER_FILE
 } CLUSTER_FILE;
 
 static NTSTATUS
-ClusterRead(PVOID Context, ULONG64 Offset, const ULONG *Frames, ULONG Count)
+ClusterRead(PVOID Context, ULONG64 Offset, const ULONG *Frames, ULONG Count, PULONG Transferred)
 {
     CLUSTER_FILE *File = Context;
     ULONG i;
@@ -1298,6 +1371,7 @@ ClusterRead(PVOID Context, ULONG64 Offset, const ULONG *Frames, ULONG Count)
         memcpy(Buffer, File->File.Data + Offset + i * PAGE_SIZE, PAGE_SIZE);
         MiArchUnmapFrame(Buffer);
     }
+    *Transferred = Count * PAGE_SIZE;
     return STATUS_SUCCESS;
 }
 
@@ -2092,9 +2166,196 @@ SectionPurgeFlushWriterNoCycle(void)
     WorldDestroy(&World);
 }
 
+static PMI_PTE SectionDirtySlot;
+
+static void
+SectionDirtyDuringPteUpdate(PMI_PTE Slot)
+{
+    if (Slot == SectionDirtySlot)
+    {
+        MI_PTE Pte = __atomic_load_n(Slot, __ATOMIC_SEQ_CST);
+
+        MachineBeforePteUpdate = NULL;
+        __atomic_store_n(Slot, MiArchPteSetDirty(Pte, TRUE), __ATOMIC_SEQ_CST);
+    }
+}
+
+static void
+SectionTrimConcurrentDirty(void)
+{
+    TEST_WORLD World;
+    TEST_FILE File;
+    MI_ADDRESS_SPACE Space;
+    PMI_SEGMENT Segment;
+    PMI_PTE Slot;
+    ULONG64 Base = 0;
+    ULONG Frame;
+    NTSTATUS Status;
+
+    WorldCreate(&World, 256, 1, 1024);
+    FileCreate(&File, PAGE_SIZE);
+    SpaceCreate(&World, 0, &Space);
+    CHECK(NT_SUCCESS(MiSegmentCreate(&World.System, MiSegmentDataFile, PAGE_SIZE, MI_PROT_READWRITE,
+                                     &TestFileOps, &File, NULL, 0, &Segment)));
+    CHECK(NT_SUCCESS(Map(&Space, Segment, &Base, 0, PAGE_SIZE, MI_PROT_READWRITE)));
+    UserRead64(&World, 0, Base, &Status);
+    CHECK(NT_SUCCESS(Status));
+    Slot = MiPtLookup(&Space, Base, NULL);
+    Frame = (ULONG)MiArchPteFrame(MiArchPteRead(Slot));
+    CHECK(!(MI_PFN_FLAGS(&World.PfnArray[Frame]) & MI_PFN_FLAG_MODIFIED));
+    SectionDirtySlot = Slot;
+    MachineBeforePteUpdate = SectionDirtyDuringPteUpdate;
+    CHECK(MiTrimAddressSpace(&Space, 1, TRUE) == 1);
+    CHECK(MachineBeforePteUpdate == NULL);
+    CHECK(MI_PFN_FLAGS(&World.PfnArray[Frame]) & MI_PFN_FLAG_MODIFIED);
+    CHECK(MiWriteModifiedPages(&World.System, 1) == 1);
+    SpaceDestroy(&World, 0, &Space);
+    MiSegmentDereference(Segment);
+    WorldExpectClean(&World, 256);
+    FileDestroy(&File);
+    WorldDestroy(&World);
+}
+
+static
+void
+SectionPrefetchVirtualRange(void)
+{
+    TEST_WORLD World;
+    TEST_FILE File;
+    MI_ADDRESS_SPACE A;
+    PMI_SEGMENT Segment;
+    ULONG64 Base = 0, Second = 0;
+    ULONG64 Low, High;
+    ULONG64 Size = 0x20000;
+    NTSTATUS Status;
+    ULONG Reads;
+    ULONG i;
+
+    WorldCreate(&World, 2048, 1, 100000);
+    FileCreate(&File, 0x100000);
+    SpaceCreate(&World, 0, &A);
+    CHECK(NT_SUCCESS(MiSegmentCreate(&World.System, MiSegmentDataFile, Size, MI_PROT_READONLY, &TestFileOps, &File,
+                                     NULL, 0, &Segment)));
+    CHECK(NT_SUCCESS(Map(&A, Segment, &Base, 0, Size, MI_PROT_READONLY)));
+    CHECK(NT_SUCCESS(Map(&A, Segment, &Second, 0x10000, 0x8000, MI_PROT_READONLY)));
+    CHECK(!MiSegmentIsResident(Segment, 0, 0x1000));
+
+    CHECK(MiPrefetchVirtualRange(&A, Base, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(MiPrefetchVirtualRange(&A, ~0ULL - 0x10, 0x100) == STATUS_INVALID_PARAMETER);
+
+    Reads = File.Reads;
+    CHECK(NT_SUCCESS(MiPrefetchVirtualRange(&A, Base + 0x1800, 0x2000)));
+    CHECK(File.Reads > Reads);
+    CHECK(MiSegmentIsResident(Segment, 0x1000, 0x3000));
+    CHECK(!MiSegmentIsResident(Segment, 0, 0x1000));
+    CHECK(!MiSegmentIsResident(Segment, 0x4000, 0x1000));
+    CHECK(MI_ATOMIC_READ64(&A.ResidentPages) == 0);
+
+    CHECK(NT_SUCCESS(MiPrefetchVirtualRange(&A, Second, 0x8000)));
+    CHECK(MiSegmentIsResident(Segment, 0x10000, 0x8000));
+    CHECK(!MiSegmentIsResident(Segment, 0x18000, 0x1000));
+    CHECK(MI_ATOMIC_READ64(&A.ResidentPages) == 0);
+
+    Low = (Base < Second) ? Base : Second;
+    High = (Base + Size > Second + 0x8000) ? Base + Size : Second + 0x8000;
+    CHECK(NT_SUCCESS(MiPrefetchVirtualRange(&A, Low - 0x10000, High - Low + 0x20000)));
+    CHECK(MiSegmentIsResident(Segment, 0, Size));
+    CHECK(MI_ATOMIC_READ64(&A.ResidentPages) == 0);
+
+    Reads = File.Reads;
+    for (i = 0; i < Size / PAGE_SIZE; i++)
+        UserRead64(&World, 0, Base + (ULONG64)i * PAGE_SIZE, &Status);
+    CHECK(File.Reads == Reads);
+
+    CHECK(NT_SUCCESS(MiUnmapView(&A, Second)));
+    CHECK(NT_SUCCESS(MiUnmapView(&A, Base)));
+    CHECK(NT_SUCCESS(MiPrefetchVirtualRange(&A, Base, Size)));
+    MiSegmentDereference(Segment);
+    SpaceDestroy(&World, 0, &A);
+    WorldExpectClean(&World, 2048);
+    FileDestroy(&File);
+    WorldDestroy(&World);
+}
+
+typedef struct _PREFETCH_FILE
+{
+    TEST_FILE File;
+    ULONG Calls, MaxCount;
+} PREFETCH_FILE;
+
+static NTSTATUS
+PrefetchClusterRead(PVOID Context, ULONG64 Offset, const ULONG *Frames, ULONG Count, PULONG Transferred)
+{
+    PREFETCH_FILE *File = Context;
+    ULONG i;
+
+    File->Calls++;
+    if (Count > File->MaxCount)
+        File->MaxCount = Count;
+    CHECK(Count > 1 && Count <= MI_MAX_FILE_PREFETCH_PAGES);
+    CHECK(Offset + Count * PAGE_SIZE <= File->File.Size);
+    for (i = 0; i < Count; i++)
+    {
+        PVOID Buffer = MiArchMapFrame(Frames[i]);
+        memcpy(Buffer, File->File.Data + Offset + i * PAGE_SIZE, PAGE_SIZE);
+        MiArchUnmapFrame(Buffer);
+    }
+    *Transferred = Count * PAGE_SIZE;
+    return STATUS_SUCCESS;
+}
+
+static
+void
+SectionPrefetchClusters(void)
+{
+    TEST_WORLD World;
+    PREFETCH_FILE File = {0};
+    MI_FILE_OPS Ops = TestFileOps;
+    MI_ADDRESS_SPACE Space;
+    PMI_SEGMENT Segment;
+    ULONG64 Base = 0;
+    ULONG64 Size = 2 * MI_MAX_FILE_PREFETCH_PAGES * PAGE_SIZE;
+    NTSTATUS Status;
+    ULONG Bad = 0;
+    ULONG i;
+
+    WorldCreate(&World, 2048, 1, 100000);
+    FileCreate(&File.File, Size);
+    SpaceCreate(&World, 0, &Space);
+    Ops.ReadPages = PrefetchClusterRead;
+    CHECK(NT_SUCCESS(MiSegmentCreate(&World.System, MiSegmentDataFile, Size, MI_PROT_READONLY, &Ops, &File, NULL, 0,
+                                     &Segment)));
+    CHECK(NT_SUCCESS(Map(&Space, Segment, &Base, 0, 0, MI_PROT_READONLY)));
+
+    CHECK(NT_SUCCESS(MiPrefetchVirtualRange(&Space, Base, Size)));
+    CHECK(File.Calls == 2 && File.MaxCount == MI_MAX_FILE_PREFETCH_PAGES);
+    CHECK(MiSegmentIsResident(Segment, 0, Size));
+    CHECK(MI_ATOMIC_READ64(&Space.ResidentPages) == 0);
+    for (i = 0; i < Size / PAGE_SIZE; i++)
+        Bad += UserRead64(&World, 0, Base + (ULONG64)i * PAGE_SIZE, &Status) !=
+               *(ULONG64 *)(File.File.Data + (ULONG64)i * PAGE_SIZE);
+    CHECK(Bad == 0 && File.Calls == 2);
+
+    CHECK(NT_SUCCESS(MiUnmapView(&Space, Base)));
+    CHECK(MiSegmentPurge(Segment, 0, 0) == TRUE);
+    File.Calls = 0;
+    File.MaxCount = 0;
+    CHECK(NT_SUCCESS(MiSegmentMakeResident(Segment, 0, Size)));
+    CHECK(File.MaxCount == MI_MAX_FILE_IO_PAGES && File.Calls == Size / PAGE_SIZE / MI_MAX_FILE_IO_PAGES);
+
+    MiSegmentDereference(Segment);
+    SpaceDestroy(&World, 0, &Space);
+    WorldExpectClean(&World, 2048);
+    FileDestroy(&File.File);
+    WorldDestroy(&World);
+}
+
 void
 TestSection(void)
 {
+    SectionPrefetchVirtualRange();
+    SectionPrefetchClusters();
+    SectionTrimConcurrentDirty();
     SectionWriterAdmission();
     SectionVadCache();
     SectionConcurrentChurn();
@@ -2112,6 +2373,7 @@ TestSection(void)
     SectionSystemSpaceView();
     SectionViewOutlivesOwner();
     SectionUnusedCache();
+    SectionCloseWhenUnused();
     SectionViewProtection();
     SectionClusterRead();
     SectionPlaceholderView();
@@ -2257,11 +2519,99 @@ ImageRelocatedBacking(void)
     WorldDestroy(&World);
 }
 
+static void
+RecordCfgBinding(PVOID Page, ULONG64 Bitmap, BOOLEAN ExportSuppression)
+{
+    UNREFERENCED_PARAMETER(ExportSuppression);
+    *(PULONG64)Page = Bitmap;
+}
+
+static void
+ImageCfgScp(void)
+{
+    MI_SEGMENT_LAYOUT Layout = { 0, 1, 0, PAGE_SIZE, MI_PROT_READONLY };
+    TEST_WORLD World;
+    TEST_FILE File;
+    MI_ADDRESS_SPACE A, B;
+    PMI_SEGMENT Image;
+    MI_MEMORY_INFORMATION Info;
+    ULONG64 BaseA = 0, BaseB = 0, Size = 0, Bitmap, Address;
+    MI_WORKING_SET_EX_INFORMATION Ws;
+    ULONG Old;
+    NTSTATUS Status;
+
+    WorldCreate(&World, 512, 2, 4096);
+    WorldAttachPageFile(&World, 64);
+    FileCreate(&File, PAGE_SIZE);
+    SpaceCreate(&World, 0, &A);
+    SpaceCreate(&World, 1, &B);
+    MI_RW_ACQUIRE_EXCLUSIVE(&A.Lock);
+    CHECK(NT_SUCCESS(MiCfgCreateBitmapLocked(&A, 0, 0x10000)));
+    Bitmap = A.CfgBitmap->Node.StartingVpn << PAGE_SHIFT;
+    MI_RW_RELEASE_EXCLUSIVE(&A.Lock);
+    CHECK(NT_SUCCESS(MiSegmentCreate(&World.System, MiSegmentImage, PAGE_SIZE, MI_PROT_EXECUTE_READ,
+                                     &TestFileOps, &File, &Layout, 1, &Image)));
+    Image->BuildCfgPage = RecordCfgBinding;
+    Image->CfgInstrumented = TRUE;
+    CHECK(NT_SUCCESS(MiMapView(&A, Image, &BaseA, 0, &Size, MI_PROT_READONLY, MI_MEM_CFG_SCP)));
+    CHECK(Size == 2 * PAGE_SIZE);
+    Address = BaseA + PAGE_SIZE;
+    CHECK(NT_SUCCESS(MiQueryVirtualMemory(&A, Address, &Info)));
+    CHECK(Info.AllocationBase == BaseA && Info.Type == MI_MEM_IMAGE && Info.State == MI_MEM_COMMIT);
+    CHECK(Info.BaseAddress == Address && Info.RegionSize == PAGE_SIZE && Info.Protect == MI_PROT_EXECUTE_READ);
+    CHECK(UserRead64(&World, 0, Address, &Status) == Bitmap && NT_SUCCESS(Status));
+    CHECK(UserWrite64(&World, 0, Address, 0) == STATUS_ACCESS_VIOLATION);
+    Size = PAGE_SIZE;
+    CHECK(MiProtectVirtualMemory(&A, &Address, &Size, MI_PROT_EXECUTE_READWRITE, &Old) == STATUS_SECTION_PROTECTION);
+    CHECK(MiTrimRange(&A, Address, Address + PAGE_SIZE) == 1);
+    MiWriteModifiedPages(&World.System, 512);
+    CHECK(UserRead64(&World, 0, Address, &Status) == Bitmap && NT_SUCCESS(Status));
+    Size = 0;
+    CHECK(NT_SUCCESS(MiMapView(&B, Image, &BaseB, 0, &Size, MI_PROT_READONLY, MI_MEM_CFG_SCP)));
+    CHECK(Size == 2 * PAGE_SIZE);
+    CHECK(UserRead64(&World, 1, BaseB + PAGE_SIZE, &Status) == 0 && NT_SUCCESS(Status));
+    CHECK(UserRead64(&World, 0, Address, &Status) == Bitmap && NT_SUCCESS(Status));
+    CHECK(NT_SUCCESS(MiUnmapView(&B, BaseB)));
+    MI_RW_ACQUIRE_EXCLUSIVE(&B.Lock);
+    CHECK(NT_SUCCESS(MiCfgCreateBitmapLocked(&B, Bitmap, 0x10000)));
+    MI_RW_RELEASE_EXCLUSIVE(&B.Lock);
+    Size = BaseB = 0;
+    CHECK(NT_SUCCESS(MiMapView(&B, Image, &BaseB, 0, &Size, MI_PROT_READONLY, MI_MEM_CFG_SCP)));
+    CHECK(UserRead64(&World, 1, BaseB + PAGE_SIZE, &Status) == Bitmap && NT_SUCCESS(Status));
+    CHECK(NT_SUCCESS(MiQueryWorkingSetEx(&A, Address, &Ws)) && Ws.Valid && Ws.Shared && Ws.ShareCount == 2);
+    CHECK(NT_SUCCESS(MiUnmapView(&A, Address)));
+    CHECK(NT_SUCCESS(MiQueryWorkingSetEx(&B, BaseB + PAGE_SIZE, &Ws)) && Ws.Valid && Ws.Shared && Ws.ShareCount == 1);
+    CHECK(NT_SUCCESS(MiUnmapView(&B, BaseB)));
+    Image->CfgInstrumented = FALSE;
+    B.CfgExportSuppression = TRUE;
+    Size = BaseA = BaseB = 0;
+    CHECK(NT_SUCCESS(MiMapView(&A, Image, &BaseA, 0, &Size, MI_PROT_READONLY, MI_MEM_CFG_SCP)));
+    Size = 0;
+    CHECK(NT_SUCCESS(MiMapView(&B, Image, &BaseB, 0, &Size, MI_PROT_READONLY, MI_MEM_CFG_SCP)));
+    CHECK(UserRead64(&World, 0, BaseA + PAGE_SIZE, &Status) == 0 && NT_SUCCESS(Status));
+    CHECK(UserRead64(&World, 1, BaseB + PAGE_SIZE, &Status) == 0 && NT_SUCCESS(Status));
+    CHECK(NT_SUCCESS(MiQueryWorkingSetEx(&B, BaseB + PAGE_SIZE, &Ws)) && Ws.Valid && Ws.Shared && Ws.ShareCount == 2);
+    CHECK(NT_SUCCESS(MiUnmapView(&A, BaseA)));
+    CHECK(NT_SUCCESS(MiUnmapView(&B, BaseB)));
+    Size = BaseB = 0;
+    CHECK(NT_SUCCESS(MiMapView(&B, Image, &BaseB, 0, &Size, MI_PROT_READONLY, MI_MEM_NO_EXECUTE_IMAGE)));
+    CHECK(Size == PAGE_SIZE);
+    CHECK(NT_SUCCESS(MiQueryVirtualMemory(&B, BaseB + PAGE_SIZE, &Info)) && Info.State == MI_MEM_FREE);
+    CHECK(NT_SUCCESS(MiUnmapView(&B, BaseB)));
+    MiSegmentDereference(Image);
+    SpaceDestroy(&World, 0, &A);
+    SpaceDestroy(&World, 1, &B);
+    WorldExpectClean(&World, 512);
+    FileDestroy(&File);
+    WorldDestroy(&World);
+}
+
 void
 TestImage(void)
 {
     ImageRelocationRollback();
     ImageRelocatedBacking();
+    ImageCfgScp();
 
     static MI_SEGMENT_LAYOUT Layout[] =
     {

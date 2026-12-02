@@ -509,7 +509,7 @@ static LSTATUS enum_class_property_keys( HKEY hkey, DEVPROPKEY *buffer, ULONG *s
         else buffer[count - 1] = *desc->key;
     }
 
-    if (!open_key( hkey, L"Properties", KEY_ENUMERATE_SUB_KEYS, TRUE, &props_key ))
+    if (!open_key( hkey, L"Properties", KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS, TRUE, &props_key ))
     {
         WCHAR name[MAX_PATH];
         for (ULONG i = 0, len = ARRAY_SIZE(name); !RegEnumValueW( props_key, i, name, &len, 0, NULL, NULL, NULL ); i++, len = ARRAY_SIZE(name))
@@ -524,6 +524,27 @@ static LSTATUS enum_class_property_keys( HKEY hkey, DEVPROPKEY *buffer, ULONG *s
             if (capacity < ++count || !buffer) err = ERROR_MORE_DATA;
             else buffer[count - 1] = key;
         }
+        for (ULONG i = 0, len = ARRAY_SIZE(name); !RegEnumKeyExW( props_key, i, name, &len, NULL, NULL, NULL, NULL ); i++, len = ARRAY_SIZE(name))
+        {
+            WCHAR pid_name[16];
+            HKEY fmtid_key;
+            DEVPROPKEY key;
+
+            if (guid_from_string( name, &key.fmtid )) continue;
+            if (open_key( props_key, name, KEY_ENUMERATE_SUB_KEYS, TRUE, &fmtid_key )) continue;
+            for (ULONG k = 0, pid_len = ARRAY_SIZE(pid_name); !RegEnumKeyExW( fmtid_key, k, pid_name, &pid_len, NULL, NULL, NULL, NULL ); k++, pid_len = ARRAY_SIZE(pid_name))
+            {
+                UINT j;
+
+                if (swscanf( pid_name, L"%04X", &key.pid ) != 1) continue;
+                for (j = 0; j < ARRAY_SIZE(class_properties); j++)
+                    if (!memcmp( class_properties[j].key, &key, sizeof(key) )) break;
+                if (j < ARRAY_SIZE(class_properties)) continue;
+                if (capacity < ++count || !buffer) err = ERROR_MORE_DATA;
+                else buffer[count - 1] = key;
+            }
+            RegCloseKey( fmtid_key );
+        }
         RegCloseKey( props_key );
     }
 #else
@@ -537,7 +558,7 @@ static LSTATUS enum_class_property_keys( HKEY hkey, DEVPROPKEY *buffer, ULONG *s
         }
     }
 
-    if (!open_key( hkey, L"Properties", KEY_ENUMERATE_SUB_KEYS, TRUE, &props_key ))
+    if (!open_key( hkey, L"Properties", KEY_QUERY_VALUE, TRUE, &props_key ))
     {
         WCHAR name[MAX_PATH];
         for (ULONG i = 0, len = ARRAY_SIZE(name); !RegEnumValueW( props_key, i, name, &len, 0, NULL, NULL, NULL ); i++, len = ARRAY_SIZE(name))
@@ -610,14 +631,16 @@ static LSTATUS enum_class_device_interfaces( HKEY root, struct device_interface 
     {
         WCHAR *tmp, instance[MAX_PATH], path[MAX_PATH];
 
-        if ((err = open_key( root, iface->name, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, TRUE, &iface_key ))) continue;
+        if (iface->name[0] != '#') continue;
+        if (open_key( root, iface->name, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, TRUE, &iface_key )) continue;
 
-        if (!(err = query_value( iface_key, L"DeviceInstance", instance, ARRAY_SIZE(instance) )) &&
+        if (!query_value( iface_key, L"DeviceInstance", instance, ARRAY_SIZE(instance) ) &&
             (!instance_id || !wcsicmp( instance_id, instance )))
         {
             for (tmp = wcschr( instance, '\\' ); tmp; tmp = wcschr( tmp, '\\' )) *tmp = '#';
             for (UINT j = 0; !err && !(err = RegEnumKeyW( iface_key, j, iface->refstr, ARRAY_SIZE(iface->refstr) )); j++)
             {
+                if (iface->refstr[0] != '#') continue;
 #ifdef __REACTOS__
                 ULONG len = (iface->refstr[0] == '#' && iface->refstr[1]) ?
                     swprintf( path, ARRAY_SIZE(path), L"\\\\?\\%s#%s\\%s", instance, iface->class, iface->refstr + 1 ) :
@@ -649,9 +672,9 @@ LSTATUS enum_device_interfaces_filtered( BOOL all, const GUID *class_guid, const
 
     for (UINT i = 0; !err && !(err = RegEnumKeyW( root, i, iface.class, ARRAY_SIZE(iface.class) )); i++)
     {
-        if ((err = guid_from_string( iface.class, &iface.class_guid ))) continue;
+        if (guid_from_string( iface.class, &iface.class_guid )) continue;
         if (class_guid && !IsEqualGUID( class_guid, &iface.class_guid )) continue;
-        if ((err = open_key( root, iface.class, KEY_ENUMERATE_SUB_KEYS, TRUE, &class_key ))) continue;
+        if (open_key( root, iface.class, KEY_ENUMERATE_SUB_KEYS, TRUE, &class_key )) continue;
         err = enum_class_device_interfaces( class_key, &iface, (DEVINSTID_W)instance_id, all, callback, context );
         RegCloseKey( class_key );
     }
@@ -671,8 +694,8 @@ LSTATUS enum_device_interfaces( BOOL all, enum_objects_cb callback, void *contex
 
     for (UINT i = 0; !err && !(err = RegEnumKeyW( root, i, iface.class, ARRAY_SIZE(iface.class) )); i++)
     {
-        if ((err = guid_from_string( iface.class, &iface.class_guid ))) continue;
-        if ((err = open_key( root, iface.class, KEY_ENUMERATE_SUB_KEYS, TRUE, &class_key ))) continue;
+        if (guid_from_string( iface.class, &iface.class_guid )) continue;
+        if (open_key( root, iface.class, KEY_ENUMERATE_SUB_KEYS, TRUE, &class_key )) continue;
         err = enum_class_device_interfaces( class_key, &iface, NULL, all, callback, context );
         RegCloseKey( class_key );
     }
@@ -1256,9 +1279,31 @@ static LSTATUS query_driver_property( HKEY hkey, const struct property_desc *des
 }
 #endif
 
+#ifdef __REACTOS__
+/* Windows keeps no class name in an instance key: it is the Class value of the class key ClassGUID names */
+static LSTATUS query_device_class_name( HKEY hkey, struct property *prop )
+{
+    WCHAR guid[40], path[ARRAY_SIZE(L"System\\CurrentControlSet\\Control\\Class\\") + ARRAY_SIZE(guid)];
+    DWORD size = sizeof(guid), type;
+    LSTATUS err;
+    HKEY class_key;
+
+    if (RegQueryValueExW( hkey, L"ClassGUID", NULL, &type, (BYTE *)guid, &size ) || type != REG_SZ || size < 2 * sizeof(WCHAR))
+        return ERROR_NOT_FOUND;
+    guid[min( size / sizeof(WCHAR), ARRAY_SIZE(guid) - 1 )] = 0;
+    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Control\\Class\\%s", guid );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &class_key )) return ERROR_NOT_FOUND;
+    err = query_named_property( class_key, L"Class", DEVPROP_TYPE_STRING, prop );
+    RegCloseKey( class_key );
+    return err;
+}
+#endif
+
 static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
 {
 #ifdef __REACTOS__
+    if (!memcmp( &DEVPKEY_Device_Class, &prop->key, sizeof(prop->key) ))
+        return query_device_class_name( hkey, prop );
     if (!memcmp( &DEVPKEY_Device_Parent, &prop->key, sizeof(prop->key) ))
         return query_device_parent( dev, prop );
     if (!memcmp( &DEVPKEY_Device_Children, &prop->key, sizeof(prop->key) ) ||
@@ -1494,6 +1539,9 @@ static LSTATUS enum_device_instances( HKEY root, struct device *dev, const DEVPR
         {
             WCHAR path[MAX_PATH];
             len = swprintf( path, ARRAY_SIZE(path), L"%s\\%s\\%s", dev->enumerator, dev->device, dev->instance );
+#ifdef __REACTOS__
+            if (all || CfgmgrIsDevicePresent( path ))
+#endif
             err = callback( hkey, dev, path, len + 1, context );
         }
         RegCloseKey( hkey );
@@ -1758,8 +1806,14 @@ CONFIGRET WINAPI CM_Enumerate_Classes_Ex( ULONG index, GUID *class, ULONG flags,
     else root = cache_root_key( HKEY_LOCAL_MACHINE, device_classesW, NULL );
     if (root == (HKEY)-1) return CR_NO_SUCH_REGISTRY_KEY;
 
-    if ((err = RegEnumKeyW( root, index, buffer, ARRAY_SIZE(buffer) ))) return map_error( err );
-    return map_error( guid_from_string( buffer, class ) );
+    for (ULONG i = 0, found = 0; ; i++)
+    {
+        err = RegEnumKeyW( root, i, buffer, ARRAY_SIZE(buffer) );
+        if (err == ERROR_MORE_DATA) continue;
+        if (err) return map_error( err );
+        if (guid_from_string( buffer, class )) continue;
+        if (found++ == index) return CR_SUCCESS;
+    }
 }
 
 /***********************************************************************
@@ -2379,7 +2433,6 @@ CONFIGRET WINAPI CM_Get_Device_ID_List_Size_ExW( ULONG *len, const WCHAR *filter
 
     if (!len) return CR_INVALID_POINTER;
     if (flags & ~CM_GETIDLIST_FILTER_BITS) return CR_INVALID_FLAG;
-    if (flags & CM_GETIDLIST_DONOTGENERATE) FIXME( "CM_GETIDLIST_DONOTGENERATE not implemented!\n" );
 
     *len = 0;
     if (flags & CM_GETIDLIST_FILTER_CLASS && filter && guid_from_string( filter, &guid )) return CR_INVALID_DATA;
@@ -2454,7 +2507,6 @@ CONFIGRET WINAPI CM_Get_Device_ID_List_ExW( const WCHAR *filter, WCHAR *buffer, 
     if (!buffer) return CR_INVALID_POINTER;
     if (!len) return buffer ? CR_INVALID_POINTER : CR_BUFFER_SMALL;
     if (flags & ~CM_GETIDLIST_FILTER_BITS) return CR_INVALID_FLAG;
-    if (flags & CM_GETIDLIST_DONOTGENERATE) FIXME( "CM_GETIDLIST_DONOTGENERATE not implemented!\n" );
 
     *buffer = 0;
     if (flags & CM_GETIDLIST_FILTER_CLASS && filter && guid_from_string( filter, &guid )) return CR_INVALID_DATA;
@@ -2753,7 +2805,12 @@ CONFIGRET WINAPI CM_Open_DevNode_Key_Ex( DEVINST node, REGSAM access, ULONG prof
         WCHAR driver[MAX_PATH];
         DWORD len = sizeof(driver);
 
+#ifdef __REACTOS__
+        /* The driver value is read whatever access the caller asks for on the software key */
+        if ((err = open_device_key( HKEY_LOCAL_MACHINE, &dev, KEY_QUERY_VALUE, open, &dev_key ))) return map_error( err );
+#else
         if ((err = open_device_key( HKEY_LOCAL_MACHINE, &dev, access, open, &dev_key ))) return map_error( err );
+#endif
         if (RegQueryValueExW( dev_key, L"Driver", NULL, NULL, (BYTE *)driver, &len )) err = ERROR_NOT_FOUND;
         RegCloseKey( dev_key );
 

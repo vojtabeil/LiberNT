@@ -177,7 +177,7 @@
 @ stdcall CopySid(long ptr ptr) kernelbase.CopySid
 # #@ stub CouldMultiUserAppsBehaviorBePossibleForPackage
 #@ stdcall CreateActCtxW(ptr)
-# #@ stub CreateAppContainerToken
+@ stdcall CreateAppContainerToken(ptr ptr ptr) kernelbase.CreateAppContainerToken
 @ stdcall CreateBoundaryDescriptorW(wstr long) kernelbase.CreateBoundaryDescriptorW
 @ stdcall CreateConsoleScreenBuffer(long long ptr long ptr) kernelbase.CreateConsoleScreenBuffer
 #@ stdcall CreateDirectoryA(str ptr)
@@ -424,7 +424,7 @@
 # #@ stub GetAppModelVersion
 # #@ stub GetApplicationRecoveryCallback
 #@ stdcall GetApplicationRestartSettings(long ptr ptr ptr)
-# #@ stub GetApplicationUserModelId
+@ stdcall GetApplicationUserModelId(ptr ptr ptr) kernelbase.GetApplicationUserModelId
 @ stdcall GetApplicationUserModelIdFromToken(ptr ptr ptr) kernelbase.GetApplicationUserModelIdFromToken
 # #@ stub GetAppliedGPOListInternalA
 # #@ stub GetAppliedGPOListInternalW
@@ -801,7 +801,7 @@
 #@ stdcall GetWriteWatch(long ptr long ptr ptr ptr)
 #@ stdcall GetWsChanges(long ptr long)
 #@ stdcall GetWsChangesEx(long ptr ptr)
-@ stdcall -arch=i386,x86_64,arm64ec GetXStateFeaturesMask(ptr ptr) kernelbase.GetXStateFeaturesMask
+@ stdcall -arch=i386,x86_64,arm64,arm64ec GetXStateFeaturesMask(ptr ptr) kernelbase.GetXStateFeaturesMask
 #@ stdcall GlobalAlloc(long long)
 #@ stdcall GlobalFree(long)
 #@ stdcall GlobalMemoryStatusEx(ptr)
@@ -978,7 +978,7 @@
 #@ stdcall LocalReAlloc(long long long)
 #@ stdcall LocalUnlock(long)
 @ stdcall LocaleNameToLCID(wstr long) kernelbase.LocaleNameToLCID
-@ stdcall -arch=i386,x86_64,arm64ec LocateXStateFeature(ptr long ptr) kernelbase.LocateXStateFeature
+@ stdcall -arch=i386,x86_64,arm64,arm64ec LocateXStateFeature(ptr long ptr) kernelbase.LocateXStateFeature
 #@ stdcall LockFile(long long long long long)
 #@ stdcall LockFileEx(long long long long long ptr)
 #@ stdcall LockResource(long)
@@ -1506,7 +1506,8 @@
 @ stdcall SetProcessPreferredUILanguages(long ptr ptr) kernelbase.SetProcessPreferredUILanguages
 #@ stdcall SetProcessPriorityBoost(long long)
 @ stdcall SetProcessShutdownParameters(long long) kernelbase.SetProcessShutdownParameters
-@ stdcall SetProcessValidCallTargets(long ptr long long ptr) kernelbase.SetProcessValidCallTargets
+@ stdcall SetProcessValidCallTargets(ptr ptr ptr long ptr) kernelbase.SetProcessValidCallTargets
+@ stdcall -arch=x86_64 SetProcessValidCallTargetsForMappedView(ptr ptr ptr long ptr ptr int64) kernelbase.SetProcessValidCallTargetsForMappedView
 #@ stdcall SetProcessWorkingSetSizeEx(long long long long)
 # #@ stub SetProtectedPolicy
 # #@ stub SetRoamingLastObservedChangeTime
@@ -1552,7 +1553,7 @@
 @ stdcall SetUserGeoName(wstr) kernelbase.SetUserGeoName
 #@ stdcall SetWaitableTimer(long ptr long ptr ptr long)
 @ stdcall SetWaitableTimerEx(long ptr long ptr ptr ptr long) kernelbase.SetWaitableTimerEx
-@ stdcall -arch=i386,x86_64,arm64ec SetXStateFeaturesMask(ptr int64) kernelbase.SetXStateFeaturesMask
+@ stdcall -arch=i386,x86_64,arm64,arm64ec SetXStateFeaturesMask(ptr int64) kernelbase.SetXStateFeaturesMask
 #@ stdcall SetupComm(long long long)
 # #@ stub SharedLocalIsEnabled
 #@ stdcall SignalObjectAndWait(long long long long)

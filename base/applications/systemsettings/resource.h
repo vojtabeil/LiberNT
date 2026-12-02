@@ -7,6 +7,8 @@
 
 #pragma once
 
+#define IDI_SYSTEMSETTINGS             1
+
 #define IDS_APP_TITLE                  100
 #define IDS_FIND_SETTING               101
 #define IDS_BACK                       102
@@ -424,6 +426,18 @@
 #define IDS_PASSWORD_INCORRECT         903
 #define IDS_CREATE_PASSWORD            904
 #define IDS_PASSWORD_HINT_CONTAINS     905
+#define IDS_MULTIPLE_DISPLAYS          910
+#define IDS_MULTIPLE_DISPLAYS_DESC     911
+#define IDS_EXTEND_DISPLAYS            912
+#define IDS_SHOW_ONLY_ON               913
+#define IDS_IDENTIFY                   914
+#define IDS_IDENTIFY_DESC              915
+#define IDS_IDENTIFY_BUTTON            916
+#define IDS_DISPLAY_POSITION           917
+#define IDS_DISPLAY_POSITION_DESC      918
+#define IDS_RIGHT_OF_MAIN              919
+#define IDS_BELOW_MAIN                 920
+#define IDS_RESTART_DISPLAYS           921
 #define IDS_SIGNIN_EXTRA               511
 #define IDS_REQUIRE_SIGNIN             512
 #define IDS_REQUIRE_SIGNIN_DESC        513
@@ -509,6 +523,8 @@
 #define IDS_CLEAR_RECENT               593
 #define IDS_CLEAR_RECENT_DESC          594
 #define IDS_CLEAR                      595
+#define IDS_TRACK_PROGS                596
+#define IDS_TRACK_PROGS_DESC           597
 #define IDS_BUILD_LAB                  601
 #define IDS_SYSTEM_SOUNDS              606
 #define IDS_UNKNOWN_APP                607
@@ -764,3 +780,21 @@
 #define IDS_UPDATE_OPTIONS             857
 #define IDS_UPDATE_AUTOMATIC           858
 #define IDS_UPDATE_AUTOMATIC_DESC      859
+#define IDS_PAGE_REMOTE_DESKTOP        860
+#define IDS_REMOTE_DESKTOP_DESC        861
+#define IDS_REMOTE_DESKTOP_TOGGLE_DESC 862
+#define IDS_REMOTE_DESKTOP_CONFIRM     863
+#define IDS_REMOTE_DESKTOP_CONFIRM_TEXT 864
+#define IDS_REMOTE_DESKTOP_CONFIRM_ACTION 865
+#define IDS_REMOTE_DESKTOP_PC_NAME     867
+#define IDS_REMOTE_DESKTOP_PC_NAME_DESC 868
+#define IDS_REMOTE_DESKTOP_PORT        869
+#define IDS_REMOTE_DESKTOP_OPENH264    870
+#define IDS_REMOTE_DESKTOP_OPENH264_DESC 871
+#define IDS_REMOTE_DESKTOP_OPENH264_CONFIRM 872
+#define IDS_REMOTE_DESKTOP_OPENH264_CONFIRM_TEXT 873
+#define IDS_REMOTE_DESKTOP_OPENH264_CONFIRM_ACTION 874
+#define IDS_REMOTE_DESKTOP_OPENH264_LICENSE 875
+#define IDS_REMOTE_DESKTOP_OPENH264_LICENSE_DESC 876
+
+#define IDR_OPENH264_LICENSE           2001

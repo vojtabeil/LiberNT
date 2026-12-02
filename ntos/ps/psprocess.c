@@ -46,6 +46,7 @@ typedef struct _PSP_CREATE_OPERANDS
 {
     PEPROCESS Parent;
     PVOID Section;
+    ULONGLONG MitigationOptions;
     PVOID DebugObject;
     PVOID ExceptionPort;
 } PSP_CREATE_OPERANDS, *PPSP_CREATE_OPERANDS;
@@ -136,12 +137,14 @@ PspAllocateProcess(
     _In_opt_ PVOID Section,
     _In_opt_ PACCESS_TOKEN Token,
     _In_ ULONG Flags,
+    _In_ ULONGLONG MitigationOptions,
     _Outptr_ PEPROCESS *NewProcess)
 {
     ULONG_PTR DirectoryTableBase[2] = { 0, 0 };
     POBJECT_NAME_INFORMATION AuditName = NULL;
     PEPROCESS Clone = NULL;
     ULONG AddressSpaceFlags = 0;
+    KI_PROCESSOR_SET Affinity;
     PEPROCESS Process;
     NTSTATUS Status;
     UCHAR Quantum;
@@ -156,13 +159,14 @@ PspAllocateProcess(
                             ObjectAttributes,
                             PreviousMode,
                             NULL,
-                            sizeof(EPROCESS),
+                            sizeof(EPROCESS) + KI_PROCESS_AFFINITY_EXTENSION,
                             0,
                             0,
                             (PVOID*)&Process);
     if (!NT_SUCCESS(Status)) return Status;
 
-    RtlZeroMemory(Process, sizeof(EPROCESS));
+    RtlZeroMemory(Process, sizeof(EPROCESS) + KI_PROCESS_AFFINITY_EXTENSION);
+    KiAttachProcessAffinity(&Process->Pcb, (PKI_PROCESS_AFFINITY)(Process + 1));
 
     InitializeListHead(&Process->ThreadListHead);
     InitializeListHead(&Process->JobLinks);
@@ -239,10 +243,14 @@ PspAllocateProcess(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    if (Parent != NULL)
+        KiAndProcessorSets(Affinity, KiProcessAffinity(&Parent->Pcb), KeActiveProcessors.Bitmap);
+    else
+        KiCopyProcessorSet(Affinity, KeActiveProcessors.Bitmap);
+
     KeInitializeProcess(&Process->Pcb,
                         PspPriorityTable[Process->PriorityClass],
-                        (Parent != NULL ? Parent->Pcb.Affinity : (KAFFINITY)-1) &
-                            KeActiveProcessors,
+                        Affinity,
                         DirectoryTableBase,
                         (BOOLEAN)((Process->DefaultHardErrorProcessing &
                                    SEM_NOALIGNMENTFAULTEXCEPT) != 0));
@@ -270,6 +278,15 @@ PspAllocateProcess(
         Clone = Parent;
     }
 
+    if (Section != NULL)
+    {
+        Status = MmCreateProcessCfgBitmap(Process, Section, MitigationOptions);
+        if (!NT_SUCCESS(Status))
+        {
+            ObDereferenceObject(Process);
+            return Status;
+        }
+    }
     Status = MmInitializeProcessAddressSpace(Process,
                                              Clone,
                                              Section,
@@ -283,6 +300,11 @@ PspAllocateProcess(
 
     Process->SeAuditProcessCreationInfo.ImageFileName = AuditName;
     Process->HasAddressSpace = TRUE;
+#ifdef _M_AMD64
+    if (Clone != NULL)
+        PspStoreMitigationPolicy(Process, PSP_CONTROL_FLOW_GUARD_POLICY,
+                                 PsGetProcessMitigationPolicyFlags(Clone, PSP_CONTROL_FLOW_GUARD_POLICY));
+#endif
 
     /* Every process with an image of its own gets the native DLL its threads start in */
     if (Section != NULL)
@@ -770,6 +792,7 @@ PspCreateProcessFromOperands(
                                 Operands->Section,
                                 NULL,
                                 Flags,
+                                Operands->MitigationOptions,
                                 &Process);
     if (!NT_SUCCESS(Status))
     {
@@ -922,7 +945,8 @@ PspCreateImageProcess(
     _In_ PVOID Section,
     _In_opt_ HANDLE DebugPort,
     _In_opt_ const HANDLE *HandleList,
-    _In_ SIZE_T HandleCount)
+    _In_ SIZE_T HandleCount,
+    _In_ ULONGLONG MitigationOptions)
 {
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     PSP_CREATE_OPERANDS Operands;
@@ -943,6 +967,7 @@ PspCreateImageProcess(
 
     ObReferenceObject(Section);
     Operands.Section = Section;
+    Operands.MitigationOptions = MitigationOptions;
 
     return PspCreateProcessFromOperands(ProcessHandle,
                                         DesiredAccess,
@@ -1121,6 +1146,31 @@ NtCreateProcess(
                              0);
 }
 
+static
+NTSTATUS
+NTAPI
+PspLookupProcessToOpen(
+    _In_ PCLIENT_ID ClientId,
+    _Out_ PVOID *Object)
+{
+    PEPROCESS Process;
+    PETHREAD Thread;
+    NTSTATUS Status;
+
+    if (ClientId->UniqueThread != NULL)
+    {
+        Status = PsLookupProcessThreadByCid(ClientId, &Process, &Thread);
+        if (NT_SUCCESS(Status)) ObDereferenceObject(Thread);
+    }
+    else
+    {
+        Status = PsLookupProcessByProcessId(ClientId->UniqueProcess, &Process);
+    }
+
+    if (NT_SUCCESS(Status)) *Object = Process;
+    return Status;
+}
+
 /*
  * Opens a process by identifier or by name, never by both. A thread
  * identifier may be given with the process it belongs to, and the two have
@@ -1134,131 +1184,13 @@ NtOpenProcess(
     _In_ POBJECT_ATTRIBUTES ObjectAttributes,
     _In_opt_ PCLIENT_ID ClientId)
 {
-    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
-    CLIENT_ID SafeCid = { NULL, NULL };
-    BOOLEAN HasCid = FALSE;
-    BOOLEAN HasName = FALSE;
-    PUNICODE_STRING ObjectName;
-    ULONG Attributes = 0;
-    ACCESS_STATE AccessState;
-    AUX_ACCESS_DATA AuxData;
-    PEPROCESS Process;
-    PETHREAD Thread;
-    HANDLE Handle;
-    NTSTATUS Status;
-
     PAGED_CODE();
 
-    if (PreviousMode != KernelMode)
-    {
-        _SEH2_TRY
-        {
-            ProbeForWriteHandle(ProcessHandle);
-            if (ClientId != NULL)
-            {
-                ProbeForRead(ClientId, sizeof(CLIENT_ID), sizeof(ULONG));
-                SafeCid = *ClientId;
-                HasCid = TRUE;
-            }
-
-            /* The attributes are not optional: a NULL pointer faults like any other bad one */
-            ProbeForRead(ObjectAttributes, sizeof(OBJECT_ATTRIBUTES), sizeof(ULONG));
-            ObjectName = ObjectAttributes->ObjectName;
-            Attributes = ObjectAttributes->Attributes;
-            if (ObjectName != NULL)
-            {
-                ProbeForRead(ObjectName, sizeof(UNICODE_STRING), sizeof(ULONG));
-                HasName = (ObjectName->Length != 0);
-            }
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            _SEH2_YIELD(return _SEH2_GetExceptionCode());
-        }
-        _SEH2_END;
-    }
-    else
-    {
-        if (ClientId != NULL)
-        {
-            SafeCid = *ClientId;
-            HasCid = TRUE;
-        }
-
-        HasName = (ObjectAttributes != NULL &&
-                   ObjectAttributes->ObjectName != NULL &&
-                   ObjectAttributes->ObjectName->Length != 0);
-        if (ObjectAttributes != NULL) Attributes = ObjectAttributes->Attributes;
-    }
-
-    if (HasCid == HasName) return STATUS_INVALID_PARAMETER_MIX;
-
-    Status = PspCreateOpenAccessState(&AccessState,
-                                      &AuxData,
-                                      DesiredAccess,
-                                      PsProcessType,
-                                      PROCESS_ALL_ACCESS,
-                                      PreviousMode);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    if (HasCid)
-    {
-        if (SafeCid.UniqueThread != NULL)
-        {
-            Status = PsLookupProcessThreadByCid(&SafeCid, &Process, &Thread);
-            if (NT_SUCCESS(Status)) ObDereferenceObject(Thread);
-        }
-        else
-        {
-            Status = PsLookupProcessByProcessId(SafeCid.UniqueProcess, &Process);
-        }
-
-        if (!NT_SUCCESS(Status))
-        {
-            SeDeleteAccessState(&AccessState);
-            return Status;
-        }
-
-        Status = ObOpenObjectByPointer(Process,
-                                       Attributes,
-                                       &AccessState,
-                                       0,
-                                       PsProcessType,
-                                       PreviousMode,
-                                       &Handle);
-        ObDereferenceObject(Process);
-    }
-    else
-    {
-        Status = ObOpenObjectByName(ObjectAttributes,
-                                    PsProcessType,
-                                    PreviousMode,
-                                    &AccessState,
-                                    0,
-                                    NULL,
-                                    &Handle);
-    }
-
-    SeDeleteAccessState(&AccessState);
-
-    if (!NT_SUCCESS(Status)) return Status;
-
-    if (PreviousMode != KernelMode)
-    {
-        _SEH2_TRY
-        {
-            *ProcessHandle = Handle;
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            Status = _SEH2_GetExceptionCode();
-        }
-        _SEH2_END;
-    }
-    else
-    {
-        *ProcessHandle = Handle;
-    }
-
-    return Status;
+    return PspOpenObjectByIdOrName(ProcessHandle,
+                                   DesiredAccess,
+                                   ObjectAttributes,
+                                   ClientId,
+                                   PsProcessType,
+                                   PROCESS_ALL_ACCESS,
+                                   PspLookupProcessToOpen);
 }

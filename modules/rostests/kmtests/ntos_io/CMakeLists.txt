@@ -32,6 +32,36 @@ target_compile_definitions(iodeviceobject_drv PRIVATE KMT_STANDALONE_DRIVER)
 add_rostests_file(TARGET iodeviceobject_drv)
 
 #
+# IoI8042StartInformation
+#
+list(APPEND IOI8042STARTINFORMATION_DRV_SOURCE
+    ../kmtest_drv/kmtest_standalone.c
+    ${REACTOS_SOURCE_DIR}/drivers/input/i8042prt/hook_core.c
+    IoI8042StartInformation_drv.c)
+
+add_library(ioi8042startinformation_drv MODULE ${IOI8042STARTINFORMATION_DRV_SOURCE})
+set_module_type(ioi8042startinformation_drv kernelmodedriver)
+target_include_directories(ioi8042startinformation_drv PRIVATE ${REACTOS_SOURCE_DIR}/drivers/input/i8042prt)
+target_link_libraries(ioi8042startinformation_drv kmtest_printf ${PSEH_LIB})
+add_importlibs(ioi8042startinformation_drv ntoskrnl hal)
+target_compile_definitions(ioi8042startinformation_drv PRIVATE KMT_STANDALONE_DRIVER)
+add_rostests_file(TARGET ioi8042startinformation_drv)
+
+#
+# IoIs32bitProcess
+#
+list(APPEND IOIS32BITPROCESS_DRV_SOURCE
+    ../kmtest_drv/kmtest_standalone.c
+    IoIs32bitProcess_drv.c)
+
+add_library(iois32bitprocess_drv MODULE ${IOIS32BITPROCESS_DRV_SOURCE})
+set_module_type(iois32bitprocess_drv kernelmodedriver)
+target_link_libraries(iois32bitprocess_drv kmtest_printf ${PSEH_LIB})
+add_importlibs(iois32bitprocess_drv ntoskrnl hal)
+target_compile_definitions(iois32bitprocess_drv PRIVATE KMT_STANDALONE_DRIVER)
+add_rostests_file(TARGET iois32bitprocess_drv)
+
+#
 # IoAddDeviceUnload
 #
 add_library(ioadddeviceunload_drv MODULE IoAddDeviceUnload_drv.c)
@@ -54,6 +84,22 @@ add_library(ioremovechild_drv MODULE IoRemoveChild_drv.c)
 set_module_type(ioremovechild_drv kernelmodedriver)
 add_importlibs(ioremovechild_drv ntoskrnl hal)
 add_rostests_file(TARGET ioremovechild_drv)
+
+#
+# IoRemoveUnload
+#
+add_library(ioremoveunload_drv MODULE IoRemoveUnload_drv.c)
+set_module_type(ioremoveunload_drv kernelmodedriver)
+add_importlibs(ioremoveunload_drv ntoskrnl hal)
+add_rostests_file(TARGET ioremoveunload_drv)
+
+#
+# IoSwDeviceInUse
+#
+add_library(ioswdeviceinuse_drv MODULE IoSwDeviceInUse_drv.c)
+set_module_type(ioswdeviceinuse_drv kernelmodedriver)
+add_importlibs(ioswdeviceinuse_drv ntoskrnl hal)
+add_rostests_file(TARGET ioswdeviceinuse_drv)
 
 #
 # IoHelper

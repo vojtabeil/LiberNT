@@ -442,6 +442,39 @@ CmpInitializeHive(
 
 NTSTATUS
 NTAPI
+CmpInitializeScratchHive(
+    _Out_ PCMHIVE *CmHive)
+{
+    PCMHIVE Hive;
+    NTSTATUS Status;
+
+    Status = CmpInitializeHive(&Hive,
+                               HINIT_CREATE,
+                               HIVE_VOLATILE,
+                               HFILE_TYPE_PRIMARY,
+                               NULL,
+                               NULL,
+                               NULL,
+                               NULL,
+                               NULL,
+                               NULL,
+                               0);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    /* Off the list while still volatile: once it is written it looks like a hive the flushers write, and its owner destroys it without asking them */
+    ExAcquirePushLockExclusive(&CmpHiveListHeadLock);
+    ASSERT(Hive->Hive.HiveFlags & HIVE_VOLATILE);
+    ASSERT(Hive->ReferenceCount == 1);
+    RemoveEntryList(&Hive->HiveList);
+    InitializeListHead(&Hive->HiveList);
+    ExReleasePushLockExclusive(&CmpHiveListHeadLock);
+
+    *CmHive = Hive;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
 CmpDestroyHive(
     _In_ PCMHIVE CmHive)
 {
@@ -709,7 +742,12 @@ CmpFlushHiveToDisk(
 
     if (CmpNoWrite) return STATUS_SUCCESS;
     if (Hive->Hive.HiveFlags & HIVE_VOLATILE) return STATUS_SUCCESS;
+    /* The boot hive gets its files only when the registry is initialized; until then its changes stay dirty */
+    if (Hive->FileHandles[HFILE_TYPE_PRIMARY] == NULL) return STATUS_SUCCESS;
     if (!Force && (Hive->Hive.HiveFlags & HIVE_NOLAZYFLUSH)) return STATUS_SUCCESS;
+
+    /* Writers hold the registry lock exclusively, so a flush must hold it to see a stable dirty vector */
+    ASSERT(CmpTestRegistryLock());
     if (!Force && Hive->Hive.DirtyCount == 0) return STATUS_SUCCESS;
 
     CmpLockHiveFlusherExclusive(Hive);
@@ -717,6 +755,17 @@ CmpFlushHiveToDisk(
     CmpBeginStarveWriters();
     Written = Force ? HvReconcileHive(&Hive->Hive) : HvSyncHive(&Hive->Hive);
     CmpEndStarveWriters();
+    if (!Written && !Hive->DiskFileBad)
+    {
+        Hive->DiskFileBad = 1;
+        DPRINT1("CM: the files of hive %wZ cannot be written; its changes stay in memory and later flushes retry\n",
+                &Hive->FileFullPath);
+    }
+    else if (Written && Hive->DiskFileBad)
+    {
+        Hive->DiskFileBad = 0;
+        DPRINT1("CM: the files of hive %wZ are written again\n", &Hive->FileFullPath);
+    }
     CmpUnlockHiveFlusher(Hive);
 
     if (!Written) return STATUS_REGISTRY_IO_FAILED;

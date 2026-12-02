@@ -4528,4 +4528,61 @@ LsarAdtReportSecurityEvent(
     return STATUS_NOT_IMPLEMENTED;
 }
 
+
+static BOOLEAN
+LsapCallerHasTcbPrivilege(VOID)
+{
+    PRIVILEGE_SET Privileges;
+    HANDLE Token;
+    BOOL Result = FALSE;
+
+    if (RpcImpersonateClient(NULL) != RPC_S_OK)
+        return FALSE;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &Token))
+    {
+        Privileges.PrivilegeCount = 1;
+        Privileges.Control = PRIVILEGE_SET_ALL_NECESSARY;
+        Privileges.Privilege[0].Luid.LowPart = SE_TCB_PRIVILEGE;
+        Privileges.Privilege[0].Luid.HighPart = 0;
+        Privileges.Privilege[0].Attributes = 0;
+        if (!PrivilegeCheck(Token, &Privileges, &Result))
+            Result = FALSE;
+        CloseHandle(Token);
+    }
+    RpcRevertToSelf();
+    return Result != FALSE;
+}
+
+
+/* Function 82 */
+NTSTATUS
+WINAPI
+LsarManageSidNameMapping(
+    LSAPR_HANDLE PolicyHandle,
+    DWORD OperationType,
+    DWORD Count,
+    PLSAPR_SID_NAME_MAPPING_ENTRY Entries,
+    DWORD *ErrorCode)
+{
+    NTSTATUS Status;
+
+    TRACE("LsarManageSidNameMapping(%p %lu %lu %p %p)\n",
+          PolicyHandle, OperationType, Count, Entries, ErrorCode);
+
+    *ErrorCode = LsaSidNameMappingOperation_NonMappingError;
+
+    Status = LsapValidateDbObject(PolicyHandle,
+                                  LsaDbPolicyObject,
+                                  POLICY_LOOKUP_NAMES,
+                                  NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* As on Windows, the mappings are managed by services that hold the TCB privilege */
+    if (!LsapCallerHasTcbPrivilege())
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    return LsapManageSidNameMapping(OperationType, Count, Entries, ErrorCode);
+}
+
 /* EOF */

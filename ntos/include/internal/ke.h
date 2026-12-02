@@ -1,6 +1,11 @@
-#pragma once
+/*
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     Kernel core internals
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
+ */
 
-/* INCLUDES *****************************************************************/
+#pragma once
 
 #include "arch/ke.h"
 
@@ -20,8 +25,161 @@
 #define KiArchSetInitialServiceTable(Thread) ((VOID)(Thread))
 #endif
 
+#ifndef KiArchIdleProcessorNeedsWake
+#define KiArchIdleProcessorNeedsWake(Prcb) ((VOID)(Prcb), TRUE)
+#endif
+
+#ifndef KiArchIdleLoopPollsForWork
+#define KiArchIdleLoopPollsForWork() TRUE
+#endif
+
 #ifndef KiArchPublishSystemCallStubs
 #define KiArchPublishSystemCallStubs(DllBase) ((VOID)(DllBase), STATUS_SUCCESS)
+#endif
+
+#ifndef KiArchSystemDllSListMarkersPresent
+#define KiArchSystemDllSListMarkersPresent(End, Fault, Resume) \
+    ((End) != NULL && (Fault) != NULL && (Resume) != NULL)
+#endif
+
+#ifndef KiArchExceptionContextFlags
+#define KiArchExceptionContextFlags(PreviousMode) ((VOID)(PreviousMode), CONTEXT_ALL)
+#endif
+
+#ifndef KiArchBeginUserExceptionDispatch
+#define KiArchBeginUserExceptionDispatch(TrapFrame) ((VOID)(TrapFrame))
+#endif
+
+#ifndef KiArchPrepareUserBreakpoint
+#define KiArchPrepareUserBreakpoint(ExceptionRecord, TrapFrame) ((VOID)(ExceptionRecord), (VOID)(TrapFrame))
+#endif
+
+#ifndef KiArchFinishExceptionContext
+#define KiArchFinishExceptionContext(TrapFrame, Context) ((VOID)(TrapFrame), (VOID)(Context))
+#endif
+
+#ifndef KiArchDebugPortExceptionCode
+#define KiArchDebugPortExceptionCode(TrapFrame, Code) ((VOID)(TrapFrame), (Code))
+#endif
+
+#ifndef KiArchReportUnhandledKernelFault
+#define KiArchReportUnhandledKernelFault(TrapFrame) ((VOID)(TrapFrame))
+#endif
+
+#ifndef KiArchContinueExtendedState
+/* TODO: restore the extended processor state (CONTEXT_XSTATE) of the context */
+#define KiArchContinueExtendedState(SourceContext, ContextFlags, PreviousMode) \
+    ((VOID)(SourceContext), (VOID)(ContextFlags), (VOID)(PreviousMode), STATUS_SUCCESS)
+#endif
+
+#ifndef KI_ARCH_DPC_REQUEST_STATE
+FORCEINLINE
+BOOLEAN
+KiIsDpcInterruptRequested(
+    _In_ PKPRCB Prcb)
+{
+    return (BOOLEAN)(Prcb->DpcInterruptRequested != FALSE);
+}
+
+FORCEINLINE
+VOID
+KiSetDpcInterruptRequested(
+    _Inout_ PKPRCB Prcb)
+{
+    Prcb->DpcInterruptRequested = TRUE;
+}
+
+FORCEINLINE
+VOID
+KiClearDpcInterruptRequested(
+    _Inout_ PKPRCB Prcb)
+{
+    Prcb->DpcInterruptRequested = FALSE;
+}
+
+FORCEINLINE
+VOID
+KiSetDpcPresent(
+    _Inout_ PKPRCB Prcb)
+{
+    UNREFERENCED_PARAMETER(Prcb);
+}
+
+FORCEINLINE
+VOID
+KiClearDpcRequestState(
+    _Inout_ PKPRCB Prcb)
+{
+    Prcb->DpcInterruptRequested = FALSE;
+}
+
+FORCEINLINE
+BOOLEAN
+KiIsDpcThreadActive(
+    _In_ PKPRCB Prcb)
+{
+    return (BOOLEAN)(Prcb->DpcThreadActive != FALSE);
+}
+
+FORCEINLINE
+BOOLEAN
+KiIsDpcThreadRequested(
+    _In_ PKPRCB Prcb)
+{
+    return (BOOLEAN)(Prcb->DpcThreadRequested != FALSE);
+}
+
+FORCEINLINE
+VOID
+KiSetDpcThreadActive(
+    _Inout_ PKPRCB Prcb)
+{
+    Prcb->DpcThreadActive = TRUE;
+}
+
+FORCEINLINE
+VOID
+KiSetDpcThreadRequested(
+    _Inout_ PKPRCB Prcb)
+{
+    Prcb->DpcThreadRequested = TRUE;
+}
+
+FORCEINLINE
+VOID
+KiClearDpcThreadState(
+    _Inout_ PKPRCB Prcb)
+{
+    Prcb->DpcThreadActive = FALSE;
+    Prcb->DpcThreadRequested = FALSE;
+}
+#endif
+
+#ifndef KI_CALLOUT_STACK_RESERVE
+#define KI_CALLOUT_STACK_RESERVE 0
+#endif
+
+#ifndef KI_USER_CALLOUT_FRAME
+#define KI_USER_CALLOUT_FRAME UCALLOUT_FRAME
+#endif
+
+#ifndef KI_CALLOUT_RESULT
+#define KI_CALLOUT_RESULT(Frame) ((Frame)->OutputBuffer)
+#define KI_CALLOUT_RESULT_LENGTH(Frame) ((Frame)->OutputLength)
+#define KI_CALLOUT_RETURN_STACK(Frame) (Frame)
+#endif
+
+#ifndef KiArchPrepareInterruptDispatch
+#define KiArchPrepareInterruptDispatch(Interrupt) ((VOID)(Interrupt))
+#endif
+
+#ifndef KiArchCalloutSaveUserState
+#define KiArchCalloutSaveUserState(Thread) ((VOID)(Thread), (ULONG_PTR)0)
+#define KiArchCalloutRestoreUserState(Thread, State) ((VOID)(Thread), (VOID)(State))
+#endif
+
+#ifndef KiArchLastChanceKernelDebugger
+#define KiArchLastChanceKernelDebugger(ExceptionRecord, Context) ((VOID)(ExceptionRecord), (VOID)(Context), FALSE)
 #endif
 
 typedef enum _KI_BOOT_MARK
@@ -67,7 +225,7 @@ typedef enum _KI_BOOT_READOUT
 } KI_BOOT_READOUT;
 
 #ifndef KiArchBootMark
-/* TODO: the boot marks of a DEBUGPORT=SCREEN boot are drawn on amd64 only */
+
 #define KiArchBootMark(Mark) ((VOID)(Mark))
 #endif
 
@@ -76,7 +234,15 @@ typedef enum _KI_BOOT_READOUT
 #endif
 
 #ifndef KiPrcbGroup
-#define KiPrcbGroup(Prcb) ((Prcb)->Group)
+#define KiPrcbGroup(Prcb) ((USHORT)((Prcb)->Number / KiMaximumGroupSize))
+#endif
+
+#ifndef KiArchMaximumProcessors
+#define KiArchMaximumProcessors() MAXIMUM_PROC_PER_GROUP
+#endif
+
+#ifndef KiIpiSendProcessor
+#define KiIpiSendProcessor(Number, IpiRequest) KiIpiSend(AFFINITY_MASK(Number), IpiRequest)
 #endif
 
 #ifndef KiPrcbPoolLookaside
@@ -87,52 +253,6 @@ typedef enum _KI_BOOT_READOUT
 #ifndef KI_DPC_TARGET_PROCESSOR_OFFSET
 #define KI_DPC_TARGET_PROCESSOR_OFFSET MAXIMUM_PROCESSORS
 #endif
-
-#ifdef __cplusplus
-extern "C"
-{
-#endif
-
-/* INTERNAL KERNEL TYPES ****************************************************/
-
-typedef struct _KPROFILE_SOURCE_OBJECT
-{
-    KPROFILE_SOURCE Source;
-    ULONG ReferenceCount;
-    LIST_ENTRY ListEntry;
-} KPROFILE_SOURCE_OBJECT, *PKPROFILE_SOURCE_OBJECT;
-
-typedef enum _CONNECT_TYPE
-{
-    NoConnect,
-    NormalConnect,
-    ChainConnect,
-    UnknownConnect
-} CONNECT_TYPE, *PCONNECT_TYPE;
-
-typedef struct _DISPATCH_INFO
-{
-    CONNECT_TYPE Type;
-    PKINTERRUPT Interrupt;
-    PKINTERRUPT_ROUTINE NoDispatch;
-    PKINTERRUPT_ROUTINE InterruptDispatch;
-    PKINTERRUPT_ROUTINE FloatingDispatch;
-    PKINTERRUPT_ROUTINE ChainedDispatch;
-    PKINTERRUPT_ROUTINE *FlatDispatch;
-} DISPATCH_INFO, *PDISPATCH_INFO;
-
-typedef struct _PROCESS_VALUES
-{
-    LARGE_INTEGER TotalKernelTime;
-    LARGE_INTEGER TotalUserTime;
-    IO_COUNTERS IoInfo;
-} PROCESS_VALUES, *PPROCESS_VALUES;
-
-typedef struct _DEFERRED_REVERSE_BARRIER
-{
-    volatile ULONG Barrier;
-    ULONG TotalProcessors;
-} DEFERRED_REVERSE_BARRIER, *PDEFERRED_REVERSE_BARRIER;
 
 typedef struct _KI_SAMPLE_MAP
 {
@@ -146,23 +266,6 @@ typedef struct _KI_SAMPLE_MAP
     ULONG MHz;
 } KI_SAMPLE_MAP, *PKI_SAMPLE_MAP;
 
-#define MAX_TIMER_DPCS                      16
-
-typedef struct _DPC_QUEUE_ENTRY
-{
-    PKDPC Dpc;
-    PKDEFERRED_ROUTINE Routine;
-    PVOID Context;
-} DPC_QUEUE_ENTRY, *PDPC_QUEUE_ENTRY;
-
-typedef struct _KNMI_HANDLER_CALLBACK
-{
-    struct _KNMI_HANDLER_CALLBACK* Next;
-    PNMI_CALLBACK Callback;
-    PVOID Context;
-    PVOID Handle;
-} KNMI_HANDLER_CALLBACK, *PKNMI_HANDLER_CALLBACK;
-
 typedef PCHAR
 (NTAPI *PKE_BUGCHECK_UNICODE_TO_ANSI)(
     IN PUNICODE_STRING Unicode,
@@ -170,56 +273,26 @@ typedef PCHAR
     IN ULONG Length
 );
 
-extern PKNMI_HANDLER_CALLBACK KiNmiCallbackListHead;
-extern KSPIN_LOCK KiNmiCallbackListLock;
 extern PVOID KeUserApcDispatcher;
+
 extern PVOID KeUserCallbackDispatcher;
+
 extern PVOID KeUserExceptionDispatcher;
+
 extern PVOID KeUserExceptionDispatcherWorker;
+
 extern PVOID KeUserEmulationDispatcher;
+
 extern PVOID KeRaiseUserExceptionDispatcher;
+
 #if (NTDDI_VERSION < NTDDI_WIN8)
 VOID
 NTAPI
 KeQuerySystemTimePrecise(
     _Out_ PLARGE_INTEGER CurrentTime);
 #endif
+
 extern LARGE_INTEGER KeBootTime;
-ULONGLONG
-NTAPI
-KiUpdateSharedTime(ULONG Increment, BOOLEAN UpdateSystem);
-
-VOID
-NTAPI
-KiFreezeInterruptTime(VOID);
-
-VOID
-NTAPI
-KiThawInterruptTime(VOID);
-
-VOID
-NTAPI
-KiSetTimeAdjustment(ULONG Adjustment, BOOLEAN Enabled);
-
-VOID
-NTAPI
-KiQueryTimeAdjustment(_Out_ PULONG Adjustment, _Out_ PBOOLEAN Enabled);
-
-VOID
-NTAPI
-KiSuspendClockTime(VOID);
-
-VOID
-NTAPI
-KiResumeClockTime(ULONGLONG SleepTime);
-
-ULONGLONG
-NTAPI
-KiQueryInterruptTimePrecise(PULONG64 QpcTimeStamp, BOOLEAN Unbiased);
-
-BOOLEAN
-NTAPI
-KiSetClockDeadline(ULONGLONG InterruptTime);
 
 typedef struct _KI_HIGH_RESOLUTION_DEADLINE
 {
@@ -228,128 +301,71 @@ typedef struct _KI_HIGH_RESOLUTION_DEADLINE
     BOOLEAN Armed;
 } KI_HIGH_RESOLUTION_DEADLINE, *PKI_HIGH_RESOLUTION_DEADLINE;
 
-VOID
-NTAPI
-KiArmHighResolutionDeadline(
-    _Inout_ PKI_HIGH_RESOLUTION_DEADLINE Deadline,
-    _In_ ULONGLONG DueTime);
-
-VOID
-NTAPI
-KiDisarmHighResolutionDeadline(
-    _Inout_ PKI_HIGH_RESOLUTION_DEADLINE Deadline);
-
-VOID
-NTAPI
-KiSetRequestedTimeIncrement(
-    _In_ ULONG Increment);
-
-ULONG
-NTAPI
-KiQueryRequestedTimeIncrement(VOID);
-
 extern volatile ULONG KiTickPhase;
 
 extern ULONGLONG KeBootTimeBias;
+
 extern BOOLEAN ExCmosClockIsSane;
+
 extern USHORT KeProcessorArchitecture;
+
 extern USHORT KeProcessorLevel;
+
 extern USHORT KeProcessorRevision;
+
 extern ULONG64 KeFeatureBits;
-extern KAFFINITY KeActiveProcessors;
+
+extern KAFFINITY_EX KeActiveProcessors;
+
+extern ULONG KeProcessorCount;
+
+extern ULONG KiProcessorSetWords;
+
+extern ULONG KiMaximumGroupSize;
+
 extern ULONG KeBugCheckActive;
-BOOLEAN KiIsBugCheckEntryOwner(PKPRCB Prcb);
-VOID KiSetFreezeFailure(VOID);
-BOOLEAN KiHasFreezeFailure(VOID);
+
 extern PKPRCB KiProcessorBlock[];
+
 #ifdef KI_CORE_PARKING
 extern KSCHEDULER_SUBNODE KiNode0SubNode;
 #endif
-extern KAFFINITY KiHeteroEfficientSet;
-extern KAFFINITY KiHeteroPerformanceSet;
+
+extern KAFFINITY KiHeteroEfficientSet[KE_MAXIMUM_GROUPS];
+
+extern KAFFINITY KiHeteroPerformanceSet[KE_MAXIMUM_GROUPS];
+
 #ifndef KI_MAX_NUMA_NODES
 #define KI_MAX_NUMA_NODES 1
 #endif
+
 #define KI_MAX_USER_CALLBACK_NESTING 31
+
 #ifndef KiPrcbTimerTableLockQueue
-#define KiPrcbTimerTableLockQueue(Prcb, Index) (&(Prcb)->LockQueue[LockQueueTimerTableLock + (Index)])
+#define KiPrcbTimerTableLockQueue(Prcb, Index) (&(Prcb)->TimerTableLockQueue[(Index)])
 #endif
+
 #ifdef CONFIG_SMP
 extern ULONG KeMaximumProcessors;
 extern ULONG KeNumprocSpecified;
 extern ULONG KeBootprocSpecified;
 #endif
+
 extern KNODE KiNode0;
+
 extern PKNODE KeNodeBlock[KI_MAX_NUMA_NODES];
+
 extern UCHAR KeNumberNodes;
+
 extern UCHAR KeProcessNodeSeed;
 
-KAFFINITY
-FASTCALL
-KiGetNonParkedProcessorSet(VOID);
-
-BOOLEAN
-FASTCALL
-KiIsProcessorParked(
-    _In_ PKPRCB Prcb);
-
-VOID
-NTAPI
-KiQueryProcessorEfficiencyClasses(
-    _Out_writes_all_(MAXIMUM_PROCESSORS) PUCHAR EfficiencyClasses);
-
-VOID
-NTAPI
-KiInitializeProcessorEfficiency(VOID);
-
-BOOLEAN
-FASTCALL
-KiThreadPrefersEfficiency(
-    _In_ PKTHREAD Thread);
-
-KAFFINITY
-FASTCALL
-KiHeteroPreferredProcessorSet(
-    _In_ PKTHREAD Thread,
-    _In_ KAFFINITY ProcessorSet);
-
-BOOLEAN
-FASTCALL
-KiShouldVacateProcessor(
-    _In_ PKTHREAD Thread,
-    _In_ PKPRCB Prcb);
-
-VOID
-FASTCALL
-KiCheckProcessorUnpark(
-    _In_ PKTHREAD Thread);
-
-//
-// Processor cache/package topology records reported by per-architecture
-// code (ke/procinfo.c, ke/arm64/topology.c) for
-// SystemLogicalProcessorInformation(Ex)
-//
 typedef struct _KI_CACHE_RECORD
 {
     CACHE_DESCRIPTOR Descriptor;
-    KAFFINITY ProcessorSet;    /* logical processors sharing this instance */
+    KAFFINITY ProcessorSet;
 } KI_CACHE_RECORD, *PKI_CACHE_RECORD;
 
 #define KI_MAX_CACHE_RECORDS 256
-
-/* Discovers cache records and physical package sets in one pass over the
-   active processors; pass MaxRecords/MaxSets of 0 to skip either view
-   (a returned count of 0 = information unavailable). Callable at
-   PASSIVE_LEVEL only (may migrate between processors). */
-VOID
-NTAPI
-KiQueryProcessorTopology(
-    _Out_writes_to_opt_(MaxRecords, *RecordCount) PKI_CACHE_RECORD Records,
-    _In_ ULONG MaxRecords,
-    _Out_ PULONG RecordCount,
-    _Out_writes_to_opt_(MaxSets, *SetCount) PKAFFINITY Sets,
-    _In_ ULONG MaxSets,
-    _Out_ PULONG SetCount);
 
 typedef enum _KI_TOPOLOGY_LEVEL
 {
@@ -366,211 +382,96 @@ typedef struct _KI_PROCESSOR_DOMAINS
     KAFFINITY Sets[KiTopologyLevels][MAXIMUM_PROCESSORS];
 } KI_PROCESSOR_DOMAINS, *PKI_PROCESSOR_DOMAINS;
 
-/* One set per core, module, die and package; a level the processors do not describe gets no set */
-VOID
-NTAPI
-KiQueryProcessorDomains(
-    _Out_ PKI_PROCESSOR_DOMAINS Domains);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiCaptureProcessorTopology(VOID);
 extern ETHREAD KiInitialThread;
+
 extern EPROCESS KiInitialProcess;
+
 extern PULONG KiInterruptTemplateObject;
-extern PULONG KiInterruptTemplateDispatch;
-extern PULONG KiInterruptTemplate2ndDispatch;
+
 extern ULONG KiUnexpectedEntrySize;
+
 extern ULONG_PTR KiDoubleFaultStack;
-extern EX_PUSH_LOCK KernelAddressSpaceLock;
+
 extern ULONG KiMaximumDpcQueueDepth;
+
 extern ULONG KiMinimumDpcRate;
+
 extern ULONG KiAdjustDpcThreshold;
+
 extern ULONG KiIdealDpcRate;
+
 extern ULONG KeThreadDpcEnable;
+
 extern LARGE_INTEGER KiTimeIncrementReciprocal;
+
 extern UCHAR KiTimeIncrementShiftCount;
+
 extern ULONG KiTimeLimitIsrMicroseconds;
+
 extern ULONG KiServiceLimit;
+
 extern LIST_ENTRY KeBugcheckCallbackListHead, KeBugcheckReasonCallbackListHead;
+
 extern KSPIN_LOCK BugCheckCallbackLock;
+
 extern KDPC KiTimerExpireDpc;
+
 extern KTIMER_TABLE_ENTRY KiTimerTableListHead[TIMER_TABLE_SIZE];
+
 extern FAST_MUTEX KiGenericCallDpcMutex;
+
 extern LIST_ENTRY KiProfileListHead, KiProfileSourceListHead;
+
 extern KSPIN_LOCK KiProfileLock;
+
 extern LIST_ENTRY KiProcessListHead;
+
 extern LIST_ENTRY KiProcessInSwapListHead, KiProcessOutSwapListHead;
+
 extern LIST_ENTRY KiStackInSwapListHead;
+
 extern KEVENT KiSwapEvent;
-extern KAFFINITY KiIdleSummary;
+
+extern KAFFINITY KiIdleSummary[KE_MAXIMUM_GROUPS];
 
 extern PVOID KeUserApcDispatcher;
+
 extern PVOID KeUserCallbackDispatcher;
+
 extern PVOID KeUserExceptionDispatcher;
+
 extern PVOID KeRaiseUserExceptionDispatcher;
+
 extern ULONG KeTimeIncrement;
+
 extern ULONG KeTimeAdjustment;
+
 extern BOOLEAN KiTimeAdjustmentEnabled;
+
 extern BOOLEAN KiRelaxedTiming;
+
 extern LONG KiTickOffset;
+
 extern ULONG KiFreezeFlag;
+
 extern ULONG KiDPCTimeoutSeconds;
+
 extern ULONG KiDPCWatchdogSeconds;
+
 extern PGDI_BATCHFLUSH_ROUTINE KeGdiFlushUserBatch;
 
-NTSTATUS
-NTAPI
-KiGetGuiServiceFailureStatus(
-    _In_ ULONG ServiceNumber);
 extern ULONGLONG BootCycles, BootCyclesEnd;
-extern ULONG ProcessCount;
-extern VOID __cdecl KiInterruptTemplate(VOID);
 
-/* MACROS *************************************************************************/
+
+extern VOID __cdecl KiInterruptTemplate(VOID);
 
 #define PRIORITY_MASK(Priority) (1UL << (Priority))
 
-/* Tells us if the Timer or Event is a Syncronization or Notification Object */
 #define TIMER_OR_EVENT_TYPE 0x7L
 
-/* One of the Reserved Wait Blocks, this one is for the Thread's Timer */
 #define TIMER_WAIT_BLOCK 0x3L
 
-/* Bit index of KTHREAD.AlertedByThreadId within the ThreadFlags word (0x70).
- * The pending flag for the Win8+ alert-by-thread-id primitive. It shares its
- * word with other ThreadFlags bits that are updated via interlocked bit ops
- * (e.g. KeSetDisableBoostThread), so it must be manipulated the same way. */
 #define KTHREAD_ALERTED_BY_THREAD_ID_BIT 4
-
-/* INTERNAL KERNEL FUNCTIONS ************************************************/
-
-/* Finds a new thread to run */
-LONG_PTR
-FASTCALL
-KiSwapThread(
-    IN PKTHREAD Thread,
-    IN PKPRCB Prcb,
-    IN BOOLEAN NormalWait
-);
-
-VOID
-NTAPI
-KeReadyThread(
-    IN PKTHREAD Thread
-);
-
-BOOLEAN
-NTAPI
-KeSetDisableBoostThread(
-    IN OUT PKTHREAD Thread,
-    IN BOOLEAN Disable
-);
-
-BOOLEAN
-NTAPI
-KeSetDisableBoostProcess(
-    IN PKPROCESS Process,
-    IN BOOLEAN Disable
-);
-
-BOOLEAN
-NTAPI
-KeSetAutoAlignmentProcess(
-    IN PKPROCESS Process,
-    IN BOOLEAN Enable
-);
-
-BOOLEAN
-NTAPI
-KeSetCheckStackExtentsProcess(
-    IN PKPROCESS Process,
-    IN BOOLEAN Enable
-);
-
-BOOLEAN
-NTAPI
-KeSetAutoAlignmentThread(
-    IN OUT PKTHREAD Thread,
-    IN BOOLEAN Enable);
-
-NTSTATUS
-NTAPI
-KeSetSelectedCpuSetsThread(
-    _Inout_ PKTHREAD Thread,
-    _In_ ULONG CpuSetCount,
-    _In_reads_(CpuSetCount) PULONG64 CpuSetMasks);
-
-KHETERO_CPU_POLICY
-NTAPI
-KeQueryHeteroCpuPolicyThread(
-    _In_ PKTHREAD Thread,
-    _In_ LOGICAL UserPolicy);
-
-KAFFINITY
-NTAPI
-KeSetAffinityProcess(
-    IN PKPROCESS Process,
-    IN KAFFINITY Affinity
-);
-
-VOID
-NTAPI
-KeBoostPriorityThread(
-    IN PKTHREAD Thread,
-    IN KPRIORITY Increment
-);
-
-VOID
-NTAPI
-KeBalanceSetManager(IN PVOID Context);
-
-VOID
-NTAPI
-KiReadyThread(IN PKTHREAD Thread);
-
-ULONG
-NTAPI
-KeSuspendThread(PKTHREAD Thread);
-
-BOOLEAN
-NTAPI
-KeReadStateThread(IN PKTHREAD Thread);
-
-BOOLEAN
-FASTCALL
-KiSwapContext(
-    IN KIRQL WaitIrql,
-    IN PKTHREAD CurrentThread
-);
-
-VOID
-NTAPI
-KiAdjustQuantumThread(IN PKTHREAD Thread);
-
-VOID
-FASTCALL
-KiExitDispatcher(KIRQL OldIrql);
-
-VOID
-FASTCALL
-KiDeferredReadyThread(IN PKTHREAD Thread);
-
-VOID
-FASTCALL
-KiQueueThreadForReaping(IN PKTHREAD Thread);
-
-_Requires_lock_held_(Prcb->PrcbLock)
-PKTHREAD
-FASTCALL
-KiIdleSchedule(
-    IN PKPRCB Prcb
-);
-
-VOID
-FASTCALL
-KiYieldDelayExecution(VOID);
 
 typedef enum _KI_BALANCE_REASON
 {
@@ -589,67 +490,6 @@ KiBalanceReadyQueues(
 );
 #endif
 
-VOID
-FASTCALL
-KiProcessDeferredReadyList(
-    IN PKPRCB Prcb
-);
-
-KAFFINITY
-FASTCALL
-KiSetAffinityThread(
-    IN PKTHREAD Thread,
-    IN KAFFINITY Affinity
-);
-
-KAFFINITY
-FASTCALL
-KiThreadCpuSetAffinity(
-    IN PKTHREAD Thread,
-    IN KAFFINITY Affinity
-);
-
-PKTHREAD
-FASTCALL
-KiSelectNextThread(
-    IN PKPRCB Prcb
-);
-
-BOOLEAN
-FASTCALL
-KiInsertTimerTable(
-    IN PKTIMER Timer,
-    IN ULONG Hand
-);
-
-VOID
-FASTCALL
-KiTimerListExpire(
-    IN PLIST_ENTRY ExpiredListHead,
-    IN KIRQL OldIrql
-);
-
-BOOLEAN
-FASTCALL
-KiInsertTreeTimer(
-    IN PKTIMER Timer,
-    IN LARGE_INTEGER Interval
-);
-
-VOID
-FASTCALL
-KiCompleteTimer(
-    IN PKTIMER Timer,
-    IN PKSPIN_LOCK_QUEUE LockQueue
-);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KeStartAllProcessors(
-    VOID
-);
-
 #ifdef CONFIG_SMP
 CODE_SEG("INIT")
 VOID
@@ -658,273 +498,6 @@ KiExpandInitialProcessAffinities(
     VOID
 );
 #endif
-
-/* gmutex.c ********************************************************************/
-
-VOID
-FASTCALL
-KiAcquireGuardedMutex(
-    IN OUT PKGUARDED_MUTEX GuardedMutex
-);
-
-VOID
-FASTCALL
-KiAcquireFastMutex(
-    IN PFAST_MUTEX FastMutex
-);
-
-/* gate.c **********************************************************************/
-
-VOID
-FASTCALL
-KeInitializeGate(PKGATE Gate);
-
-VOID
-FASTCALL
-KeSignalGateBoostPriority(PKGATE Gate);
-
-VOID
-FASTCALL
-KeWaitForGate(
-    PKGATE Gate,
-    KWAIT_REASON WaitReason,
-    KPROCESSOR_MODE WaitMode
-);
-
-/* ipi.c ********************************************************************/
-
-VOID
-FASTCALL
-KiIpiSend(
-    KAFFINITY TargetSet,
-    ULONG IpiRequest
-);
-
-VOID
-NTAPI
-KiIpiSendPacket(
-    IN KAFFINITY TargetProcessors,
-    IN PKIPI_WORKER WorkerFunction,
-    IN PKIPI_BROADCAST_WORKER BroadcastFunction,
-    IN ULONG_PTR Context,
-    IN PULONG Count
-);
-
-VOID
-FASTCALL
-KiIpiSignalPacketDone(
-    IN PKIPI_CONTEXT PacketContext
-);
-
-VOID
-FASTCALL
-KiIpiSignalPacketDoneAndStall(
-    IN PKIPI_CONTEXT PacketContext,
-    IN volatile PULONG ReverseStall
-);
-
-/* next file ***************************************************************/
-
-UCHAR
-NTAPI
-KeFindNextRightSetAffinity(
-    IN UCHAR Number,
-    IN KAFFINITY Set
-);
-
-VOID
-NTAPI
-KeInitializeProfile(
-    struct _KPROFILE* Profile,
-    struct _KPROCESS* Process,
-    PVOID ImageBase,
-    SIZE_T ImageSize,
-    ULONG BucketSize,
-    KPROFILE_SOURCE ProfileSource,
-    KAFFINITY Affinity
-);
-
-BOOLEAN
-NTAPI
-KeStartProfile(
-    struct _KPROFILE* Profile,
-    PVOID Buffer
-);
-
-BOOLEAN
-NTAPI
-KeStopProfile(struct _KPROFILE* Profile);
-
-ULONG
-NTAPI
-KeQueryIntervalProfile(KPROFILE_SOURCE ProfileSource);
-
-VOID
-NTAPI
-KeSetIntervalProfile(
-    ULONG Interval,
-    KPROFILE_SOURCE ProfileSource
-);
-
-VOID
-NTAPI
-KeUpdateRunTime(
-    PKTRAP_FRAME TrapFrame,
-    KIRQL Irql
-);
-
-VOID
-NTAPI
-KiUpdateRunTime(
-    PKTRAP_FRAME TrapFrame,
-    KIRQL Irql,
-    ULONG Ticks
-);
-
-VOID
-FASTCALL
-KiUpdateClockTime(
-    _In_ PKPRCB Prcb,
-    _In_ ULONG Increment
-);
-
-VOID
-NTAPI
-KiExpireTimers(
-    PKDPC Dpc,
-    PVOID DeferredContext,
-    PVOID SystemArgument1,
-    PVOID SystemArgument2
-);
-
-VOID
-NTAPI
-KeInitializeThread(
-    IN PKPROCESS Process,
-    IN OUT PKTHREAD Thread,
-    IN PKSYSTEM_ROUTINE SystemRoutine,
-    IN PKSTART_ROUTINE StartRoutine,
-    IN PVOID StartContext,
-    IN PCONTEXT Context,
-    IN PVOID Teb,
-    IN PVOID KernelStack
-);
-
-VOID
-NTAPI
-KeUninitThread(
-    IN PKTHREAD Thread
-);
-
-NTSTATUS
-NTAPI
-KeInitThread(
-    IN OUT PKTHREAD Thread,
-    IN PVOID KernelStack,
-    IN PKSYSTEM_ROUTINE SystemRoutine,
-    IN PKSTART_ROUTINE StartRoutine,
-    IN PVOID StartContext,
-    IN PCONTEXT Context,
-    IN PVOID Teb,
-    IN PKPROCESS Process
-);
-
-VOID
-NTAPI
-KiInitializeContextThread(
-    PKTHREAD Thread,
-    PKSYSTEM_ROUTINE SystemRoutine,
-    PKSTART_ROUTINE StartRoutine,
-    PVOID StartContext,
-    PCONTEXT Context
-);
-
-VOID
-NTAPI
-KeStartThread(
-    IN OUT PKTHREAD Thread
-);
-
-BOOLEAN
-NTAPI
-KeAlertThread(
-    IN PKTHREAD Thread,
-    IN KPROCESSOR_MODE AlertMode
-);
-
-BOOLEAN
-NTAPI
-KeAlertThreadByThreadId(
-    IN PKTHREAD Thread
-);
-
-NTSTATUS
-NTAPI
-KeWaitForAlertByThreadId(
-    IN PVOID Address,
-    IN KPROCESSOR_MODE WaitMode,
-    IN PLARGE_INTEGER Timeout OPTIONAL
-);
-
-ULONG
-NTAPI
-KeAlertResumeThread(
-    IN PKTHREAD Thread
-);
-
-ULONG
-NTAPI
-KeResumeThread(
-    IN PKTHREAD Thread
-);
-
-PVOID
-NTAPI
-KeSwitchKernelStack(
-    IN PVOID StackBase,
-    IN PVOID StackLimit
-);
-
-/* Each architecture runs KiRunStackCallout(Context) with its stack pointer moved to StackTop */
-VOID
-FASTCALL
-KiCallOnKernelStack(
-    _In_ PVOID Context,
-    _In_ PVOID StackTop);
-
-VOID
-FASTCALL
-KiRunStackCallout(
-    _In_ PVOID Context);
-
-VOID
-NTAPI
-KiDeleteCalloutStacks(
-    _Inout_ PKTHREAD Thread);
-
-VOID
-NTAPI
-KeRundownThread(VOID);
-
-NTSTATUS
-NTAPI
-KeReleaseThread(PKTHREAD Thread);
-
-VOID
-NTAPI
-KiSuspendRundown(
-    IN PKAPC Apc
-);
-
-VOID
-NTAPI
-KiSuspendNop(
-    IN PKAPC Apc,
-    IN PKNORMAL_ROUTINE *NormalRoutine,
-    IN PVOID *NormalContext,
-    IN PVOID *SystemArgument1,
-    IN PVOID *SystemArgument2
-);
 
 #ifdef _M_ARM64
 VOID
@@ -956,275 +529,16 @@ KiChpeClearDeferredSuspend(
 #define KiChpeClearDeferredSuspend(Thread) TRUE
 #endif
 
-VOID
-NTAPI
-KiSuspendThread(
-    IN PVOID NormalContext,
-    IN PVOID SystemArgument1,
-    IN PVOID SystemArgument2
-);
-
-LONG
-NTAPI
-KeQueryBasePriorityThread(IN PKTHREAD Thread);
-
-VOID
-FASTCALL
-KiSetPriorityThread(
-    IN PKTHREAD Thread,
-    IN KPRIORITY Priority
-);
-
-VOID
-FASTCALL
-KiUnlinkThread(
-    IN PKTHREAD Thread,
-    IN LONG_PTR WaitStatus
-);
-
-VOID
-FASTCALL
-KiUnlinkWaitBlocks(
-    IN PKTHREAD Thread
-);
-
-VOID
-NTAPI
-KeDumpStackFrames(PULONG Frame);
-
-BOOLEAN
-NTAPI
-KiTestAlert(VOID);
-
-VOID
-FASTCALL
-KiUnwaitThread(
-    IN PKTHREAD Thread,
-    IN LONG_PTR WaitStatus,
-    IN KPRIORITY Increment
-);
-
-VOID
-NTAPI
-KeInitializeProcess(
-    struct _KPROCESS *Process,
-    KPRIORITY Priority,
-    KAFFINITY Affinity,
-    PULONG_PTR DirectoryTableBase,
-    IN BOOLEAN Enable
-);
-
-VOID
-NTAPI
-KeUninitializeProcess(
-    _Inout_ struct _KPROCESS *Process
-);
-
-VOID
-NTAPI
-KeSetQuantumProcess(
-    IN PKPROCESS Process,
-    IN UCHAR Quantum
-);
-
-KPRIORITY
-NTAPI
-KeSetPriorityAndQuantumProcess(
-    IN PKPROCESS Process,
-    IN KPRIORITY Priority,
-    IN UCHAR Quantum OPTIONAL
-);
-
-ULONG
-NTAPI
-KeForceResumeThread(IN PKTHREAD Thread);
-
-VOID
-NTAPI
-KeThawAllThreads(
-    VOID
-);
-
-VOID
-NTAPI
-KeFreezeAllThreads(
-    VOID
-);
-
-BOOLEAN
-NTAPI
-KeDisableThreadApcQueueing(IN PKTHREAD Thread);
-
-/* WaitDpc blocks belong to completion associations, not to KTHREADs. */
-VOID FASTCALL IopSignalWaitCompletionPacket(PKWAIT_BLOCK WaitBlock);
-
-VOID
-FASTCALL
-KiWaitTest(
-    PVOID Object,
-    KPRIORITY Increment
-);
-
-VOID
-NTAPI
-KeContextToTrapFrame(
-    PCONTEXT Context,
-    PKEXCEPTION_FRAME ExeptionFrame,
-    PKTRAP_FRAME TrapFrame,
-    ULONG ContextFlags,
-    KPROCESSOR_MODE PreviousMode
-);
-
-VOID
-NTAPI
-Ke386SetIOPL(VOID);
-
-VOID
-NTAPI
-KiCheckForKernelApcDelivery(VOID);
-
-LONG
-NTAPI
-KiInsertQueue(
-    IN PKQUEUE Queue,
-    IN PLIST_ENTRY Entry,
-    BOOLEAN Head
-);
-
-PLIST_ENTRY
-NTAPI
-KiRemoveQueue(
-    IN PKQUEUE Queue,
-    IN KPROCESSOR_MODE WaitMode,
-    IN BOOLEAN Alertable,
-    IN PLARGE_INTEGER Timeout OPTIONAL
-);
-
-VOID
-NTAPI
-KiTimerExpiration(
-    IN PKDPC Dpc,
-    IN PVOID DeferredContext,
-    IN PVOID SystemArgument1,
-    IN PVOID SystemArgument2
-);
-
-ULONG
-NTAPI
-KeSetProcess(
-    struct _KPROCESS* Process,
-    KPRIORITY Increment,
-    BOOLEAN InWait
-);
-
-VOID
-NTAPI
-KeInitializeEventPair(PKEVENT_PAIR EventPair);
-
-VOID
-NTAPI
-KiSchedulerApcTerminate(
-    _In_ PKAPC Apc,
-    _Inout_ PKNORMAL_ROUTINE *NormalRoutine,
-    _Inout_ PVOID *NormalContext,
-    _Inout_ PVOID *SystemArgument1,
-    _Inout_ PVOID *SystemArgument2
-);
-
-VOID
-NTAPI
-KiInitializeUserApc(
-    IN PKEXCEPTION_FRAME Reserved,
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKNORMAL_ROUTINE NormalRoutine,
-    IN PVOID NormalContext,
-    IN PVOID SystemArgument1,
-    IN PVOID SystemArgument2
-);
-
-PLIST_ENTRY
-NTAPI
-KeFlushQueueApc(
-    IN PKTHREAD Thread,
-    IN KPROCESSOR_MODE PreviousMode
-);
-
-VOID
-NTAPI
-KiAttachProcess(
-    struct _KTHREAD *Thread,
-    struct _KPROCESS *Process,
-    PKLOCK_QUEUE_HANDLE ApcLock,
-    struct _KAPC_STATE *SavedApcState
-);
-
-VOID
-NTAPI
-KiSwapProcess(
-    struct _KPROCESS *NewProcess,
-    struct _KPROCESS *OldProcess
-);
-
-BOOLEAN
-NTAPI
-KeTestAlertThread(IN KPROCESSOR_MODE AlertMode);
-
-BOOLEAN
-NTAPI
-KeRemoveQueueApc(PKAPC Apc);
-
-VOID
-FASTCALL
-KiActivateWaiterQueue(IN PKQUEUE Queue);
-
-ULONG
-NTAPI
-KeQueryRuntimeProcess(IN PKPROCESS Process,
-                      OUT PULONG UserTime);
-
-ULONG64
-NTAPI
-KeQueryTotalCycleTimeProcess(
-    IN OUT PKPROCESS Process,
-    OUT PULONG64 CycleTimeStamp);
-
-ULONG64
-NTAPI
-KeQueryTotalCycleTimeThread(
-    IN OUT PKTHREAD Thread,
-    OUT PULONG64 CycleTimeStamp);
-
-VOID
-KiDisplayAndLogBugCheckString(
-    _In_z_ PCSTR String);
-
-BOOLEAN
-NTAPI
-KiReadValidMemory(
-    _Out_writes_bytes_(Size) PVOID Buffer,
-    _In_ ULONG_PTR Address,
-    _In_ ULONG Size);
-
-/* Moves a context to its caller without taking a lock; CallerFrame says its program counter is a return address */
-BOOLEAN
-NTAPI
-KiUnwindFrame(
-    _Inout_ PCONTEXT Context,
-    _In_ BOOLEAN CallerFrame);
-
-/* The same through a chain of records holding the caller's frame pointer and then the return address */
-BOOLEAN
-NTAPI
-KiUnwindFrameRecord(
-    _Inout_ PCONTEXT Context);
-
 #ifdef _WIN64
-/* Architecture register dump for the bugcheck screen and log. */
+
 VOID
 KiDisplayBugCheckRegisterState(
     _In_opt_ PKTRAP_FRAME TrapFrame,
     _In_ PCONTEXT Context);
 #endif
+
+ULONG64
+KiReadCycleCounter(VOID);
 
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
 VOID
@@ -1233,76 +547,6 @@ KiChargeThreadCycleTime(
     IN OUT PKPRCB Prcb,
     IN OUT PKTHREAD Thread);
 #endif
-
-VOID
-NTAPI
-KeQueryValuesProcess(IN PKPROCESS Process,
-                     PPROCESS_VALUES Values);
-
-/* INITIALIZATION FUNCTIONS *************************************************/
-
-CODE_SEG("INIT")
-BOOLEAN
-NTAPI
-KeInitSystem(VOID);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KeInitExceptions(VOID);
-
-VOID
-NTAPI
-KeInitInterrupts(VOID);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiInitializeBugCheck(VOID);
-
-DECLSPEC_NORETURN
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiSystemStartup(
-    IN PLOADER_PARAMETER_BLOCK LoaderBlock
-);
-
-BOOLEAN
-NTAPI
-KiDeliverUserApc(PKTRAP_FRAME TrapFrame);
-
-VOID
-NTAPI
-KiMoveApcState(
-    PKAPC_STATE OldState,
-    PKAPC_STATE NewState
-);
-
-VOID
-NTAPI
-KiAddProfileEvent(
-    KPROFILE_SOURCE Source,
-    ULONG Pc
-);
-
-VOID
-NTAPI
-KiDispatchException(
-    PEXCEPTION_RECORD ExceptionRecord,
-    PKEXCEPTION_FRAME ExceptionFrame,
-    PKTRAP_FRAME Tf,
-    KPROCESSOR_MODE PreviousMode,
-    BOOLEAN SearchFrames
-);
-
-VOID
-NTAPI
-KeTrapFrameToContext(
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKEXCEPTION_FRAME ExceptionFrame,
-    IN OUT PCONTEXT Context
-);
 
 #ifdef _WIN64
 VOID
@@ -1315,101 +559,6 @@ KiInitializeWow64ThreadContext(
 );
 #endif
 
-DECLSPEC_NORETURN
-VOID
-NTAPI
-KeBugCheckWithTf(
-    ULONG BugCheckCode,
-    ULONG_PTR BugCheckParameter1,
-    ULONG_PTR BugCheckParameter2,
-    ULONG_PTR BugCheckParameter3,
-    ULONG_PTR BugCheckParameter4,
-    PKTRAP_FRAME Tf
-);
-
-BOOLEAN
-NTAPI
-KiHandleNmi(VOID);
-
-VOID
-NTAPI
-KeFlushCurrentTb(VOID);
-
-BOOLEAN
-NTAPI
-KeInvalidateAllCaches(VOID);
-
-VOID
-FASTCALL
-KeZeroPages(IN PVOID Address,
-            IN ULONG Size);
-
-BOOLEAN
-FASTCALL
-KeInvalidAccessAllowed(IN PVOID TrapInformation OPTIONAL);
-
-VOID
-NTAPI
-KeRosDumpStackFrames(
-    PULONG_PTR Frame,
-    ULONG FrameCount
-);
-
-VOID
-NTAPI
-KeSetSystemTime(
-    IN PLARGE_INTEGER NewSystemTime,
-    OUT PLARGE_INTEGER OldSystemTime,
-    IN BOOLEAN FixInterruptTime,
-    IN PLARGE_INTEGER HalTime
-);
-
-ULONG
-NTAPI
-KeV86Exception(
-    ULONG ExceptionNr,
-    PKTRAP_FRAME Tf,
-    ULONG address
-);
-
-VOID
-NTAPI
-KiStartUnexpectedRange(
-    VOID
-);
-
-VOID
-NTAPI
-KiEndUnexpectedRange(
-    VOID
-);
-
-NTSTATUS
-NTAPI
-KiRaiseException(
-    IN PEXCEPTION_RECORD ExceptionRecord,
-    IN PCONTEXT Context,
-    IN PKEXCEPTION_FRAME ExceptionFrame,
-    IN PKTRAP_FRAME TrapFrame,
-    IN BOOLEAN SearchFrames
-);
-
-NTSTATUS
-NTAPI
-KiContinue(
-    IN PCONTEXT Context,
-    IN PCONTEXT SourceContext,
-    IN PKEXCEPTION_FRAME ExceptionFrame,
-    IN PKTRAP_FRAME TrapFrame
-);
-
-NTSTATUS
-NTAPI
-KiContinueExtendedState(
-    _In_ PCONTEXT SourceContext,
-    _In_ ULONG ContextFlags,
-    _In_ KPROCESSOR_MODE PreviousMode);
-
 #ifndef _M_AMD64
 VOID
 FASTCALL
@@ -1418,136 +567,6 @@ KiInterruptDispatch(
     IN PKINTERRUPT Interrupt
 );
 #endif
-
-VOID
-FASTCALL
-KiChainedDispatch(
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKINTERRUPT Interrupt
-);
-
-BOOLEAN
-KiConnectPassiveInterrupt(
-    _Inout_ PKINTERRUPT Interrupt);
-
-BOOLEAN
-KiDisconnectPassiveInterrupt(
-    _Inout_ PKINTERRUPT Interrupt);
-
-BOOLEAN
-KiSynchronizePassiveInterrupt(
-    _Inout_ PKINTERRUPT Interrupt,
-    _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
-    _In_opt_ PVOID SynchronizeContext);
-
-BOOLEAN
-KiDispatchPassiveInterrupt(
-    _In_ ULONG Vector,
-    _Out_opt_ PBOOLEAN IsLevel);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiInitializeMachineType(
-    VOID
-);
-
-VOID
-NTAPI
-KiSetupStackAndInitializeKernel(
-    IN PKPROCESS InitProcess,
-    IN PKTHREAD InitThread,
-    IN PVOID IdleStack,
-    IN PKPRCB Prcb,
-    IN CCHAR Number,
-    IN PLOADER_PARAMETER_BLOCK LoaderBlock
-);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiInitSpinLocks(
-    IN PKPRCB Prcb,
-    IN CCHAR Number
-);
-
-CODE_SEG("INIT")
-LARGE_INTEGER
-NTAPI
-KiComputeReciprocal(
-    IN LONG Divisor,
-    OUT PUCHAR Shift
-);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiInitSystem(
-    VOID
-);
-
-VOID
-FASTCALL
-KiInsertQueueApc(
-    IN PKAPC Apc,
-    IN KPRIORITY PriorityBoost
-);
-
-NTSTATUS
-NTAPI
-KiCallUserMode(
-    IN PVOID *OutputBuffer,
-    IN PULONG OutputLength
-);
-
-NTSTATUS
-NTAPI
-KiCallUserModeWithStack(
-    _In_opt_ PKTRAP_FRAME Frame,
-    _Out_ PVOID *Result,
-    _Out_ PULONG ResultLength);
-
-DECLSPEC_NORETURN
-VOID
-FASTCALL
-KiCallbackReturn(
-    IN PVOID Stack,
-    IN NTSTATUS Status
-);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-KiInitMachineDependent(VOID);
-
-VOID
-NTAPI
-KxFreezeExecution(
-    VOID);
-
-VOID
-NTAPI
-KxThawExecution(
-    VOID);
-
-BOOLEAN
-NTAPI
-KxIsFreezeOwner(
-    _In_ PKPRCB Prcb);
-
-BOOLEAN
-NTAPI
-KeFreezeExecution(IN PKTRAP_FRAME TrapFrame,
-                  IN PKEXCEPTION_FRAME ExceptionFrame);
-
-VOID
-NTAPI
-KeThawExecution(IN BOOLEAN Enable);
-
-KCONTINUE_STATUS
-NTAPI
-KxSwitchKdProcessor(
-    _In_ ULONG ProcessorIndex);
 
 _IRQL_requires_min_(DISPATCH_LEVEL)
 _Acquires_nonreentrant_lock_(*LockHandle->Lock)
@@ -1567,23 +586,43 @@ KeReleaseQueuedSpinLockFromDpcLevel(
     _Inout_ PKSPIN_LOCK_QUEUE LockQueue
 );
 
+#ifdef CONFIG_SMP
+ULONG
+NTAPI
+KiFindIdealProcessor(
+    _In_ const KAFFINITY *ProcessorSet,
+    _In_ ULONG OriginalIdealProcessor);
+#endif
+
+VOID
+FASTCALL
+IopSignalWaitCompletionPacket(
+    PKWAIT_BLOCK WaitBlock);
+
+VOID
+NTAPI
+KeContextToTrapFrame(
+    PCONTEXT Context,
+    PKEXCEPTION_FRAME ExeptionFrame,
+    PKTRAP_FRAME TrapFrame,
+    ULONG ContextFlags,
+    KPROCESSOR_MODE PreviousMode);
+
+VOID
+NTAPI
+KeTrapFrameToContext(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _Inout_ PCONTEXT Context);
+
+BOOLEAN
+NTAPI
+KeInvalidateAllCaches(VOID);
+
 VOID
 NTAPI
 KiRestoreProcessorControlState(
-    IN PKPROCESSOR_STATE ProcessorState
-);
-
-VOID
-NTAPI
-KiSaveProcessorControlState(
-    OUT PKPROCESSOR_STATE ProcessorState
-);
-
-VOID
-NTAPI
-KiSaveProcessorState(
-    _In_ PKTRAP_FRAME TrapFrame,
-    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+    _In_ PKPROCESSOR_STATE ProcessorState);
 
 VOID
 NTAPI
@@ -1592,81 +631,1262 @@ KiRestoreProcessorState(
     _Out_ PKEXCEPTION_FRAME ExceptionFrame);
 
 VOID
+NTAPI
+KiSaveProcessorControlState(
+    _Out_ PKPROCESSOR_STATE ProcessorState);
+
+VOID
+NTAPI
+KiSaveProcessorState(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+
+BOOLEAN
+FASTCALL
+KiSwapContext(
+    _In_ KIRQL WaitIrql,
+    _In_ PKTHREAD CurrentThread);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KeInitExceptions(VOID);
+
+VOID
+NTAPI
+KiDispatchException(
+    PEXCEPTION_RECORD ExceptionRecord,
+    PKEXCEPTION_FRAME ExceptionFrame,
+    PKTRAP_FRAME Tf,
+    KPROCESSOR_MODE PreviousMode,
+    BOOLEAN SearchFrames);
+
+BOOLEAN
+KiDispatchExceptionToUser(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PCONTEXT Context,
+    _In_ PEXCEPTION_RECORD ExceptionRecord);
+
+VOID
+KiPrepareUserDebugData(VOID);
+
+BOOLEAN
+KiDpcWorkPending(
+    _In_ PKPRCB Prcb);
+
+VOID
+KiFinishDispatchInterrupt(
+    _Inout_ PKPRCB Prcb);
+
+VOID
+KiSetupUserCalloutFrame(
+    _Out_ KI_USER_CALLOUT_FRAME *UserCalloutFrame,
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG ApiNumber,
+    _In_ PVOID Buffer,
+    _In_ ULONG BufferLength);
+
+VOID
+KiLeaveCallout(
+    _Inout_ PKTHREAD Thread,
+    _In_ PKCALLOUT_FRAME CalloutFrame,
+    _Inout_ PKTRAP_FRAME CallerFrame,
+    _In_ NTSTATUS CallbackStatus);
+
+DECLSPEC_NORETURN
+VOID
+FASTCALL
+KiSystemFatalException(
+    _In_ ULONG ExceptionCode,
+    _In_ PKTRAP_FRAME TrapFrame);
+
+VOID
+NTAPI
+KxFreezeExecution(VOID);
+
+BOOLEAN
+NTAPI
+KxIsFreezeOwner(
+    _In_ PKPRCB Prcb);
+
+KCONTINUE_STATUS
+NTAPI
+KxSwitchKdProcessor(
+    _In_ ULONG ProcessorIndex);
+
+VOID
+NTAPI
+KxThawExecution(VOID);
+
+BOOLEAN
+NTAPI
+KiSetClockDeadline(
+    ULONGLONG InterruptTime);
+
+VOID
+FASTCALL
+KiIpiSend(
+    KAFFINITY TargetSet,
+    ULONG IpiRequest);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiInitMachineDependent(VOID);
+
+DECLSPEC_NORETURN
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiSystemStartup(
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KeStartAllProcessors(VOID);
+
+BOOLEAN
+NTAPI
+KiUnwindFrame(
+    _Inout_ PCONTEXT Context,
+    _In_ BOOLEAN CallerFrame);
+
+DECLSPEC_NORETURN
+VOID
+KiIdleLoop(VOID);
+
+VOID
+NTAPI
+KiSwapProcess(
+    struct _KPROCESS *NewProcess,
+    struct _KPROCESS *OldProcess);
+
+VOID
+NTAPI
+KeFlushProcessWriteBuffers(VOID);
+
+VOID
+NTAPI
+KiInitializeContextThread(
+    PKTHREAD Thread,
+    PKSYSTEM_ROUTINE SystemRoutine,
+    PKSTART_ROUTINE StartRoutine,
+    PVOID StartContext,
+    PCONTEXT Context);
+
+PVOID
+NTAPI
+KeSwitchKernelStack(
+    _In_ PVOID StackBase,
+    _In_ PVOID StackLimit);
+
+VOID
+FASTCALL
+KiCallOnKernelStack(
+    _In_ PVOID Context,
+    _In_ PVOID StackTop);
+
+VOID
+NTAPI
+KiInitializeUserApc(
+    _In_ PKEXCEPTION_FRAME Reserved,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKNORMAL_ROUTINE NormalRoutine,
+    _In_ PVOID NormalContext,
+    _In_ PVOID SystemArgument1,
+    _In_ PVOID SystemArgument2);
+
+NTSTATUS
+NTAPI
+KiCallUserMode(
+    _In_ PVOID *OutputBuffer,
+    _In_ PULONG OutputLength);
+
+DECLSPEC_NORETURN
+VOID
+FASTCALL
+KiCallbackReturn(
+    _In_ PVOID Stack,
+    _In_ NTSTATUS Status);
+
+VOID
+FASTCALL
+KeZeroPages(
+    _In_ PVOID Address,
+    _In_ ULONG Size);
+
+BOOLEAN
+NTAPI
+KeDisableThreadApcQueueing(
+    _In_ PKTHREAD Thread);
+
+PLIST_ENTRY
+NTAPI
+KeFlushQueueApc(
+    _In_ PKTHREAD Thread,
+    _In_ KPROCESSOR_MODE PreviousMode);
+
+BOOLEAN
+NTAPI
+KeRemoveQueueApc(
+    PKAPC Apc);
+
+VOID
+NTAPI
+KiCheckForKernelApcDelivery(VOID);
+
+VOID
+FASTCALL
+KiInsertQueueApc(
+    _In_ PKAPC Apc,
+    _In_ KPRIORITY PriorityBoost);
+
+VOID
+NTAPI
+KiMoveApcState(
+    PKAPC_STATE OldState,
+    PKAPC_STATE NewState);
+
+VOID
+NTAPI
+KiSchedulerApcTerminate(
+    _In_ PKAPC Apc,
+    _Inout_ PKNORMAL_ROUTINE *NormalRoutine,
+    _Inout_ PVOID *NormalContext,
+    _Inout_ PVOID *SystemArgument1,
+    _Inout_ PVOID *SystemArgument2);
+
+VOID
+NTAPI
+KeFlushCurrentTb(VOID);
+
+VOID
+NTAPI
+KiQueryProcessorDomains(
+    _Out_ PKI_PROCESSOR_DOMAINS Domains);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiInitializeMachineType(VOID);
+
+VOID
+NTAPI
+KeInitInterrupts(VOID);
+
+VOID
+NTAPI
+KiIpiSendPacket(
+    _In_ KAFFINITY TargetProcessors,
+    _In_ PKIPI_WORKER WorkerFunction,
+    _In_ PKIPI_BROADCAST_WORKER BroadcastFunction,
+    _In_ ULONG_PTR Context,
+    _In_ PULONG Count);
+
+VOID
+FASTCALL
+KiIpiSignalPacketDone(
+    _In_ PKIPI_CONTEXT PacketContext);
+
+VOID
+NTAPI
+KeBalanceSetManager(
+    _In_ PVOID Context);
+
+VOID
+NTAPI
+KeSetSystemTime(
+    _In_ PLARGE_INTEGER NewSystemTime,
+    _Out_ PLARGE_INTEGER OldSystemTime,
+    _In_ BOOLEAN FixInterruptTime,
+    _In_ PLARGE_INTEGER HalTime);
+
+VOID
+NTAPI
+KeUpdateRunTime(
+    PKTRAP_FRAME TrapFrame,
+    KIRQL Irql);
+
+VOID
+NTAPI
+KiArmHighResolutionDeadline(
+    _Inout_ PKI_HIGH_RESOLUTION_DEADLINE Deadline,
+    _In_ ULONGLONG DueTime);
+
+VOID
+NTAPI
+KiDisarmHighResolutionDeadline(
+    _Inout_ PKI_HIGH_RESOLUTION_DEADLINE Deadline);
+
+VOID
+NTAPI
+KiFreezeInterruptTime(VOID);
+
+ULONGLONG
+NTAPI
+KiQueryInterruptTimePrecise(
+    PULONG64 QpcTimeStamp,
+    BOOLEAN Unbiased);
+
+ULONG
+NTAPI
+KiQueryRequestedTimeIncrement(VOID);
+
+VOID
+NTAPI
+KiQueryTimeAdjustment(
+    _Out_ PULONG Adjustment,
+    _Out_ PBOOLEAN Enabled);
+
+VOID
+NTAPI
+KiResumeClockTime(
+    ULONGLONG SleepTime);
+
+VOID
+NTAPI
+KiSetRequestedTimeIncrement(
+    _In_ ULONG Increment);
+
+VOID
+NTAPI
+KiSetTimeAdjustment(
+    ULONG Adjustment,
+    BOOLEAN Enabled);
+
+VOID
+NTAPI
+KiSuspendClockTime(VOID);
+
+VOID
+NTAPI
+KiThawInterruptTime(VOID);
+
+VOID
+FASTCALL
+KiUpdateClockTime(
+    _In_ PKPRCB Prcb,
+    _In_ ULONG Increment);
+
+VOID
+NTAPI
+KiUpdateIdleRunTime(
+    PKTRAP_FRAME TrapFrame,
+    ULONG Ticks);
+
+VOID
+NTAPI
+KiUpdateRunTime(
+    PKTRAP_FRAME TrapFrame,
+    KIRQL Irql,
+    ULONG Ticks);
+
+ULONGLONG
+NTAPI
+KiUpdateSharedTime(
+    ULONG Increment,
+    BOOLEAN UpdateSystem);
+
+VOID
+FASTCALL
+KiCheckProcessorUnpark(
+    _In_ PKTHREAD Thread);
+
+VOID
+FASTCALL
+KiGetNonParkedProcessorSet(
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *NonParkedSet);
+
+VOID
+NTAPI
+KiSetPowerParkedProcessors(
+    _In_reads_(KE_MAXIMUM_GROUPS) const KAFFINITY *ParkedSet);
+
+VOID
+FASTCALL
+KiHeteroPreferredProcessorSet(
+    _In_ PKTHREAD Thread,
+    _Inout_ KAFFINITY *ProcessorSet);
+
+VOID
+NTAPI
+KiInitializeProcessorEfficiency(VOID);
+
+VOID
+NTAPI
+KiSetProcessorCount(
+    _In_ ULONG Count);
+
+VOID
+NTAPI
+KiActivateProcessor(
+    _In_ PKPRCB Prcb);
+
+VOID
+NTAPI
+KiCompleteProcessorNumbering(VOID);
+
+VOID
+NTAPI
+KeSetMaximumGroupSize(
+    _In_ ULONG GroupSize);
+
+KAFFINITY
+NTAPI
+KiQueryGroupOfProcessorSet(
+    _In_ const volatile KAFFINITY *Set,
+    _In_ USHORT Group);
+
+VOID
+NTAPI
+KiAssignGroupOfProcessorSet(
+    _Inout_ KAFFINITY *Set,
+    _In_ USHORT Group,
+    _In_ KAFFINITY Mask);
+
+ULONG
+NTAPI
+KiLegacyProcessorNumber(
+    _In_ ULONG Number);
+
+BOOLEAN
+FASTCALL
+KiIsProcessorParked(
+    _In_ PKPRCB Prcb);
+
+BOOLEAN
+FASTCALL
+KiShouldVacateProcessor(
+    _In_ PKTHREAD Thread,
+    _In_ PKPRCB Prcb);
+
+BOOLEAN
+FASTCALL
+KiThreadPrefersEfficiency(
+    _In_ PKTHREAD Thread);
+
+PCHAR
+NTAPI
+KeBugCheckUnicodeToAnsi(
+    _In_ PUNICODE_STRING Unicode,
+    _Out_ PCHAR Ansi,
+    _In_ ULONG Length);
+
+DECLSPEC_NORETURN
+VOID
+NTAPI
+KeBugCheckWithTf(
+    ULONG BugCheckCode,
+    ULONG_PTR BugCheckParameter1,
+    ULONG_PTR BugCheckParameter2,
+    ULONG_PTR BugCheckParameter3,
+    ULONG_PTR BugCheckParameter4,
+    PKTRAP_FRAME Tf);
+
+VOID
+NTAPI
+KeDumpStackFrames(
+    PULONG Frame);
+
+VOID
+NTAPI
+KeRosDumpStackFrames(
+    PULONG_PTR Frame,
+    ULONG FrameCount);
+
+VOID
+KiDisplayAndLogBugCheckString(
+    _In_z_ PCSTR String);
+
+BOOLEAN
+NTAPI
+KiHandleNmi(VOID);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiInitializeBugCheck(VOID);
+
+BOOLEAN
+KiIsBugCheckEntryOwner(
+    PKPRCB Prcb);
+
+PVOID
+NTAPI
+KiPcToFileHeader(
+    _In_ PVOID Pc,
+    _Out_ PKLDR_DATA_TABLE_ENTRY *LdrEntry,
+    _In_ BOOLEAN DriversOnly,
+    _Out_ PBOOLEAN InKernel);
+
+PVOID
+NTAPI
+KiRosPcToUserFileHeader(
+    _In_ PVOID Pc,
+    _Out_ PLDR_DATA_TABLE_ENTRY *LdrEntry);
+
+BOOLEAN
+NTAPI
+KiUnwindFrameRecord(
+    _Inout_ PCONTEXT Context);
+
+VOID
+FASTCALL
+KiExitDispatcher(
+    KIRQL OldIrql);
+
+VOID
+FASTCALL
+KiEndThreadWait(
+    _Inout_ PKTHREAD Thread);
+
+VOID
+FASTCALL
+KiUnlinkWaitBlocks(
+    _In_ PKTHREAD Thread);
+
+VOID
+FASTCALL
+KiUnwaitThread(
+    _In_ PKTHREAD Thread,
+    _In_ LONG_PTR WaitStatus,
+    _In_ KPRIORITY Increment);
+
+VOID
+FASTCALL
+KiWaitTest(
+    PVOID Object,
+    KPRIORITY Increment);
+
+PKTHREAD
+FASTCALL
+KiLockCommittedWaiter(
+    _Inout_ PKWAIT_BLOCK WaitBlock);
+
+VOID
+FASTCALL
+KiPulseWaitTest(
+    _In_ PVOID ObjectPointer,
+    _In_ KPRIORITY Increment);
+
+PKTHREAD
+FASTCALL
+KiLockWaiterOrSatisfy(
+    _Inout_ PKWAIT_BLOCK WaitBlock,
+    _In_ NTSTATUS WaitStatus,
+    _Out_opt_ PBOOLEAN Satisfied);
+
+VOID
+FASTCALL
+KiUnlinkWaitBlock(
+    _Inout_ PKWAIT_BLOCK WaitBlock);
+
+BOOLEAN
+FASTCALL
+KiIsDpcThreadBusy(
+    _In_ PKPRCB Prcb,
+    _In_ PKTHREAD Thread);
+
+VOID
 FASTCALL
 KiRetireDpcList(
-    IN PKPRCB Prcb
-);
+    _In_ PKPRCB Prcb);
+
+VOID
+NTAPI
+KiStartDpcThreads(VOID);
+
+NTSTATUS
+NTAPI
+KiContinue(
+    _In_ PCONTEXT Context,
+    _In_ PCONTEXT SourceContext,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _In_ PKTRAP_FRAME TrapFrame);
+
+NTSTATUS
+NTAPI
+KiRaiseException(
+    _In_ PEXCEPTION_RECORD ExceptionRecord,
+    _In_ PCONTEXT Context,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ BOOLEAN SearchFrames);
+
+BOOLEAN
+NTAPI
+KeFreezeExecution(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+
+VOID
+NTAPI
+KeThawExecution(
+    _In_ BOOLEAN Enable);
+
+BOOLEAN
+KiHasFreezeFailure(VOID);
+
+VOID
+KiSetFreezeFailure(VOID);
+
+BOOLEAN
+FASTCALL
+KeInvalidAccessAllowed(
+    _In_opt_ PVOID TrapInformation);
+
+VOID
+FASTCALL
+KiChainedDispatch(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKINTERRUPT Interrupt);
+
+VOID
+NTAPI
+Ke386SetIOPL(VOID);
+
+CODE_SEG("INIT")
+BOOLEAN
+NTAPI
+KeInitSystem(VOID);
+
+NTSTATUS
+NTAPI
+KiCallUserModeWithStack(
+    _In_opt_ PKTRAP_FRAME Frame,
+    _Out_ PVOID *Result,
+    _Out_ PULONG ResultLength);
+
+CODE_SEG("INIT")
+LARGE_INTEGER
+NTAPI
+KiComputeReciprocal(
+    _In_ LONG Divisor,
+    _Out_ PUCHAR Shift);
+
+VOID
+NTAPI
+KiDeleteCalloutStacks(
+    _Inout_ PKTHREAD Thread);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiInitSpinLocks(
+    _In_ PKPRCB Prcb,
+    _In_ CCHAR Number);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiInitSystem(VOID);
+
+UCHAR
+NTAPI
+KiNxPolicyFromLoadOptions(
+    _In_opt_ PCSTR LoadOptions,
+    _Out_ PULONG NxFeatureBits);
+
+VOID
+NTAPI
+KiInitializeStartupThread(
+    _In_ PKPRCB Prcb,
+    _Out_ PKTHREAD Thread,
+    _Inout_ PKPROCESS Process,
+    _In_ PVOID Stack,
+    _In_opt_ PKSYSTEM_ROUTINE SystemRoutine,
+    _In_opt_ PKSTART_ROUTINE StartRoutine);
+
+VOID
+NTAPI
+KiYieldStartupProcessor(
+    _Inout_ PKPRCB Prcb,
+    _Inout_ PKTHREAD StartupThread);
+
+VOID
+FASTCALL
+KiRunStackCallout(
+    _In_ PVOID Context);
+
+VOID
+FASTCALL
+KiCompleteTimer(
+    _In_ PKTIMER Timer,
+    _In_ PKSPIN_LOCK_QUEUE LockQueue);
+
+VOID
+NTAPI
+KiExpireTimers(
+    PKDPC Dpc,
+    PVOID DeferredContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2);
+
+BOOLEAN
+FASTCALL
+KiInsertTimerTable(
+    _In_ PKTIMER Timer,
+    _In_ ULONG Hand);
+
+VOID
+NTAPI
+KiTimerExpiration(
+    _In_ PKDPC Dpc,
+    _In_ PVOID DeferredContext,
+    _In_ PVOID SystemArgument1,
+    _In_ PVOID SystemArgument2);
+
+VOID
+FASTCALL
+KiAcquireFastMutex(
+    _In_ PFAST_MUTEX FastMutex);
+
+VOID
+FASTCALL
+KiAcquireGuardedMutex(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex);
+
+BOOLEAN
+KiConnectPassiveInterrupt(
+    _Inout_ PKINTERRUPT Interrupt);
+
+BOOLEAN
+KiDisconnectPassiveInterrupt(
+    _Inout_ PKINTERRUPT Interrupt);
+
+BOOLEAN
+KiDispatchPassiveInterrupt(
+    _In_ ULONG Vector,
+    _Out_opt_ PBOOLEAN IsLevel);
+
+BOOLEAN
+KiSynchronizePassiveInterrupt(
+    _Inout_ PKINTERRUPT Interrupt,
+    _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
+    _In_opt_ PVOID SynchronizeContext);
+
+VOID
+NTAPI
+KeInitializeProcess(
+    struct _KPROCESS *Process,
+    KPRIORITY Priority,
+    _In_opt_ const KAFFINITY *Affinity,
+    PULONG_PTR DirectoryTableBase,
+    _In_ BOOLEAN Enable);
+
+ULONG
+NTAPI
+KeQueryRuntimeProcess(
+    _In_ PKPROCESS Process,
+    _Out_ PULONG UserTime);
+
+KAFFINITY
+NTAPI
+KeSetAffinityProcess(
+    _In_ PKPROCESS Process,
+    _In_ KAFFINITY Affinity);
+
+BOOLEAN
+NTAPI
+KeSetAutoAlignmentProcess(
+    _In_ PKPROCESS Process,
+    _In_ BOOLEAN Enable);
+
+BOOLEAN
+NTAPI
+KeSetCheckStackExtentsProcess(
+    _In_ PKPROCESS Process,
+    _In_ BOOLEAN Enable);
+
+BOOLEAN
+NTAPI
+KeSetDisableBoostProcess(
+    _In_ PKPROCESS Process,
+    _In_ BOOLEAN Disable);
+
+KPRIORITY
+NTAPI
+KeSetPriorityAndQuantumProcess(
+    _In_ PKPROCESS Process,
+    _In_ KPRIORITY Priority,
+    _In_opt_ UCHAR Quantum);
+
+ULONG
+NTAPI
+KeSetProcess(
+    struct _KPROCESS* Process,
+    KPRIORITY Increment,
+    BOOLEAN InWait);
+
+VOID
+NTAPI
+KeSetQuantumProcess(
+    _In_ PKPROCESS Process,
+    _In_ UCHAR Quantum);
+
+VOID
+NTAPI
+KeUninitializeProcess(
+    _Inout_ struct _KPROCESS *Process);
+
+VOID
+NTAPI
+KiAttachProcess(
+    struct _KTHREAD *Thread,
+    struct _KPROCESS *Process,
+    PKLOCK_QUEUE_HANDLE ApcLock,
+    struct _KAPC_STATE *SavedApcState);
+
+NTSTATUS
+NTAPI
+KiGetGuiServiceFailureStatus(
+    _In_ ULONG ServiceNumber);
+
+KHETERO_CPU_POLICY
+NTAPI
+KeQueryHeteroCpuPolicyThread(
+    _In_ PKTHREAD Thread,
+    _In_ LOGICAL UserPolicy);
+
+ULONG64
+NTAPI
+KeQueryTotalCycleTimeProcess(
+    _Inout_ PKPROCESS Process,
+    _Out_ PULONG64 CycleTimeStamp);
+
+ULONG64
+NTAPI
+KeQueryTotalCycleTimeThread(
+    _Inout_ PKTHREAD Thread,
+    _Out_ PULONG64 CycleTimeStamp);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KiCaptureProcessorTopology(VOID);
+
+VOID
+NTAPI
+KeInitializeProfile(
+    struct _KPROFILE* Profile,
+    struct _KPROCESS* Process,
+    PVOID ImageBase,
+    SIZE_T ImageSize,
+    ULONG BucketSize,
+    KPROFILE_SOURCE ProfileSource,
+    KAFFINITY Affinity);
+
+ULONG
+NTAPI
+KeQueryIntervalProfile(
+    KPROFILE_SOURCE ProfileSource);
+
+VOID
+NTAPI
+KeSetIntervalProfile(
+    ULONG Interval,
+    KPROFILE_SOURCE ProfileSource);
+
+BOOLEAN
+NTAPI
+KeStartProfile(
+    struct _KPROFILE* Profile,
+    PVOID Buffer);
+
+BOOLEAN
+NTAPI
+KeStopProfile(
+    struct _KPROFILE* Profile);
+
+VOID
+NTAPI
+KiAdjustQuantumThread(
+    _In_ PKTHREAD Thread);
+
+VOID
+FASTCALL
+KiDeferredReadyThread(
+    _In_ PKTHREAD Thread);
+
+_Requires_lock_held_(Prcb->PrcbLock)
+PKTHREAD
+FASTCALL
+KiIdleSchedule(
+    _In_ PKPRCB Prcb);
+
+VOID
+FASTCALL
+KiProcessDeferredReadyList(
+    _In_ PKPRCB Prcb);
+
+VOID
+NTAPI
+KiQuantumEnd(VOID);
+
+VOID
+FASTCALL
+KiQueueThreadForReaping(
+    _In_ PKTHREAD Thread);
+
+VOID
+NTAPI
+KiReadyThread(
+    _In_ PKTHREAD Thread);
+
+PKTHREAD
+FASTCALL
+KiSelectNextThread(
+    _In_ PKPRCB Prcb);
+
+VOID
+FASTCALL
+KiSetAffinityThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ const KAFFINITY *Affinity);
+
+VOID
+FASTCALL
+KiSetUserAffinityThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ const KAFFINITY *Affinity);
+
+USHORT
+NTAPI
+KeQueryPrimaryGroupThread(
+    _In_ PKTHREAD Thread);
+
+KAFFINITY
+NTAPI
+KeQueryGroupAffinityThread(
+    _In_ PKTHREAD Thread,
+    _In_ USHORT Group);
+
+VOID
+NTAPI
+KeQueryActualGroupAffinityThread(
+    _In_ PKTHREAD Thread,
+    _Out_ PGROUP_AFFINITY Affinity);
+
+VOID
+NTAPI
+KeSetGroupAffinityThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ USHORT Group,
+    _In_ KAFFINITY Affinity);
+
+NTSTATUS
+NTAPI
+KeSetIdealProcessorThreadEx(
+    _Inout_ PKTHREAD Thread,
+    _In_ PPROCESSOR_NUMBER Processor,
+    _Out_ PPROCESSOR_NUMBER Previous);
+
+USHORT
+NTAPI
+KeQueryPrimaryGroupProcess(
+    _In_ PKPROCESS Process);
+
+KAFFINITY
+NTAPI
+KeQueryGroupAffinityProcess(
+    _In_ PKPROCESS Process,
+    _In_ USHORT Group);
+
+VOID
+NTAPI
+KiSetProcessorAffinityThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ ULONG Number);
+
+VOID
+NTAPI
+KiSetSystemAffinityThread(
+    _In_ const KAFFINITY *NewAffinity,
+    _Out_ PGROUP_AFFINITY Previous);
+
+VOID
+NTAPI
+KiSetSystemProcessorAffinityThread(
+    _In_ ULONG Number,
+    _Out_ PGROUP_AFFINITY Previous);
+
+VOID
+NTAPI
+KiSetSystemGroupAffinityThread(
+    _In_ USHORT Group,
+    _In_ KAFFINITY Affinity,
+    _Out_ PGROUP_AFFINITY Previous);
+
+VOID
+NTAPI
+KiRevertToUserGroupAffinityThread(
+    _In_ USHORT Group,
+    _In_ KAFFINITY Affinity);
+
+VOID
+FASTCALL
+KiSetPriorityThread(
+    _In_ PKTHREAD Thread,
+    _In_ KPRIORITY Priority);
+
+LONG_PTR
+FASTCALL
+KiSwapThread(
+    _In_ PKTHREAD Thread,
+    _In_ PKPRCB Prcb,
+    _In_ BOOLEAN NormalWait);
+
+VOID
+FASTCALL
+KiYieldDelayExecution(VOID);
+
+VOID
+NTAPI
+KeInitializeEventPair(
+    PKEVENT_PAIR EventPair);
+
+VOID
+FASTCALL
+KeInitializeGate(
+    PKGATE Gate);
+
+VOID
+FASTCALL
+KeSignalGateBoostPriority(
+    PKGATE Gate);
+
+VOID
+FASTCALL
+KeWaitForGate(
+    PKGATE Gate,
+    KWAIT_REASON WaitReason,
+    KPROCESSOR_MODE WaitMode);
+
+ULONG
+NTAPI
+KeAlertResumeThread(
+    _In_ PKTHREAD Thread);
+
+BOOLEAN
+NTAPI
+KeAlertThread(
+    _In_ PKTHREAD Thread,
+    _In_ KPROCESSOR_MODE AlertMode);
+
+BOOLEAN
+NTAPI
+KeAlertThreadByThreadId(
+    _In_ PKTHREAD Thread);
+
+VOID
+NTAPI
+KeBoostPriorityThread(
+    _In_ PKTHREAD Thread,
+    _In_ KPRIORITY Increment);
 
 CHAR
 NTAPI
 KeExchangePriorityFloorThread(
     _Inout_ PKTHREAD Thread,
     _Inout_ PCHAR StoredFloor,
-    _In_ LONG NewFloor
-);
+    _In_ LONG NewFloor);
 
-BOOLEAN
-FASTCALL
-KiIsDpcThreadBusy(
-    _In_ PKPRCB Prcb,
-    _In_ PKTHREAD Thread
-);
-
-VOID
+UCHAR
 NTAPI
-KiStartDpcThreads(VOID);
+KeFindNextRightSetAffinity(
+    _In_ UCHAR Number,
+    _In_ KAFFINITY Set);
 
-VOID
-NTAPI
-KiQuantumEnd(
-    VOID
-);
-
-DECLSPEC_NORETURN
-VOID
-KiIdleLoop(
-    VOID
-);
-
-DECLSPEC_NORETURN
-VOID
-FASTCALL
-KiSystemFatalException(
-    IN ULONG ExceptionCode,
-    IN PKTRAP_FRAME TrapFrame
-);
-
-PVOID
-NTAPI
-KiPcToFileHeader(IN PVOID Pc,
-                 OUT PLDR_DATA_TABLE_ENTRY *LdrEntry,
-                 IN BOOLEAN DriversOnly,
-                 OUT PBOOLEAN InKernel);
-
-PVOID
-NTAPI
-KiRosPcToUserFileHeader(IN PVOID Pc,
-                        OUT PLDR_DATA_TABLE_ENTRY *LdrEntry);
-
-PCHAR
-NTAPI
-KeBugCheckUnicodeToAnsi(
-    IN PUNICODE_STRING Unicode,
-    OUT PCHAR Ansi,
-    IN ULONG Length
-);
-
-#ifdef CONFIG_SMP
 ULONG
 NTAPI
-KiFindIdealProcessor(
-    _In_ KAFFINITY ProcessorSet,
-    _In_ UCHAR OriginalIdealProcessor);
-#endif // CONFIG_SMP
+KeForceResumeThread(
+    _In_ PKTHREAD Thread);
 
-/* Shared by KeSetTimer2 and ExSetTimer: extended-timer periods are expressed
- * in 100-ns units, while KeSetTimerEx wants milliseconds. Preserve a
- * sub-millisecond period as the minimum tick. */
+VOID
+NTAPI
+KeFreezeAllThreads(VOID);
+
+NTSTATUS
+NTAPI
+KeInitThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ PVOID KernelStack,
+    _In_ PKSYSTEM_ROUTINE SystemRoutine,
+    _In_ PKSTART_ROUTINE StartRoutine,
+    _In_ PVOID StartContext,
+    _In_ PCONTEXT Context,
+    _In_ PVOID Teb,
+    _In_ PKPROCESS Process);
+
+VOID
+NTAPI
+KeInitializeThread(
+    _In_ PKPROCESS Process,
+    _Inout_ PKTHREAD Thread,
+    _In_ PKSYSTEM_ROUTINE SystemRoutine,
+    _In_ PKSTART_ROUTINE StartRoutine,
+    _In_ PVOID StartContext,
+    _In_ PCONTEXT Context,
+    _In_ PVOID Teb,
+    _In_ PVOID KernelStack);
+
+LONG
+NTAPI
+KeQueryBasePriorityThread(
+    _In_ PKTHREAD Thread);
+
+BOOLEAN
+NTAPI
+KeReadStateThread(
+    _In_ PKTHREAD Thread);
+
+VOID
+NTAPI
+KeReadyThread(
+    _In_ PKTHREAD Thread);
+
+ULONG
+NTAPI
+KeResumeThread(
+    _In_ PKTHREAD Thread);
+
+VOID
+NTAPI
+KeRundownThread(VOID);
+
+BOOLEAN
+NTAPI
+KeSetAutoAlignmentThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ BOOLEAN Enable);
+
+BOOLEAN
+NTAPI
+KeSetDisableBoostThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ BOOLEAN Disable);
+
+VOID
+NTAPI
+KeStartThread(
+    _Inout_ PKTHREAD Thread);
+
+ULONG
+NTAPI
+KeSuspendThread(
+    PKTHREAD Thread);
+
+BOOLEAN
+NTAPI
+KeTestAlertThread(
+    _In_ KPROCESSOR_MODE AlertMode);
+
+VOID
+NTAPI
+KeThawAllThreads(VOID);
+
+VOID
+NTAPI
+KeUninitThread(
+    _In_ PKTHREAD Thread);
+
+VOID
+NTAPI
+KiSuspendNop(
+    _In_ PKAPC Apc,
+    _In_ PKNORMAL_ROUTINE *NormalRoutine,
+    _In_ PVOID *NormalContext,
+    _In_ PVOID *SystemArgument1,
+    _In_ PVOID *SystemArgument2);
+
+VOID
+NTAPI
+KiSuspendRundown(
+    _In_ PKAPC Apc);
+
+VOID
+NTAPI
+KiSuspendThread(
+    _In_ PVOID NormalContext,
+    _In_ PVOID SystemArgument1,
+    _In_ PVOID SystemArgument2);
+
+BOOLEAN
+NTAPI
+KiTestAlert(VOID);
+
+VOID
+FASTCALL
+KiThreadCpuSetAffinity(
+    _In_ PKTHREAD Thread,
+    _In_ const KAFFINITY *Affinity,
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Effective);
+
+NTSTATUS
+NTAPI
+KeWaitForAlertByThreadId(
+    _In_ PVOID Address,
+    _In_ KPROCESSOR_MODE WaitMode,
+    _In_opt_ PLARGE_INTEGER Timeout);
+
+VOID
+FASTCALL
+KiActivateWaiterQueue(
+    _In_ PKQUEUE Queue);
+
+LONG
+NTAPI
+KiInsertQueue(
+    _In_ PKQUEUE Queue,
+    _In_ PLIST_ENTRY Entry,
+    BOOLEAN Head);
+
+PLIST_ENTRY
+NTAPI
+KiRemoveQueue(
+    _In_ PKQUEUE Queue,
+    _In_ KPROCESSOR_MODE WaitMode,
+    _In_ BOOLEAN Alertable,
+    _In_opt_ PLARGE_INTEGER Timeout);
+
+NTSTATUS
+NTAPI
+KeSetSelectedCpuSetsThread(
+    _Inout_ PKTHREAD Thread,
+    _In_ ULONG CpuSetCount,
+    _In_reads_(CpuSetCount) PULONG64 CpuSetMasks);
+
+VOID
+NTAPI
+KiEndUnexpectedRange(VOID);
+
+VOID
+NTAPI
+KiQueryProcessorEfficiencyClasses(
+    _Out_writes_all_(MAXIMUM_PROCESSORS) PUCHAR EfficiencyClasses);
+
+VOID
+NTAPI
+KiQueryProcessorTopology(
+    _Out_writes_to_opt_(MaxRecords, *RecordCount) PKI_CACHE_RECORD Records,
+    _In_ ULONG MaxRecords,
+    _Out_ PULONG RecordCount,
+    _Out_writes_to_opt_(MaxSets, *SetCount) PKAFFINITY Sets,
+    _In_ ULONG MaxSets,
+    _Out_ PULONG SetCount);
+
+BOOLEAN
+NTAPI
+KiReadValidMemory(
+    _Out_writes_bytes_(Size) PVOID Buffer,
+    _In_ ULONG_PTR Address,
+    _In_ ULONG Size);
+
+VOID
+NTAPI
+KiStartUnexpectedRange(VOID);
+
 FORCEINLINE
 LONG
 KiExtTimerPeriodToMilliseconds(
@@ -1683,64 +1903,5 @@ KiExtTimerPeriodToMilliseconds(
 
     return PeriodMs;
 }
-
-#ifdef __cplusplus
-} // extern "C"
-
-namespace ntoskrnl
-{
-
-/* Like std::lock_guard, but for a Queued Spinlock */
-template <KSPIN_LOCK_QUEUE_NUMBER n>
-class KiQueuedSpinLockGuard
-{
-private:
-    KIRQL m_OldIrql;
-public:
-
-    _Requires_lock_not_held_(n)
-    _Acquires_lock_(n)
-    _IRQL_raises_(DISPATCH_LEVEL)
-    explicit KiQueuedSpinLockGuard()
-    {
-        m_OldIrql = KeAcquireQueuedSpinLock(n);
-    }
-
-    _Requires_lock_held_(n)
-    _Releases_lock_(n)
-    ~KiQueuedSpinLockGuard()
-    {
-        KeReleaseQueuedSpinLock(n, m_OldIrql);
-    }
-
-private:
-    KiQueuedSpinLockGuard(KiQueuedSpinLockGuard const&) = delete;
-    KiQueuedSpinLockGuard& operator=(KiQueuedSpinLockGuard const&) = delete;
-};
-
-}
-
-
-//
-// Processor group queries the kernel exports. The published headers declare
-// these only under SINGLE_GROUP_LEGACY_API, which this build does not define,
-// so they are declared here against the published prototypes.
-//
-ULONG
-NTAPI
-KeQueryActiveProcessorCount(
-    _Out_opt_ PKAFFINITY ActiveProcessors);
-
-USHORT
-NTAPI
-KeQueryHighestNodeNumber(
-    VOID);
-
-USHORT
-NTAPI
-KeGetCurrentNodeNumber(
-    VOID);
-
-#endif
 
 #include "ke_x.h"

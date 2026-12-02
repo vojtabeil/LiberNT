@@ -560,6 +560,47 @@ static BOOL WaitChildProblem(DEVINST Bus, ULONG Expected)
     return FALSE;
 }
 
+/* A disabled child that is uninstalled is installed again, enabled, when user mode rescans the devices: the uninstall
+ * deleted the instance key that held its CONFIGFLAG_DISABLED */
+static VOID CheckReinstallDisabled(DEVINST Bus)
+{
+    SP_DEVINFO_DATA Device = { sizeof(Device) };
+    WCHAR Instance[MAX_DEVICE_ID_LEN];
+    ULONG Status = 0, Problem = 0;
+    HDEVINFO Devices;
+    DEVINST Child, Root;
+    BOOL Removed = FALSE;
+
+    if (CM_Get_Child(&Child, Bus, 0) != CR_SUCCESS ||
+        CM_Get_Device_IDW(Child, Instance, RTL_NUMBER_OF(Instance), 0) != CR_SUCCESS)
+    {
+        ok(FALSE, "The bus has no child to disable\n");
+        return;
+    }
+
+    /* The reloaded bus driver would eject its child again at the rescan: CheckEject leaves its request set */
+    SetRequest(L"EjectChild", 0);
+    ok_once(CM_Disable_DevNode(Child, CM_DISABLE_UI_NOT_OK | CM_DISABLE_PERSIST), (ULONG)CR_SUCCESS);
+    ok(WaitChildProblem(Bus, CM_PROB_DISABLED), "The disabled child has no CM_PROB_DISABLED\n");
+
+    Devices = SetupDiCreateDeviceInfoList(NULL, NULL);
+    if (Devices != INVALID_HANDLE_VALUE && SetupDiOpenDeviceInfoW(Devices, Instance, NULL, 0, &Device))
+        Removed = SetupDiCallClassInstaller(DIF_REMOVE, Devices, &Device);
+    if (Devices != INVALID_HANDLE_VALUE)
+        SetupDiDestroyDeviceInfoList(Devices);
+    ok(Removed, "Uninstalling %ls failed: %lu\n", Instance, GetLastError());
+    if (!Removed)
+        return;
+
+    ok_once(CM_Locate_DevNodeW(&Root, NULL, CM_LOCATE_DEVNODE_NORMAL), (ULONG)CR_SUCCESS);
+    ok_once(CM_Reenumerate_DevNode(Root, CM_REENUMERATE_SYNCHRONOUS), (ULONG)CR_SUCCESS);
+
+    ok(ChildStarted(Bus, 1000), "The uninstalled disabled child was not installed again on a rescan\n");
+    ok(CM_Get_Child(&Child, Bus, 0) == CR_SUCCESS && CM_Get_DevNode_Status(&Status, &Problem, Child, 0) == CR_SUCCESS &&
+       !(Status & DN_HAS_PROBLEM),
+       "The reinstalled child kept problem %lu (status 0x%lx)\n", Problem, Status);
+}
+
 /* A device that fails once its drivers are added gets its remove request and starts over with one stack only */
 static VOID CheckFailedStack(DEVINST Bus)
 {
@@ -937,6 +978,44 @@ static VOID CheckOccupiedMemory(DEVINST Bus)
     ok(ChildStarted(Bus, 1000), "The child did not start again\n");
 }
 
+/* A device starts on the setting its boot configuration names when its requirements allow it, and on another when that one is held */
+static VOID CheckBootSetting(DEVINST Bus)
+{
+    WCHAR VetoName[MAX_PATH];
+    PNP_VETO_TYPE VetoType;
+    DEVINST Child;
+    DWORD Value = 0;
+
+    if (CM_Get_Child(&Child, Bus, 0) != CR_SUCCESS)
+    {
+        ok(FALSE, "The bus has no child\n");
+        return;
+    }
+    SetRequest(L"BootSetting", 1);
+    ok_once(CM_Query_And_Remove_SubTreeW(Child, &VetoType, VetoName, RTL_NUMBER_OF(VetoName), CM_REMOVE_UI_NOT_OK),
+            (ULONG)CR_SUCCESS);
+    ok_once(CM_Setup_DevNode(Child, CM_SETUP_DEVNODE_READY), (ULONG)CR_SUCCESS);
+    ok(ChildStarted(Bus, 1000), "The child did not start with a boot configuration\n");
+    ok(ReadValue(L"StartBootPage", &Value) && Value == 0x21 + 1,
+       "The child started on page %lu of its range, not on its boot page\n", Value);
+
+    SetRequest(L"BootSettingTaken", 1);
+    ok_once(CM_Query_And_Remove_SubTreeW(Child, &VetoType, VetoName, RTL_NUMBER_OF(VetoName), CM_REMOVE_UI_NOT_OK),
+            (ULONG)CR_SUCCESS);
+    ok_once(CM_Setup_DevNode(Child, CM_SETUP_DEVNODE_READY), (ULONG)CR_SUCCESS);
+    ok(ChildStarted(Bus, 1000), "The child did not start beside a held boot page\n");
+    Value = 0;
+    ok(ReadValue(L"StartBootPage", &Value) && Value == 0x100,
+       "The child started on page %lu of its range, not on the highest free one\n", Value);
+
+    SetRequest(L"BootSettingTaken", 0);
+    SetRequest(L"BootSetting", 0);
+    ok_once(CM_Query_And_Remove_SubTreeW(Child, &VetoType, VetoName, RTL_NUMBER_OF(VetoName), CM_REMOVE_UI_NOT_OK),
+            (ULONG)CR_SUCCESS);
+    ok_once(CM_Setup_DevNode(Child, CM_SETUP_DEVNODE_READY), (ULONG)CR_SUCCESS);
+    ok(ChildStarted(Bus, 1000), "The child did not start again\n");
+}
+
 /* The bus driver asks for its child's eject at the next enumeration; the wait only bounds a lost eject */
 static VOID CheckEject(DEVINST Bus)
 {
@@ -1124,7 +1203,6 @@ static DWORD WINAPI LoadFixtureDriver(PVOID Context)
  * A device set up while its driver is still in the DriverEntry of that load waits for the load to finish */
 static VOID CheckDriverReload(DEVINST Bus)
 {
-    UNICODE_STRING Service = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\KmtestFilterReq");
     NTSTATUS Loaded = STATUS_UNSUCCESSFUL;
     WCHAR VetoName[MAX_PATH];
     PNP_VETO_TYPE VetoType;
@@ -1137,9 +1215,7 @@ static VOID CheckDriverReload(DEVINST Bus)
             (ULONG)CR_SUCCESS);
     Status = RtlAdjustPrivilege(SE_LOAD_DRIVER_PRIVILEGE, TRUE, FALSE, &Enabled);
     ok_eq_hex(Status, STATUS_SUCCESS);
-    Status = NtUnloadDriver(&Service);
-    ok_eq_hex(Status, STATUS_SUCCESS);
-    ok(WaitValue(L"DriverUnloaded", 1000), "The fixture driver was not unloaded\n");
+    ok(WaitValue(L"DriverUnloaded", 1000), "The fixture driver was not unloaded when its devices were removed\n");
 
     SetRequest(L"HoldEntry", 1);
     Thread = CreateThread(NULL, 0, LoadFixtureDriver, &Loaded, 0, NULL);
@@ -1157,9 +1233,19 @@ static VOID CheckDriverReload(DEVINST Bus)
     ok(ChildStarted(Bus, 1000), "The bus did not start again with its driver loaded again\n");
 }
 
+/* Without PAE an x86 kernel maps 32-bit physical addresses only; the memory windows of three checks are above 4 GB */
+static BOOL HighMemoryReachable(VOID)
+{
+#ifdef _M_IX86
+    return IsProcessorFeaturePresent(PF_PAE_ENABLED);
+#else
+    return TRUE;
+#endif
+}
+
 static VOID RunFixture(HDEVINFO Devices, PSP_DEVINFO_DATA Device, PCWSTR InfPath)
 {
-    BOOL Success, Staged, Reboot = FALSE;
+    BOOL Success, Staged, HighMemory, Reboot = FALSE;
     WCHAR OemInf[MAX_PATH];
     PWSTR OemName = NULL;
 
@@ -1196,13 +1282,20 @@ static VOID RunFixture(HDEVINFO Devices, PSP_DEVINFO_DATA Device, PCWSTR InfPath
         CheckFailedStack(Device->DevInst);
         CheckTargetRemoval(Device->DevInst);
         CheckApplicationRemoval(Device->DevInst);
-        CheckLargeMemory(Device->DevInst);
+        HighMemory = HighMemoryReachable();
+        if (!skip(HighMemory, "No physical address space above 4 GB\n"))
+            CheckLargeMemory(Device->DevInst);
         CheckNoRequirements(Device->DevInst);
-        CheckOccupiedMemory(Device->DevInst);
+        if (HighMemory)
+        {
+            CheckOccupiedMemory(Device->DevInst);
+            CheckBootSetting(Device->DevInst);
+        }
         CheckNullChild(Device->DevInst);
         CheckEject(Device->DevInst);
         CheckFailed(Device->DevInst);
         CheckDriverReload(Device->DevInst);
+        CheckReinstallDisabled(Device->DevInst);
     }
 
     Success = SetupDiCallClassInstaller(DIF_REMOVE, Devices, Device);

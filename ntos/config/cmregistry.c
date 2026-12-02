@@ -103,6 +103,13 @@ static ULONG CmpAdjustDpcThresholdLength = sizeof(ULONG);
 static ULONG CmpIdealDpcRateLength = sizeof(ULONG);
 static ULONG CmpEnforceWriteProtectionLength = sizeof(ULONG);
 extern ULONG MmEnforceWriteProtection;
+static ULONG CmpKdWin2000MaskLength = sizeof(ULONG);
+#define CMP_KD_MASK_LENGTH(Name) static ULONG CmpKd##Name##MaskLength = sizeof(ULONG);
+KD_COMPONENTS(CMP_KD_MASK_LENGTH)
+
+#define CMP_WIDE_NAME(Name) L ## Name
+#define CMP_KD_MASK_ENTRY(Name) \
+    { L"Session Manager\\Debug Print Filter", CMP_WIDE_NAME(#Name), &Kd_##Name##_Mask, &CmpKd##Name##MaskLength, &DummyData },
 
 /* GLOBALS ********************************************************************/
 
@@ -216,6 +223,14 @@ CM_SYSTEM_CONTROL_VECTOR CmControlVector[] =
         &DummyData
     },
     {
+        L"Session Manager\\Debug Print Filter",
+        L"WIN2000",
+        &Kd_WIN2000_Mask,
+        &CmpKdWin2000MaskLength,
+        &DummyData
+    },
+    KD_COMPONENTS(CMP_KD_MASK_ENTRY)
+    {
         NULL,
         NULL,
         NULL,
@@ -226,60 +241,60 @@ CM_SYSTEM_CONTROL_VECTOR CmControlVector[] =
 
 UNICODE_STRING CmTypeName[MaximumType + 1] =
 {
-    RTL_CONSTANT_STRING(L"System"),
-    RTL_CONSTANT_STRING(L"CentralProcessor"),
-    RTL_CONSTANT_STRING(L"FloatingPointProcessor"),
-    RTL_CONSTANT_STRING(L"PrimaryICache"),
-    RTL_CONSTANT_STRING(L"PrimaryDCache"),
-    RTL_CONSTANT_STRING(L"SecondaryICache"),
-    RTL_CONSTANT_STRING(L"SecondaryDCache"),
-    RTL_CONSTANT_STRING(L"SecondaryCache"),
-    RTL_CONSTANT_STRING(L"EisaAdapter"),
-    RTL_CONSTANT_STRING(L"TcAdapter"),
-    RTL_CONSTANT_STRING(L"ScsiAdapter"),
-    RTL_CONSTANT_STRING(L"DtiAdapter"),
-    RTL_CONSTANT_STRING(L"MultifunctionAdapter"),
-    RTL_CONSTANT_STRING(L"DiskController"),
-    RTL_CONSTANT_STRING(L"TapeController"),
-    RTL_CONSTANT_STRING(L"CdRomController"),
-    RTL_CONSTANT_STRING(L"WormController"),
-    RTL_CONSTANT_STRING(L"SerialController"),
-    RTL_CONSTANT_STRING(L"NetworkController"),
-    RTL_CONSTANT_STRING(L"DisplayController"),
-    RTL_CONSTANT_STRING(L"ParallelController"),
-    RTL_CONSTANT_STRING(L"PointerController"),
-    RTL_CONSTANT_STRING(L"KeyboardController"),
-    RTL_CONSTANT_STRING(L"AudioController"),
-    RTL_CONSTANT_STRING(L"OtherController"),
-    RTL_CONSTANT_STRING(L"DiskPeripheral"),
-    RTL_CONSTANT_STRING(L"FloppyDiskPeripheral"),
-    RTL_CONSTANT_STRING(L"TapePeripheral"),
-    RTL_CONSTANT_STRING(L"ModemPeripheral"),
-    RTL_CONSTANT_STRING(L"MonitorPeripheral"),
-    RTL_CONSTANT_STRING(L"PrinterPeripheral"),
-    RTL_CONSTANT_STRING(L"PointerPeripheral"),
-    RTL_CONSTANT_STRING(L"KeyboardPeripheral"),
-    RTL_CONSTANT_STRING(L"TerminalPeripheral"),
-    RTL_CONSTANT_STRING(L"OtherPeripheral"),
-    RTL_CONSTANT_STRING(L"LinePeripheral"),
-    RTL_CONSTANT_STRING(L"NetworkPeripheral"),
-    RTL_CONSTANT_STRING(L"SystemMemory"),
-    RTL_CONSTANT_STRING(L"DockingInformation"),
-    RTL_CONSTANT_STRING(L"RealModeIrqRoutingTable"),
-    RTL_CONSTANT_STRING(L"RealModePCIEnumeration"),
-    RTL_CONSTANT_STRING(L"Unknown")
+    [ArcSystem]                = RTL_CONSTANT_STRING(L"System"),
+    [CentralProcessor]         = RTL_CONSTANT_STRING(L"CentralProcessor"),
+    [FloatingPointProcessor]   = RTL_CONSTANT_STRING(L"FloatingPointProcessor"),
+    [PrimaryIcache]            = RTL_CONSTANT_STRING(L"PrimaryICache"),
+    [PrimaryDcache]            = RTL_CONSTANT_STRING(L"PrimaryDCache"),
+    [SecondaryIcache]          = RTL_CONSTANT_STRING(L"SecondaryICache"),
+    [SecondaryDcache]          = RTL_CONSTANT_STRING(L"SecondaryDCache"),
+    [SecondaryCache]           = RTL_CONSTANT_STRING(L"SecondaryCache"),
+    [EisaAdapter]              = RTL_CONSTANT_STRING(L"EisaAdapter"),
+    [TcAdapter]                = RTL_CONSTANT_STRING(L"TcAdapter"),
+    [ScsiAdapter]              = RTL_CONSTANT_STRING(L"ScsiAdapter"),
+    [DtiAdapter]               = RTL_CONSTANT_STRING(L"DtiAdapter"),
+    [MultiFunctionAdapter]     = RTL_CONSTANT_STRING(L"MultifunctionAdapter"),
+    [DiskController]           = RTL_CONSTANT_STRING(L"DiskController"),
+    [TapeController]           = RTL_CONSTANT_STRING(L"TapeController"),
+    [CdromController]          = RTL_CONSTANT_STRING(L"CdRomController"),
+    [WormController]           = RTL_CONSTANT_STRING(L"WormController"),
+    [SerialController]         = RTL_CONSTANT_STRING(L"SerialController"),
+    [NetworkController]        = RTL_CONSTANT_STRING(L"NetworkController"),
+    [DisplayController]        = RTL_CONSTANT_STRING(L"DisplayController"),
+    [ParallelController]       = RTL_CONSTANT_STRING(L"ParallelController"),
+    [PointerController]        = RTL_CONSTANT_STRING(L"PointerController"),
+    [KeyboardController]       = RTL_CONSTANT_STRING(L"KeyboardController"),
+    [AudioController]          = RTL_CONSTANT_STRING(L"AudioController"),
+    [OtherController]          = RTL_CONSTANT_STRING(L"OtherController"),
+    [DiskPeripheral]           = RTL_CONSTANT_STRING(L"DiskPeripheral"),
+    [FloppyDiskPeripheral]     = RTL_CONSTANT_STRING(L"FloppyDiskPeripheral"),
+    [TapePeripheral]           = RTL_CONSTANT_STRING(L"TapePeripheral"),
+    [ModemPeripheral]          = RTL_CONSTANT_STRING(L"ModemPeripheral"),
+    [MonitorPeripheral]        = RTL_CONSTANT_STRING(L"MonitorPeripheral"),
+    [PrinterPeripheral]        = RTL_CONSTANT_STRING(L"PrinterPeripheral"),
+    [PointerPeripheral]        = RTL_CONSTANT_STRING(L"PointerPeripheral"),
+    [KeyboardPeripheral]       = RTL_CONSTANT_STRING(L"KeyboardPeripheral"),
+    [TerminalPeripheral]       = RTL_CONSTANT_STRING(L"TerminalPeripheral"),
+    [OtherPeripheral]          = RTL_CONSTANT_STRING(L"OtherPeripheral"),
+    [LinePeripheral]           = RTL_CONSTANT_STRING(L"LinePeripheral"),
+    [NetworkPeripheral]        = RTL_CONSTANT_STRING(L"NetworkPeripheral"),
+    [SystemMemory]             = RTL_CONSTANT_STRING(L"SystemMemory"),
+    [DockingInformation]       = RTL_CONSTANT_STRING(L"DockingInformation"),
+    [RealModeIrqRoutingTable]  = RTL_CONSTANT_STRING(L"RealModeIrqRoutingTable"),
+    [RealModePCIEnumeration]   = RTL_CONSTANT_STRING(L"RealModePCIEnumeration"),
+    [MaximumType]              = RTL_CONSTANT_STRING(L"Unknown"),
 };
 
 UNICODE_STRING CmClassName[MaximumClass + 1] =
 {
-    RTL_CONSTANT_STRING(L"System"),
-    RTL_CONSTANT_STRING(L"Processor"),
-    RTL_CONSTANT_STRING(L"Cache"),
-    RTL_CONSTANT_STRING(L"Adapter"),
-    RTL_CONSTANT_STRING(L"Controller"),
-    RTL_CONSTANT_STRING(L"Peripheral"),
-    RTL_CONSTANT_STRING(L"Memory"),
-    RTL_CONSTANT_STRING(L"Unknown")
+    [SystemClass]      = RTL_CONSTANT_STRING(L"System"),
+    [ProcessorClass]   = RTL_CONSTANT_STRING(L"Processor"),
+    [CacheClass]       = RTL_CONSTANT_STRING(L"Cache"),
+    [AdapterClass]     = RTL_CONSTANT_STRING(L"Adapter"),
+    [ControllerClass]  = RTL_CONSTANT_STRING(L"Controller"),
+    [PeripheralClass]  = RTL_CONSTANT_STRING(L"Peripheral"),
+    [MemoryClass]      = RTL_CONSTANT_STRING(L"Memory"),
+    [MaximumClass]     = RTL_CONSTANT_STRING(L"Unknown"),
 };
 
 CMP_MF_TYPE CmpMultifunctionTypes[] =

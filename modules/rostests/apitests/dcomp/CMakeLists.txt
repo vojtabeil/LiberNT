@@ -1,5 +1,7 @@
 add_executable(dcomp_apitest
+    composition_modechange.c
     composition_present.c
+    noredirection.c
     target_lifetime.c
     visual.c
     testlist.c)

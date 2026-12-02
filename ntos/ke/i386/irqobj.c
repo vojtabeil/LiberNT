@@ -1,150 +1,36 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         GPL - See COPYING in the top level directory
- * FILE:            ntoskrnl/ke/i386/irqobj.c
- * PURPOSE:         Manages the Kernel's IRQ support for external drivers,
- *                  for the purposes of connecting, disconnecting and setting
- *                  up ISRs for drivers. The backend behind the Io* Interrupt
- *                  routines.
- * PROGRAMMERS:     Alex Ionescu (alex.ionescu@reactos.org)
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     i386 interrupt dispatch and the connection of interrupt objects to IDT vectors
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
 
-/* GLOBALS *******************************************************************/
+#define KI_STRAY_INTERRUPT_REPORTS 32
 
-ULONG KiISRTimeout = 55;
-USHORT KiISROverflow = 30000;
-extern ULONG NTAPI KiChainedDispatch2ndLvl(VOID);
-
-/* PRIVATE FUNCTIONS *********************************************************/
-
+typedef
 VOID
-NTAPI
-KiGetVectorDispatch(IN ULONG Vector,
-                    IN PDISPATCH_INFO Dispatch)
-{
-    PKINTERRUPT_ROUTINE Handler;
-    PVOID Current;
-    UCHAR Type;
-    UCHAR Entry;
-
-    /* Check if this is a primary or 2nd-level dispatch */
-    Type = HalSystemVectorDispatchEntry(Vector,
-                                        &Dispatch->FlatDispatch,
-                                        &Dispatch->NoDispatch);
-    ASSERT(Type == 0);
-
-    /* Get the IDT entry for this vector */
-    Entry = HalVectorToIDTEntry(Vector);
-
-    /* Setup the unhandled dispatch */
-    Dispatch->NoDispatch = (PVOID)(((ULONG_PTR)&KiStartUnexpectedRange) +
-                                   (Entry - PRIMARY_VECTOR_BASE) *
-                                   KiUnexpectedEntrySize);
-
-    /* Setup the handlers */
-    Dispatch->InterruptDispatch = (PVOID)KiInterruptDispatch;
-    Dispatch->FloatingDispatch = NULL; // Floating Interrupts are not supported
-    Dispatch->ChainedDispatch = (PVOID)KiChainedDispatch;
-    Dispatch->FlatDispatch = NULL;
-
-    /* Get the current handler */
-    Current = KeQueryInterruptHandler(Vector);
-
-    /* Set the interrupt */
-    Dispatch->Interrupt = CONTAINING_RECORD(Current,
-                                            KINTERRUPT,
-                                            DispatchCode);
-
-    /* Check what this interrupt is connected to */
-    if ((PKINTERRUPT_ROUTINE)Current == Dispatch->NoDispatch)
-    {
-        /* Not connected */
-        Dispatch->Type = NoConnect;
-    }
-    else
-    {
-        /* Get the handler */
-        Handler = Dispatch->Interrupt->DispatchAddress;
-        if (Handler == Dispatch->ChainedDispatch)
-        {
-            /* It's a chained interrupt */
-            Dispatch->Type = ChainConnect;
-        }
-        else if ((Handler == Dispatch->InterruptDispatch) ||
-                 (Handler == Dispatch->FloatingDispatch))
-        {
-            /* It's unchained */
-            Dispatch->Type = NormalConnect;
-        }
-        else
-        {
-            /* Unknown */
-            Dispatch->Type = UnknownConnect;
-        }
-    }
-}
-
-VOID
-NTAPI
-KiConnectVectorToInterrupt(IN PKINTERRUPT Interrupt,
-                           IN CONNECT_TYPE Type)
-{
-    DISPATCH_INFO Dispatch;
-    PKINTERRUPT_ROUTINE Handler;
-
-    /* Get vector data */
-    KiGetVectorDispatch(Interrupt->Vector, &Dispatch);
-
-    /* Check if we're only disconnecting */
-    if (Type == NoConnect)
-    {
-        /* Set the handler to NoDispatch */
-        Handler = Dispatch.NoDispatch;
-    }
-    else
-    {
-        /* Get the right handler */
-        Handler = (Type == NormalConnect) ?
-                  Dispatch.InterruptDispatch:
-                  Dispatch.ChainedDispatch;
-        ASSERT(Interrupt->FloatingSave == FALSE);
-
-        /* Set the handler */
-        Interrupt->DispatchAddress = Handler;
-
-        /* Read note in trap.s -- patching not needed since JMP is static */
-
-        /* Now set the final handler address */
-        ASSERT(Dispatch.FlatDispatch == NULL);
-        Handler = (PVOID)&Interrupt->DispatchCode;
-    }
-
-    /* Register the interrupt */
-    KeRegisterInterruptHandler(Interrupt->Vector, Handler);
-}
+(FASTCALL *PKI_INTERRUPT_DISPATCH)(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKINTERRUPT Interrupt);
 
 FORCEINLINE
 DECLSPEC_NORETURN
 VOID
-KiExitInterrupt(IN PKTRAP_FRAME TrapFrame,
-                IN KIRQL OldIrql,
-                IN BOOLEAN Spurious)
+KiExitInterrupt(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ KIRQL OldIrql,
+    _In_ BOOLEAN Spurious)
 {
-    /* Check if this was a real interrupt */
     if (!Spurious)
     {
-        /* It was, disable interrupts and restore the IRQL */
         _disable();
         HalEndSystemInterrupt(OldIrql, TrapFrame);
     }
 
-    /* Now exit the trap */
     KiEoiHelper(TrapFrame);
 }
 
@@ -153,468 +39,299 @@ VOID
 __cdecl
 KiUnexpectedInterrupt(VOID)
 {
-    /* Crash the machine */
     KeBugCheck(TRAP_CAUSE_UNKNOWN);
 }
 
 VOID
 FASTCALL
-KiUnexpectedInterruptTailHandler(IN PKTRAP_FRAME TrapFrame)
+KiUnexpectedInterruptTailHandler(
+    _In_ PKTRAP_FRAME TrapFrame)
 {
+    static LONG Reports = 0;
     KIRQL OldIrql;
+    LONG Count;
 
-    /* Enter trap */
     KiEnterInterruptTrap(TrapFrame);
-
-    /* Increase interrupt count */
     KeGetCurrentPrcb()->InterruptCount++;
 
-    /* Start the interrupt */
-    if (HalBeginSystemInterrupt(HIGH_LEVEL, TrapFrame->ErrCode, &OldIrql))
-    {
-        /* Warn user */
-        DPRINT1("\n\x7\x7!!! Unexpected Interrupt 0x%02lx !!!\n", TrapFrame->ErrCode);
-
-        /* Now call the epilogue code */
-        KiExitInterrupt(TrapFrame, OldIrql, FALSE);
-    }
-    else
-    {
-        /* Now call the epilogue code */
+    if (!HalBeginSystemInterrupt(HIGH_LEVEL, TrapFrame->ErrCode, &OldIrql))
         KiExitInterrupt(TrapFrame, OldIrql, TRUE);
-    }
-}
 
-typedef
-VOID
-(FASTCALL *PKI_INTERRUPT_DISPATCH)(
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKINTERRUPT Interrupt
-);
+    Count = InterlockedIncrement(&Reports);
+    if (Count <= KI_STRAY_INTERRUPT_REPORTS)
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "Unexpected interrupt on vector 0x%02lx (%ld so far)\n", TrapFrame->ErrCode, Count);
+
+    KiExitInterrupt(TrapFrame, OldIrql, FALSE);
+}
 
 VOID
 FASTCALL
-KiInterruptDispatch(IN PKTRAP_FRAME TrapFrame,
-                    IN PKINTERRUPT Interrupt)
+KiInterruptDispatch(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKINTERRUPT Interrupt)
 {
     KIRQL OldIrql;
 
-    /* Increase interrupt count */
     KeGetCurrentPrcb()->InterruptCount++;
 
-    /* Begin the interrupt, making sure it's not spurious */
-    if (HalBeginSystemInterrupt(Interrupt->SynchronizeIrql,
-                                Interrupt->Vector,
-                                &OldIrql))
-    {
-        /* Acquire interrupt lock */
-        KxAcquireSpinLock(Interrupt->ActualLock);
-
-        /* Call the ISR */
-        Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
-
-        /* Release interrupt lock */
-        KxReleaseSpinLock(Interrupt->ActualLock);
-
-        /* Now call the epilogue code */
-        KiExitInterrupt(TrapFrame, OldIrql, FALSE);
-    }
-    else
-    {
-        /* Now call the epilogue code */
+    if (!HalBeginSystemInterrupt(Interrupt->SynchronizeIrql, Interrupt->Vector, &OldIrql))
         KiExitInterrupt(TrapFrame, OldIrql, TRUE);
-    }
+
+    KxAcquireSpinLock(Interrupt->ActualLock);
+    Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
+    KxReleaseSpinLock(Interrupt->ActualLock);
+
+    KiExitInterrupt(TrapFrame, OldIrql, FALSE);
 }
 
-VOID
-FASTCALL
-KiChainedDispatch(IN PKTRAP_FRAME TrapFrame,
-                  IN PKINTERRUPT Interrupt)
+/* A shared vector runs at the lowest IRQL of its chain; each routine is raised to its own synchronize IRQL */
+static
+BOOLEAN
+KiServiceChainedInterrupt(
+    _In_ PKINTERRUPT Interrupt)
 {
-    KIRQL OldIrql, OldInterruptIrql = 0;
+    BOOLEAN Raise = (BOOLEAN)(Interrupt->SynchronizeIrql > Interrupt->Irql);
+    KIRQL OldIrql = Interrupt->Irql;
     BOOLEAN Handled;
-    PLIST_ENTRY NextEntry, ListHead;
 
-    /* Increase interrupt count */
+    if (Raise)
+        OldIrql = KfRaiseIrql(Interrupt->SynchronizeIrql);
+
+    KxAcquireSpinLock(Interrupt->ActualLock);
+    Handled = Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
+    KxReleaseSpinLock(Interrupt->ActualLock);
+
+    if (Raise)
+    {
+        ASSERT(OldIrql == Interrupt->Irql);
+        KfLowerIrql(OldIrql);
+    }
+
+    return Handled;
+}
+
+/* A level line is serviced until one routine claims it; an edge line is walked again until a full pass finds no work */
+VOID
+FASTCALL
+KiChainedDispatch(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKINTERRUPT Head)
+{
+    PLIST_ENTRY Entry;
+    BOOLEAN AnyHandled;
+    KIRQL OldIrql;
+
     KeGetCurrentPrcb()->InterruptCount++;
 
-    /* Begin the interrupt, making sure it's not spurious */
-    if (HalBeginSystemInterrupt(Interrupt->Irql,
-                                Interrupt->Vector,
-                                &OldIrql))
-    {
-        /* Get list pointers */
-        ListHead = &Interrupt->InterruptListEntry;
-        NextEntry = ListHead; /* The head is an entry! */
-        while (TRUE)
-        {
-            /* Check if this interrupt's IRQL is higher than the current one */
-            if (Interrupt->SynchronizeIrql > Interrupt->Irql)
-            {
-                /* Raise to higher IRQL */
-                OldInterruptIrql = KfRaiseIrql(Interrupt->SynchronizeIrql);
-            }
-
-            /* Acquire interrupt lock */
-            KxAcquireSpinLock(Interrupt->ActualLock);
-
-            /* Call the ISR */
-            Handled = Interrupt->ServiceRoutine(Interrupt,
-                                                Interrupt->ServiceContext);
-
-            /* Release interrupt lock */
-            KxReleaseSpinLock(Interrupt->ActualLock);
-
-            /* Check if this interrupt's IRQL is higher than the current one */
-            if (Interrupt->SynchronizeIrql > Interrupt->Irql)
-            {
-                /* Lower the IRQL back */
-                ASSERT(OldInterruptIrql == Interrupt->Irql);
-                KfLowerIrql(OldInterruptIrql);
-            }
-
-            /* Check if the interrupt got handled and it's level */
-            if ((Handled) && (Interrupt->Mode == LevelSensitive)) break;
-
-            /* What's next? */
-            NextEntry = NextEntry->Flink;
-
-            /* Is this the last one? */
-            if (NextEntry == ListHead)
-            {
-                /* Level should not have gotten here */
-                if (Interrupt->Mode == LevelSensitive) break;
-
-                /* As for edge, we can only exit once nobody can handle the interrupt */
-                if (!Handled) break;
-            }
-
-            /* Get the interrupt object for the next pass */
-            Interrupt = CONTAINING_RECORD(NextEntry, KINTERRUPT, InterruptListEntry);
-        }
-
-        /* Now call the epilogue code */
-        KiExitInterrupt(TrapFrame, OldIrql, FALSE);
-    }
-    else
-    {
-        /* Now call the epilogue code */
+    if (!HalBeginSystemInterrupt(Head->Irql, Head->Vector, &OldIrql))
         KiExitInterrupt(TrapFrame, OldIrql, TRUE);
-    }
+
+    do
+    {
+        PKINTERRUPT Interrupt = Head;
+
+        AnyHandled = FALSE;
+        Entry = &Head->InterruptListEntry;
+        do
+        {
+            if (KiServiceChainedInterrupt(Interrupt))
+            {
+                if (Head->Mode == LevelSensitive)
+                    KiExitInterrupt(TrapFrame, OldIrql, FALSE);
+                AnyHandled = TRUE;
+            }
+
+            Entry = Entry->Flink;
+            Interrupt = CONTAINING_RECORD(Entry, KINTERRUPT, InterruptListEntry);
+        } while (Entry != &Head->InterruptListEntry);
+    } while (AnyHandled && (Head->Mode == Latched));
+
+    KiExitInterrupt(TrapFrame, OldIrql, FALSE);
 }
 
 VOID
 FASTCALL
-KiInterruptTemplateHandler(IN PKTRAP_FRAME TrapFrame,
-                           IN PKINTERRUPT Interrupt)
+KiInterruptTemplateHandler(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKINTERRUPT Interrupt)
 {
-    /* Enter interrupt frame */
     KiEnterInterruptTrap(TrapFrame);
 
-    /* Call the correct dispatcher */
     ((PKI_INTERRUPT_DISPATCH)Interrupt->DispatchAddress)(TrapFrame, Interrupt);
 }
 
-
-/* PUBLIC FUNCTIONS **********************************************************/
-
-/*
- * @implemented
- */
+/* The dispatch code is the template with the object's own address patched in */
 VOID
-NTAPI
-KeInitializeInterrupt(IN PKINTERRUPT Interrupt,
-                      IN PKSERVICE_ROUTINE ServiceRoutine,
-                      IN PVOID ServiceContext,
-                      IN PKSPIN_LOCK SpinLock,
-                      IN ULONG Vector,
-                      IN KIRQL Irql,
-                      IN KIRQL SynchronizeIrql,
-                      IN KINTERRUPT_MODE InterruptMode,
-                      IN BOOLEAN ShareVector,
-                      IN CHAR ProcessorNumber,
-                      IN BOOLEAN FloatingSave)
+KiI386PrepareInterruptDispatch(
+    _Inout_ PKINTERRUPT Interrupt)
 {
-    ULONG i;
-    PULONG DispatchCode = &Interrupt->DispatchCode[0], Patch = DispatchCode;
+    ULONG_PTR ObjectSlot = (ULONG_PTR)&KiInterruptTemplateObject - (ULONG_PTR)KiInterruptTemplate - sizeof(ULONG);
 
-    /* Set the Interrupt Header */
-    Interrupt->Type = InterruptObject;
-    Interrupt->Size = sizeof(KINTERRUPT);
-
-    /* Check if we got a spinlock */
-    if (SpinLock)
-    {
-        Interrupt->ActualLock = SpinLock;
-    }
-    else
-    {
-        /* Use the built-in one */
-        KeInitializeSpinLock(&Interrupt->SpinLock);
-        Interrupt->ActualLock = &Interrupt->SpinLock;
-    }
-
-    /* Set the other settings */
-    Interrupt->ServiceRoutine = ServiceRoutine;
-    Interrupt->ServiceContext = ServiceContext;
-    Interrupt->Vector = Vector;
-    Interrupt->Irql = Irql;
-    Interrupt->SynchronizeIrql = SynchronizeIrql;
-    Interrupt->Mode = InterruptMode;
-    Interrupt->ShareVector = ShareVector;
-    Interrupt->Number = ProcessorNumber;
-    Interrupt->FloatingSave = FloatingSave;
-    Interrupt->TickCount = MAXULONG;
-    Interrupt->DispatchCount = MAXULONG;
-
-    /* Loop the template in memory */
-    for (i = 0; i < DISPATCH_LENGTH; i++)
-    {
-        /* Copy the dispatch code */
-        *DispatchCode++ = ((PULONG)KiInterruptTemplate)[i];
-    }
-
-    /* Jump to the last 4 bytes */
-    Patch = (PULONG)((ULONG_PTR)Patch +
-                     ((ULONG_PTR)&KiInterruptTemplateObject -
-                      (ULONG_PTR)KiInterruptTemplate) - 4);
-
-    /* Apply the patch */
-    *Patch = PtrToUlong(Interrupt);
-
-    /* Disconnect it at first */
-    Interrupt->Connected = FALSE;
+    RtlCopyMemory(Interrupt->DispatchCode, (PVOID)KiInterruptTemplate, sizeof(Interrupt->DispatchCode));
+    *(PULONG)((ULONG_PTR)Interrupt->DispatchCode + ObjectSlot) = PtrToUlong(Interrupt);
 }
 
-/*
- * @implemented
- */
+static
+PVOID
+KiUnexpectedStubOf(
+    _In_ ULONG Vector)
+{
+    return (PVOID)((ULONG_PTR)&KiStartUnexpectedRange +
+                   (HalVectorToIDTEntry(Vector) - PRIMARY_VECTOR_BASE) * KiUnexpectedEntrySize);
+}
+
+/* A connected vector points at the DispatchCode of the interrupt that heads its chain */
+static
+PKINTERRUPT
+KiVectorHead(
+    _In_ ULONG Vector)
+{
+    PVOID Handler = KeQueryInterruptHandler(Vector);
+    PKINTERRUPT Head;
+
+    if (Handler == KiUnexpectedStubOf(Vector))
+        return NULL;
+
+    Head = CONTAINING_RECORD(Handler, KINTERRUPT, DispatchCode);
+    ASSERT(Head->Connected && (Head->Vector == Vector));
+    ASSERT((Head->DispatchAddress == (PVOID)KiInterruptDispatch) ||
+           (Head->DispatchAddress == (PVOID)KiChainedDispatch));
+    return Head;
+}
+
+/* A vector with a single interrupt skips the chain walk */
+static
+VOID
+KiRouteVector(
+    _Inout_ PKINTERRUPT Head)
+{
+    Head->DispatchAddress = IsListEmpty(&Head->InterruptListEntry) ? (PVOID)KiInterruptDispatch
+                                                                  : (PVOID)KiChainedDispatch;
+    KeRegisterInterruptHandler(Head->Vector, Head->DispatchCode);
+}
+
+static KSPIN_LOCK KiVectorLock;
+
+/* The IDT is per processor: run on the target and keep every other change of a vector out while this one is made */
+static
+KIRQL
+KiLockVectorOf(
+    _In_ PKINTERRUPT Interrupt)
+{
+    KIRQL OldIrql;
+
+    KeSetSystemAffinityThread((KAFFINITY)1 << Interrupt->Number);
+    OldIrql = KeRaiseIrqlToSynchLevel();
+    KiAcquireFlagLock(&KiVectorLock);
+    return OldIrql;
+}
+
+static
+VOID
+KiUnlockVector(
+    _In_ KIRQL OldIrql)
+{
+    KiReleaseFlagLock(&KiVectorLock);
+    KeLowerIrql(OldIrql);
+    KeRevertToUserAffinityThread();
+}
+
 BOOLEAN
 NTAPI
-KeConnectInterrupt(IN PKINTERRUPT Interrupt)
+KeConnectInterrupt(
+    _Inout_ PKINTERRUPT Interrupt)
 {
-    BOOLEAN Connected, Error, Status;
-    KIRQL Irql, OldIrql;
-    UCHAR Number;
-    ULONG Vector;
-    DISPATCH_INFO Dispatch;
+    BOOLEAN Connected = FALSE;
+    BOOLEAN Enabled = TRUE;
+    PKINTERRUPT Head;
+    KIRQL OldIrql;
 
-    /* Get data from interrupt */
-    Number = Interrupt->Number;
-    Vector = Interrupt->Vector;
-    Irql = Interrupt->Irql;
-
-    /* Validate the settings */
-    if ((Irql > HIGH_LEVEL) ||
-        (Number >= KeNumberProcessors) ||
-        (Interrupt->SynchronizeIrql < Irql) ||
-        (Interrupt->FloatingSave))
+    if ((Interrupt->Irql > HIGH_LEVEL) ||
+        (Interrupt->Number >= KeNumberProcessors) ||
+        (Interrupt->SynchronizeIrql < Interrupt->Irql) ||
+        Interrupt->FloatingSave)
     {
         return FALSE;
     }
 
-    if (Irql == PASSIVE_LEVEL)
+    if (Interrupt->Irql == PASSIVE_LEVEL)
         return KiConnectPassiveInterrupt(Interrupt);
 
-    /* Set defaults */
-    Connected = FALSE;
-    Error = FALSE;
+    OldIrql = KiLockVectorOf(Interrupt);
 
-    /* Set the system affinity and acquire the dispatcher lock */
-    KeSetSystemAffinityThread(1 << Number);
-    OldIrql = KiAcquireDispatcherLock();
-
-    /* Check if it's already been connected */
     if (!Interrupt->Connected)
     {
-        /* Get vector dispatching information */
-        KiGetVectorDispatch(Vector, &Dispatch);
-
-        /* Check if the vector is already connected */
-        if (Dispatch.Type == NoConnect)
+        Head = KiVectorHead(Interrupt->Vector);
+        if (Head == NULL)
         {
-            /* Do the connection */
-            Interrupt->Connected = Connected = TRUE;
-
-            /* Initialize the list */
             InitializeListHead(&Interrupt->InterruptListEntry);
-
-            /* Connect and enable the interrupt */
-            KiConnectVectorToInterrupt(Interrupt, NormalConnect);
-            Status = HalEnableSystemInterrupt(Vector, Irql, Interrupt->Mode);
-            if (!Status) Error = TRUE;
-        }
-        else if ((Dispatch.Type != UnknownConnect) &&
-                (Interrupt->ShareVector) &&
-                (Dispatch.Interrupt->ShareVector) &&
-                (Dispatch.Interrupt->Mode == Interrupt->Mode))
-        {
-            /* The vector is shared and the interrupts are compatible */
+            KiRouteVector(Interrupt);
             Interrupt->Connected = Connected = TRUE;
+            Enabled = HalEnableSystemInterrupt(Interrupt->Vector, Interrupt->Irql, Interrupt->Mode);
+        }
+        else if (Interrupt->ShareVector && Head->ShareVector && (Interrupt->Mode == Head->Mode))
+        {
+            ASSERT(Interrupt->Irql <= SYNCH_LEVEL);
+            ASSERT(!IsListEmpty(&Head->InterruptListEntry) || (Head->Mode != Latched));
 
-            /*
-             * Verify the IRQL for chained connect,
-             */
-#if defined(CONFIG_SMP)
-            ASSERT(Irql <= SYNCH_LEVEL);
-#else
-            ASSERT(Irql <= (IPI_LEVEL - 2));
-#endif
-
-            /* Check if this is the first chain */
-            if (Dispatch.Type != ChainConnect)
-            {
-                /* This is not supported */
-                ASSERT(Dispatch.Interrupt->Mode != Latched);
-
-                /* Setup the chainned handler */
-                KiConnectVectorToInterrupt(Dispatch.Interrupt, ChainConnect);
-            }
-
-            /* Insert into the interrupt list */
-            InsertTailList(&Dispatch.Interrupt->InterruptListEntry,
-                           &Interrupt->InterruptListEntry);
+            InsertTailList(&Head->InterruptListEntry, &Interrupt->InterruptListEntry);
+            KiRouteVector(Head);
+            Interrupt->Connected = Connected = TRUE;
         }
     }
 
-    /* Unlock the dispatcher and revert affinity */
-    KiReleaseDispatcherLock(OldIrql);
-    KeRevertToUserAffinityThread();
+    KiUnlockVector(OldIrql);
 
-    /* Check if we failed while trying to connect */
-    if ((Connected) && (Error))
+    if (Connected && !Enabled)
     {
         DPRINT1("HalEnableSystemInterrupt failed\n");
         KeDisconnectInterrupt(Interrupt);
         Connected = FALSE;
     }
 
-    /* Return to caller */
     return Connected;
 }
 
-/*
- * @implemented
- */
 BOOLEAN
 NTAPI
-KeDisconnectInterrupt(IN PKINTERRUPT Interrupt)
+KeDisconnectInterrupt(
+    _Inout_ PKINTERRUPT Interrupt)
 {
-    KIRQL OldIrql, Irql;
-    ULONG Vector;
-    DISPATCH_INFO Dispatch;
-    PKINTERRUPT NextInterrupt;
-    BOOLEAN State;
+    BOOLEAN WasConnected;
+    PKINTERRUPT Head, Next;
+    KIRQL OldIrql;
 
     if (Interrupt->Irql == PASSIVE_LEVEL)
         return KiDisconnectPassiveInterrupt(Interrupt);
 
-    /* Set the affinity */
-    KeSetSystemAffinityThread(1 << Interrupt->Number);
+    OldIrql = KiLockVectorOf(Interrupt);
 
-    /* Lock the dispatcher */
-    OldIrql = KiAcquireDispatcherLock();
-
-    /* Check if it's actually connected */
-    State = Interrupt->Connected;
-    if (State)
+    WasConnected = Interrupt->Connected;
+    if (WasConnected)
     {
-        /* Get the vector and IRQL */
-        Irql = Interrupt->Irql;
-        Vector = Interrupt->Vector;
+        Head = KiVectorHead(Interrupt->Vector);
+        ASSERT(Head != NULL);
 
-        /* Get vector dispatch data */
-        KiGetVectorDispatch(Vector, &Dispatch);
-
-        /* Check if it was chained */
-        if (Dispatch.Type == ChainConnect)
+        if (IsListEmpty(&Interrupt->InterruptListEntry))
         {
-            /* Check if the top-level interrupt is being removed */
-#if defined(CONFIG_SMP)
-            ASSERT(Irql <= SYNCH_LEVEL);
-#else
-            ASSERT(Irql <= (IPI_LEVEL - 2));
-#endif
-            if (Interrupt == Dispatch.Interrupt)
-            {
-                /* Get the next one */
-                Dispatch.Interrupt = CONTAINING_RECORD(Dispatch.Interrupt->
-                                                       InterruptListEntry.Flink,
-                                                       KINTERRUPT,
-                                                       InterruptListEntry);
-
-                /* Reconnect it */
-                KiConnectVectorToInterrupt(Dispatch.Interrupt, ChainConnect);
-            }
-
-            /* Remove it */
-            RemoveEntryList(&Interrupt->InterruptListEntry);
-
-            /* Get the next one */
-            NextInterrupt = CONTAINING_RECORD(Dispatch.Interrupt->
-                                              InterruptListEntry.Flink,
-                                              KINTERRUPT,
-                                              InterruptListEntry);
-
-            /* Check if this is the only one left */
-            if (Dispatch.Interrupt == NextInterrupt)
-            {
-                /* Connect it in non-chained mode */
-                KiConnectVectorToInterrupt(Dispatch.Interrupt, NormalConnect);
-            }
+            /* Last one on the vector: give it back to the unexpected-interrupt stub */
+            ASSERT(Head == Interrupt);
+            HalDisableSystemInterrupt(Interrupt->Vector, Interrupt->Irql);
+            KeRegisterInterruptHandler(Interrupt->Vector, KiUnexpectedStubOf(Interrupt->Vector));
         }
         else
         {
-            /* Only one left, disable and remove it */
-            HalDisableSystemInterrupt(Interrupt->Vector, Irql);
-            KiConnectVectorToInterrupt(Interrupt, NoConnect);
+            ASSERT(Interrupt->Irql <= SYNCH_LEVEL);
+            Next = CONTAINING_RECORD(Interrupt->InterruptListEntry.Flink, KINTERRUPT, InterruptListEntry);
+            RemoveEntryList(&Interrupt->InterruptListEntry);
+            KiRouteVector((Head == Interrupt) ? Next : Head);
         }
 
-        /* Disconnect it */
         Interrupt->Connected = FALSE;
     }
 
-    /* Unlock the dispatcher and revert affinity */
-    KiReleaseDispatcherLock(OldIrql);
-    KeRevertToUserAffinityThread();
-
-    /* Return to caller */
-    return State;
-}
-
-/*
- * @implemented
- */
-BOOLEAN
-NTAPI
-KeSynchronizeExecution(IN OUT PKINTERRUPT Interrupt,
-                       IN PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
-                       IN PVOID SynchronizeContext OPTIONAL)
-{
-    BOOLEAN Success;
-    KIRQL OldIrql;
-
-    if (Interrupt->Irql == PASSIVE_LEVEL)
-        return KiSynchronizePassiveInterrupt(Interrupt, SynchronizeRoutine, SynchronizeContext);
-
-    /* Raise IRQL */
-    KeRaiseIrql(Interrupt->SynchronizeIrql,
-                &OldIrql);
-
-    /* Acquire interrupt spinlock */
-    KeAcquireSpinLockAtDpcLevel(Interrupt->ActualLock);
-
-    /* Call the routine */
-    Success = SynchronizeRoutine(SynchronizeContext);
-
-    /* Release lock */
-    KeReleaseSpinLockFromDpcLevel(Interrupt->ActualLock);
-
-    /* Lower IRQL */
-    KeLowerIrql(OldIrql);
-
-    /* Return status */
-    return Success;
+    KiUnlockVector(OldIrql);
+    return WasConnected;
 }
 
 BOOLEAN
@@ -637,5 +354,3 @@ KiSetClockDeadline(
     UNREFERENCED_PARAMETER(InterruptTime);
     return FALSE;
 }
-
-/* EOF */

@@ -391,8 +391,9 @@ static NTSTATUS ReceiveActivity( PAFD_FCB FCB, PIRP Irp ) {
             UnlockBuffers( RecvReq->BufferArray,
                            RecvReq->BufferCount, FALSE );
 
-            /* Unexpected disconnect by the remote host or graceful disconnect */
-            Status = FCB->LastReceiveStatus;
+            /* A local receive shutdown must report WSAESHUTDOWN, not the peer's status */
+            Status = FCB->ReceiveShutdown ? STATUS_END_OF_FILE
+                                          : FCB->LastReceiveStatus;
 
             NextIrp->IoStatus.Status = Status;
             NextIrp->IoStatus.Information = 0;
@@ -536,7 +537,6 @@ NTSTATUS NTAPI ReceiveComplete
     return STATUS_SUCCESS;
 }
 
-#define AFD_CMSG32_HEADER_LENGTH (3 * sizeof(ULONG))
 #define AFD_CMSG32_SPACE(Length) (AFD_CMSG32_HEADER_LENGTH + (((Length) + sizeof(ULONG) - 1) & ~(sizeof(ULONG) - 1)))
 
 static UINT
@@ -661,7 +661,12 @@ SatisfyPacketRecvRequest( PAFD_FCB FCB, PIRP Irp,
         MmUnmapLockedPages(Map[i + 4].BufferAddress, Map[i + 4].Mdl);
     }
 
-    if (!(MsgFlags & (MSG_TRUNC | MSG_CTRUNC)))
+    if (DatagramRecv->Status != STATUS_SUCCESS)
+    {
+        /* This entry reports a datagram the socket sent and nobody took */
+        Status = Irp->IoStatus.Status = DatagramRecv->Status;
+    }
+    else if (!(MsgFlags & (MSG_TRUNC | MSG_CTRUNC)))
     {
         /* We copied the whole datagram */
         Status = Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -737,6 +742,13 @@ AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     if( FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS )
     {
+        if (FCB->TdiReceiveClosed)
+        {
+            AFD_DbgPrint(MIN_TRACE,("Receive closed\n"));
+            UnlockBuffers(RecvReq->BufferArray, RecvReq->BufferCount, FALSE);
+            return UnlockAndMaybeComplete(FCB, STATUS_END_OF_FILE, Irp, 0);
+        }
+
         if (IsListEmpty(&FCB->DatagramList))
         {
             Status = AfdRearmDatagram(FCB);
@@ -965,6 +977,7 @@ PacketSocketRecvProcess(
     UINT ControlLen = 0;
     UINT DGSize;
     PLIST_ENTRY NextIrpEntry, DatagramRecvEntry;
+    BOOLEAN Unreachable = (Irp->IoStatus.Status == STATUS_PORT_UNREACHABLE);
 
     ASSERT(FCB->ReceiveIrp.InFlightRequest == Irp);
     FCB->ReceiveIrp.InFlightRequest = NULL;
@@ -997,7 +1010,7 @@ PacketSocketRecvProcess(
         return STATUS_FILE_CLOSED;
     }
 
-    if (Irp->IoStatus.Status != STATUS_SUCCESS)
+    if (Irp->IoStatus.Status != STATUS_SUCCESS && !Unreachable)
     {
         if (FCB->TdiRundownEvent) AfdSignalTdiRundown(FCB);
         SocketStateUnlock(FCB);
@@ -1028,6 +1041,11 @@ PacketSocketRecvProcess(
         (FCB->Recv.Size ? FCB->Recv.Content >= FCB->Recv.Size : !IsListEmpty(&FCB->DatagramList)))
         goto SatisfyRequests;
 
+    /* One queued report is enough to fail the next receive */
+    if (Unreachable && !IsListEmpty(&FCB->DatagramList) &&
+        CONTAINING_RECORD(FCB->DatagramList.Blink, AFD_STORED_DATAGRAM, ListEntry)->Status != STATUS_SUCCESS)
+        goto SatisfyRequests;
+
     DGSize = FIELD_OFFSET(AFD_STORED_DATAGRAM, Buffer) +
              ALIGN_UP_BY(Irp->IoStatus.Information, MAX_NATURAL_ALIGNMENT) + ControlLen;
     DatagramRecv = ExAllocatePoolWithTag(NonPagedPool,
@@ -1035,6 +1053,7 @@ PacketSocketRecvProcess(
                                          TAG_AFD_STORED_DATAGRAM);
 
     if( DatagramRecv ) {
+        DatagramRecv->Status = Irp->IoStatus.Status;
         DatagramRecv->Len = Irp->IoStatus.Information;
         RtlCopyMemory( DatagramRecv->Buffer, FCB->Recv.Window,
                        DatagramRecv->Len );
@@ -1107,14 +1126,15 @@ SatisfyRequests:
     if( !IsListEmpty( &FCB->DatagramList ) && IsListEmpty(&FCB->PendingIrpList[FUNCTION_RECV]) ) {
         AFD_DbgPrint(MID_TRACE,("Signalling\n"));
         FCB->PollState |= AFD_EVENT_RECEIVE;
-        FCB->PollStatus[FD_READ_BIT] = STATUS_SUCCESS;
+        FCB->PollStatus[FD_READ_BIT] =
+            CONTAINING_RECORD(FCB->DatagramList.Flink, AFD_STORED_DATAGRAM, ListEntry)->Status;
         PollReeval( FCB->DeviceExt, FCB->FileObject );
     } else
         FCB->PollState &= ~AFD_EVENT_RECEIVE;
 
     AfdTryApplyPendingReceiveWindow(FCB);
 
-    if (NT_SUCCESS(Irp->IoStatus.Status))
+    if (NT_SUCCESS(Irp->IoStatus.Status) || Unreachable)
         AfdRearmDatagram(FCB);
 
     if (FCB->TdiRundownEvent) AfdSignalTdiRundown(FCB);
@@ -1198,7 +1218,7 @@ AfdPacketSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     if (FCB->TdiReceiveClosed)
     {
         AFD_DbgPrint(MIN_TRACE,("Receive closed\n"));
-        return UnlockAndMaybeComplete(FCB, STATUS_FILE_CLOSED, Irp, 0);
+        return UnlockAndMaybeComplete(FCB, STATUS_END_OF_FILE, Irp, 0);
     }
 
     if( !(RecvReq = LockRequest( Irp, IrpSp, FALSE, &LockMode )) )
@@ -1244,7 +1264,8 @@ AfdPacketSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         if (!IsListEmpty(&FCB->DatagramList))
         {
             FCB->PollState |= AFD_EVENT_RECEIVE;
-            FCB->PollStatus[FD_READ_BIT] = STATUS_SUCCESS;
+            FCB->PollStatus[FD_READ_BIT] =
+                CONTAINING_RECORD(FCB->DatagramList.Flink, AFD_STORED_DATAGRAM, ListEntry)->Status;
             PollReeval( FCB->DeviceExt, FCB->FileObject );
         }
         else

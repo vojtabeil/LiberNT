@@ -116,6 +116,27 @@ RtlpLookupDynamicFunctionEntry(
     _Out_ PDWORD64 ImageBase,
     _In_ PUNWIND_HISTORY_TABLE HistoryTable);
 
+/*
+ * An entry whose UnwindData has RUNTIME_FUNCTION_INDIRECT set does not point to unwind data but
+ * to another RUNTIME_FUNCTION in the same image, the one whose unwind data applies. MSVC emits
+ * them for code it moved away from the rest of its function (cold blocks, outlined parts); the
+ * .NET Framework's clr.dll has some 10000 of them. Unwinding through such code with the entry
+ * itself reads its target as UNWIND_INFO and restores the wrong registers.
+ */
+static
+PRUNTIME_FUNCTION
+RtlpFollowIndirectEntry(
+    _In_opt_ PRUNTIME_FUNCTION FunctionEntry,
+    _In_ DWORD64 ImageBase)
+{
+    if (FunctionEntry && (FunctionEntry->UnwindData & RUNTIME_FUNCTION_INDIRECT))
+    {
+        FunctionEntry = (PRUNTIME_FUNCTION)(ImageBase +
+                                            (FunctionEntry->UnwindData & ~(ULONG)RUNTIME_FUNCTION_INDIRECT));
+    }
+    return FunctionEntry;
+}
+
 /*! RtlLookupFunctionEntry
  * \brief Locates the RUNTIME_FUNCTION entry corresponding to a code address.
  * \ref https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry
@@ -138,7 +159,8 @@ RtlLookupFunctionEntry(
     /* If no table is found, try dynamic function tables */
     if (!FunctionTable)
     {
-        return RtlpLookupDynamicFunctionEntry(ControlPc, ImageBase, HistoryTable);
+        FunctionEntry = RtlpLookupDynamicFunctionEntry(ControlPc, ImageBase, HistoryTable);
+        return RtlpFollowIndirectEntry(FunctionEntry, *ImageBase);
     }
 
     /* Use relative virtual address */
@@ -165,8 +187,7 @@ RtlLookupFunctionEntry(
         else
         {
             /* ControlPc is within limits, return entry */
-            /* TODO: follow RUNTIME_FUNCTION_INDIRECT entries */
-            return FunctionEntry;
+            return RtlpFollowIndirectEntry(FunctionEntry, *ImageBase);
         }
     }
 
@@ -445,6 +466,13 @@ RtlpTryToUnwindEpilog(
     /* Loop the following instructions before the ret */
     BeginAddress = FunctionEntry->BeginAddress + ImageBase;
     EndAddress = FunctionEntry->EndAddress + ImageBase;
+    if (ControlPc < BeginAddress || ControlPc >= EndAddress)
+    {
+        /* Code moved out of its function (see RtlVirtualUnwind): its end is not known, so
+           only the instructions decide. A jump back into the function is still recognized
+           below as not ending an epilog. */
+        EndAddress = MAXULONG64;
+    }
     while ((DWORD64)InstrPtr < EndAddress)
     {
         Instr = *(DWORD*)InstrPtr;
@@ -597,12 +625,10 @@ RtlVirtualUnwind(
     /* Get relative virtual address */
     ControlRva = ControlPc - ImageBase;
 
-    /* Sanity checks */
-    if ( (ControlRva < FunctionEntry->BeginAddress) ||
-         (ControlRva >= FunctionEntry->EndAddress) )
-    {
-        return NULL;
-    }
+    /* ControlPc can be outside the entry: for code moved out of its function, the lookup
+       follows the RUNTIME_FUNCTION_INDIRECT entry to the function's own entry. Such code is
+       neither prolog nor in the function's range, and the offset below wraps around to a value
+       past every prolog, so it is unwound as function body - as on Windows. */
 
     /* Get a pointer to the unwind info */
     UnwindInfo = RVA(ImageBase, FunctionEntry->UnwindData);

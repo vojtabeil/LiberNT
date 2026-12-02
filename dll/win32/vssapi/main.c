@@ -102,3 +102,28 @@ HRESULT WINAPI VSSAPI_CreateVssBackupComponents( IVssBackupComponents **backup )
 
     return CreateVssBackupComponentsInternal(backup);
 }
+
+/******************************************************************
+ *  CreateWriter (VSSAPI.@)
+ *
+ * Creates the internal object behind a CVssWriter that the writer's inline
+ * methods (Initialize, Subscribe) call. There is no Volume Shadow Copy service
+ * here for a writer to subscribe to, so no writer can be created; the callers
+ * (the Message Queuing service among them) report that and run without one.
+ */
+HRESULT WINAPI CreateWriter( void *writer, void **internal )
+{
+    FIXME( "%p, %p: no VSS service\n", writer, internal );
+    if (internal) *internal = NULL;
+    return E_NOTIMPL;
+}
+
+/******************************************************************
+ *  CreateWriterEx (VSSAPI.@)
+ */
+HRESULT WINAPI CreateWriterEx( void *writer, void **internal )
+{
+    FIXME( "%p, %p: no VSS service\n", writer, internal );
+    if (internal) *internal = NULL;
+    return E_NOTIMPL;
+}

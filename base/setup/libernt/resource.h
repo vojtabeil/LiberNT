@@ -14,6 +14,10 @@
 #define IDB_LOGO            102
 #define IDB_LOGOMASK        103
 
+/* Data */
+#define IDR_FILESECURITY    120
+#define IDR_COMPONENTFILES  121
+
 /* Icons */
 #define IDI_MAIN            3000
 
@@ -250,6 +254,7 @@
 #define IDS_NEXTBTN                 5509
 #define IDS_CANCELBTN               5510
 #define IDS_CLOSEBTN                5511
+#define IDS_SKIPBTN                 5512
 
 #define IDS_DISK_COL_NAME           5520
 #define IDS_DISK_COL_TOTAL          5521
@@ -326,7 +331,6 @@
 #define IDS_OOBE_APPS_SPACE         5624
 #define IDS_OOBE_APPS_NOSPACE       5625
 #define IDS_OOBE_APPS_NOSPACE_TEXT  5626
-#define IDS_OOBE_INSTALL_DRIVERS    5627
 #define IDS_APPS_INSTALLED          5628
 
 #define IDS_TYPETITLE               5700
@@ -452,3 +456,9 @@
 #define IDS_HOST_LOWSPACE            5949
 #define IDS_HOST_VOLUMEERRORS        5950
 #define IDS_HOST_CHECKINGSIZE        5951
+#define IDS_HOST_IMAGENOTE           5952
+#define IDS_HOST_READY_IMAGE         5953
+#define IDS_HOST_IMAGEPROCESSTITLE   5954
+#define IDS_HOST_STEP_INSTALLBOOT    5955
+#define IDS_HOST_INSTALLEDTITLE      5956
+#define IDS_HOST_INSTALLED           5957

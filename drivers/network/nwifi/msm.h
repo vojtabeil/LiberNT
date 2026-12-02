@@ -77,6 +77,7 @@ typedef struct _NWIFI_MSM
     NWIFI_MSM_STATE  State;
     BOOLEAN          Roaming;
     BOOLEAN          Reassociating;
+    BOOLEAN          LowerOperating;
 
     /* Currently-selected / associated BSS. */
     DOT11_MAC_ADDRESS CurrentBssid;
@@ -248,6 +249,8 @@ VOID NwifiSupplicantSetAssociation(
     _In_reads_bytes_(6) PUCHAR ApMac,
     _In_reads_bytes_opt_(RequestIeLength) PUCHAR RequestIes,
     _In_ ULONG RequestIeLength);
+
+VOID NwifiSupplicantReplayEapol(_In_ PNWIFI_MSM Msm);
 
 /* Feed an EAPOL-Key frame to the supplicant; transmits any reply and, on
  * COMPLETED, installs the derived PTK/GTK.  Returns TRUE if consumed. */

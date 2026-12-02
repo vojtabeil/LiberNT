@@ -173,14 +173,71 @@ typedef [v1_enum] enum tag_WBEMSTATUS
     WBEM_E_ENCRYPTED_CONNECTION_REQUIRED    = 0x80041087,
     WBEM_E_PROVIDER_TIMED_OUT               = 0x80041088,
     WBEM_E_NO_KEY                           = 0x80041089,
-    WBEM_E_PROVIDER_DISABLED                = 0x8004108a
+    WBEM_E_PROVIDER_DISABLED                = 0x8004108a,
+    WBEMESS_E_REGISTRATION_TOO_BROAD        = 0x80042001,
+    WBEMESS_E_REGISTRATION_TOO_PRECISE      = 0x80042002,
+    WBEMESS_E_AUTHZ_NOT_PRIVILEGED          = 0x80042003,
+    WBEMMOF_E_EXPECTED_QUALIFIER_NAME       = 0x80044001,
+    WBEMMOF_E_EXPECTED_SEMI                 = 0x80044002,
+    WBEMMOF_E_EXPECTED_OPEN_BRACE           = 0x80044003,
+    WBEMMOF_E_EXPECTED_CLOSE_BRACE          = 0x80044004,
+    WBEMMOF_E_EXPECTED_CLOSE_BRACKET        = 0x80044005,
+    WBEMMOF_E_EXPECTED_CLOSE_PAREN          = 0x80044006,
+    WBEMMOF_E_ILLEGAL_CONSTANT_VALUE        = 0x80044007,
+    WBEMMOF_E_EXPECTED_TYPE_IDENTIFIER      = 0x80044008,
+    WBEMMOF_E_EXPECTED_OPEN_PAREN           = 0x80044009,
+    WBEMMOF_E_UNRECOGNIZED_TOKEN            = 0x8004400a,
+    WBEMMOF_E_UNRECOGNIZED_TYPE             = 0x8004400b,
+    WBEMMOF_E_EXPECTED_PROPERTY_NAME        = 0x8004400c,
+    WBEMMOF_E_TYPEDEF_NOT_SUPPORTED         = 0x8004400d,
+    WBEMMOF_E_UNEXPECTED_ALIAS              = 0x8004400e,
+    WBEMMOF_E_UNEXPECTED_ARRAY_INIT         = 0x8004400f,
+    WBEMMOF_E_INVALID_AMENDMENT_SYNTAX      = 0x80044010,
+    WBEMMOF_E_INVALID_DUPLICATE_AMENDMENT   = 0x80044011,
+    WBEMMOF_E_INVALID_PRAGMA                = 0x80044012,
+    WBEMMOF_E_INVALID_NAMESPACE_SYNTAX      = 0x80044013,
+    WBEMMOF_E_EXPECTED_CLASS_NAME           = 0x80044014,
+    WBEMMOF_E_TYPE_MISMATCH                 = 0x80044015,
+    WBEMMOF_E_EXPECTED_ALIAS_NAME           = 0x80044016,
+    WBEMMOF_E_INVALID_CLASS_DECLARATION     = 0x80044017,
+    WBEMMOF_E_INVALID_INSTANCE_DECLARATION  = 0x80044018,
+    WBEMMOF_E_EXPECTED_DOLLAR               = 0x80044019,
+    WBEMMOF_E_CIMTYPE_QUALIFIER             = 0x8004401a,
+    WBEMMOF_E_DUPLICATE_PROPERTY            = 0x8004401b,
+    WBEMMOF_E_INVALID_NAMESPACE_SPECIFICATION= 0x8004401c,
+    WBEMMOF_E_OUT_OF_RANGE                  = 0x8004401d,
+    WBEMMOF_E_INVALID_FILE                  = 0x8004401e,
+    WBEMMOF_E_ALIASES_IN_EMBEDDED           = 0x8004401f,
+    WBEMMOF_E_NULL_ARRAY_ELEM               = 0x80044020,
+    WBEMMOF_E_DUPLICATE_QUALIFIER           = 0x80044021,
+    WBEMMOF_E_EXPECTED_FLAVOR_TYPE          = 0x80044022,
+    WBEMMOF_E_INCOMPATIBLE_FLAVOR_TYPES     = 0x80044023,
+    WBEMMOF_E_MULTIPLE_ALIASES              = 0x80044024,
+    WBEMMOF_E_INCOMPATIBLE_FLAVOR_TYPES2    = 0x80044025,
+    WBEMMOF_E_NO_ARRAYS_RETURNED            = 0x80044026,
+    WBEMMOF_E_MUST_BE_IN_OR_OUT             = 0x80044027,
+    WBEMMOF_E_INVALID_FLAGS_SYNTAX          = 0x80044028,
+    WBEMMOF_E_EXPECTED_BRACE_OR_BAD_TYPE    = 0x80044029,
+    WBEMMOF_E_UNSUPPORTED_CIMV22_QUAL_VALUE = 0x8004402a,
+    WBEMMOF_E_UNSUPPORTED_CIMV22_DATA_TYPE  = 0x8004402b,
+    WBEMMOF_E_INVALID_DELETEINSTANCE_SYNTAX = 0x8004402c,
+    WBEMMOF_E_INVALID_QUALIFIER_SYNTAX      = 0x8004402d,
+    WBEMMOF_E_QUALIFIER_USED_OUTSIDE_SCOPE  = 0x8004402e,
+    WBEMMOF_E_ERROR_CREATING_TEMP_FILE      = 0x8004402f,
+    WBEMMOF_E_ERROR_INVALID_INCLUDE_FILE    = 0x80044030,
+    WBEMMOF_E_INVALID_DELETECLASS_SYNTAX    = 0x80044031
 } WBEMSTATUS;
 
 typedef [v1_enum] enum tag_WBEM_STATUS_TYPE
 {
     WBEM_STATUS_COMPLETE     = 0,
     WBEM_STATUS_REQUIREMENTS = 1,
-    WBEM_STATUS_PROGRESS     = 2
+    WBEM_STATUS_PROGRESS     = 2,
+    WBEM_STATUS_LOGGING_INFORMATION = 0x100,
+    WBEM_STATUS_LOGGING_INFORMATION_PROVIDER = 0x200,
+    WBEM_STATUS_LOGGING_INFORMATION_HOST = 0x400,
+    WBEM_STATUS_LOGGING_INFORMATION_REPOSITORY = 0x800,
+    WBEM_STATUS_LOGGING_INFORMATION_ESS = 0x1000,
 } WBEM_STATUS_TYPE;
 
 typedef [v1_enum] enum tag_WBEM_TIMEOUT_TYPE
@@ -225,6 +282,25 @@ typedef [v1_enum] enum tag_WBEM_FLAVOR_TYPE
     WBEM_FLAVOR_AMENDED                         = 0x80,
     WBEM_FLAVOR_MASK_AMENDED                    = 0x80
 } WBEM_FLAVOR_TYPE;
+
+typedef [v1_enum] enum tag_WBEM_QUERY_FLAG_TYPE
+{
+    WBEM_FLAG_DEEP      = 0,
+    WBEM_FLAG_SHALLOW   = 1,
+    WBEM_FLAG_PROTOTYPE = 2
+} WBEM_QUERY_FLAG_TYPE;
+
+typedef [v1_enum] enum tag_WBEM_CHANGE_FLAG_TYPE
+{
+    WBEM_FLAG_CREATE_OR_UPDATE  = 0,
+    WBEM_FLAG_UPDATE_ONLY       = 0x1,
+    WBEM_FLAG_CREATE_ONLY       = 0x2,
+    WBEM_FLAG_UPDATE_COMPATIBLE = 0,
+    WBEM_FLAG_UPDATE_SAFE_MODE  = 0x20,
+    WBEM_FLAG_UPDATE_FORCE_MODE = 0x40,
+    WBEM_MASK_UPDATE_MODE       = 0x60,
+    WBEM_FLAG_ADVISORY          = 0x10000
+} WBEM_CHANGE_FLAG_TYPE;
 
 typedef [v1_enum] enum tag_WBEM_GENUS_TYPE
 {
@@ -336,7 +412,9 @@ typedef [v1_enum] enum tag_WBEM_GENERIC_FLAG_TYPE
     WBEM_FLAG_DIRECT_READ               = 0x200,
     WBEM_MASK_RESERVED_FLAGS            = 0x1f000,
     WBEM_FLAG_USE_AMENDED_QUALIFIERS    = 0x20000,
-    WBEM_FLAG_STRONG_VALIDATION         = 0x100000
+    WBEM_FLAG_STRONG_VALIDATION         = 0x100000,
+    WBEM_RETURN_WHEN_COMPLETE = 0,
+    WBEM_RETURN_IMMEDIATELY = 0x10,
 } WBEM_GENERIC_FLAG_TYPE;
 
 [
@@ -393,8 +471,8 @@ interface IWbemServices : IUnknown
         [in] const BSTR strNamespace,
         [in] long lFlags,
         [in] IWbemContext *pCtx,
-        [out] IWbemServices **ppWorkingNamespace,
-        [out] IWbemCallResult **ppResult);
+        [in, out, unique] IWbemServices **ppWorkingNamespace,
+        [in, out, unique] IWbemCallResult **ppResult);
 
     HRESULT CancelAsyncCall(
         [in] IWbemObjectSink *pSink);
@@ -407,8 +485,8 @@ interface IWbemServices : IUnknown
         [in] const BSTR strObjectPath,
         [in] long lFlags,
         [in] IWbemContext *pCtx,
-        [out] IWbemClassObject **ppObject,
-        [out] IWbemCallResult **ppCallResult);
+        [in, out, unique] IWbemClassObject **ppObject,
+        [in, out, unique] IWbemCallResult **ppCallResult);
 
     HRESULT GetObjectAsync(
         [in] const BSTR strObjectPath,
@@ -420,7 +498,7 @@ interface IWbemServices : IUnknown
         [in] IWbemClassObject *pObject,
         [in] long lFlags,
         [in] IWbemContext *pCtx,
-        [out] IWbemCallResult **ppCallResult);
+        [in, out, unique] IWbemCallResult **ppCallResult);
 
     HRESULT PutClassAsync(
         [in] IWbemClassObject *pObject,
@@ -432,7 +510,7 @@ interface IWbemServices : IUnknown
         [in] const BSTR strClass,
         [in] long lFlags,
         [in] IWbemContext *pCtx,
-        [out] IWbemCallResult **ppCallResult);
+        [in, out, unique] IWbemCallResult **ppCallResult);
 
     HRESULT DeleteClassAsync(
         [in] const BSTR strClass,
@@ -456,7 +534,7 @@ interface IWbemServices : IUnknown
         [in] IWbemClassObject *pInst,
         [in] long lFlags,
         [in] IWbemContext *pCtx,
-        [out] IWbemCallResult **ppCallResult);
+        [in, out, unique] IWbemCallResult **ppCallResult);
 
     HRESULT PutInstanceAsync(
         [in] IWbemClassObject *pInst,
@@ -468,7 +546,7 @@ interface IWbemServices : IUnknown
         [in] const BSTR strObjectPath,
         [in] long lFlags,
         [in] IWbemContext *pCtx,
-        [out] IWbemCallResult **ppCallResult);
+        [in, out, unique] IWbemCallResult **ppCallResult);
 
     HRESULT DeleteInstanceAsync(
         [in] const BSTR strObjectPath,
@@ -522,8 +600,8 @@ interface IWbemServices : IUnknown
         [in] long lFlags,
         [in] IWbemContext *pCtx,
         [in] IWbemClassObject *pInParams,
-        [out] IWbemClassObject **ppOutParams,
-        [out] IWbemCallResult **ppCallResult);
+        [in, out, unique] IWbemClassObject **ppOutParams,
+        [in, out, unique] IWbemCallResult **ppCallResult);
 
     HRESULT ExecMethodAsync(
         [in] const BSTR strObjectPath,
@@ -733,7 +811,6 @@ interface IWbemQualifierSet : IUnknown
     HRESULT EndEnumeration();
 }
 
-
 typedef [v1_enum] enum tag_WBEM_UNSECAPP_FLAG_TYPE
 {
     WBEM_FLAG_UNSECAPP_DEFAULT_CHECK_ACCESS,
@@ -902,6 +979,76 @@ interface IWbemConfigureRefresher : IUnknown
         [out] long *plId);
 };
 
+typedef struct tag_CompileStatusInfo
+{
+    long lPhaseError;
+    HRESULT hRes;
+    long ObjectNum;
+    long FirstLine;
+    long LastLine;
+    DWORD dwOutFlags;
+} WBEM_COMPILE_STATUS_INFO;
+
+typedef [v1_enum] enum tag_WBEM_COMPILER_OPTIONS
+{
+    WBEM_FLAG_CHECK_ONLY       = 0x1,
+    WBEM_FLAG_AUTORECOVER      = 0x2,
+    WBEM_FLAG_WMI_CHECK        = 0x4,
+    WBEM_FLAG_CONSOLE_PRINT    = 0x8,
+    WBEM_FLAG_DONT_ADD_TO_LIST = 0x10,
+    WBEM_FLAG_SPLIT_FILES      = 0x20,
+    WBEM_FLAG_STORE_FILE       = 0x100
+} WBEM_COMPILER_OPTIONS;
+
+[
+    object,
+    restricted,
+    local,
+    uuid(6daf974e-2e37-11d2-aec9-00c04fb68820)
+]
+interface IMofCompiler : IUnknown
+{
+    HRESULT CompileFile(
+        [in, string] LPWSTR FileName,
+        [in, string] LPWSTR ServerAndNamespace,
+        [in, string] LPWSTR User,
+        [in, string] LPWSTR Authority,
+        [in, string] LPWSTR Password,
+        [in] LONG lOptionFlags,
+        [in] LONG lClassFlags,
+        [in] LONG lInstanceFlags,
+        [in, out] WBEM_COMPILE_STATUS_INFO *pInfo);
+
+    HRESULT CompileBuffer(
+        [in] long BuffSize,
+        [in, size_is(BuffSize)] BYTE *pBuffer,
+        [in, string] LPWSTR ServerAndNamespace,
+        [in, string] LPWSTR User,
+        [in, string] LPWSTR Authority,
+        [in, string] LPWSTR Password,
+        [in] LONG lOptionFlags,
+        [in] LONG lClassFlags,
+        [in] LONG lInstanceFlags,
+        [in, out] WBEM_COMPILE_STATUS_INFO *pInfo);
+
+    HRESULT CreateBMOF(
+        [in, string] LPWSTR TextFileName,
+        [in, string] LPWSTR BMOFFileName,
+        [in, string] LPWSTR ServerAndNamespace,
+        [in] LONG lOptionFlags,
+        [in] LONG lClassFlags,
+        [in] LONG lInstanceFlags,
+        [in, out] WBEM_COMPILE_STATUS_INFO *pInfo);
+};
+
+[
+    uuid(6daf9757-2e37-11d2-aec9-00c04fb68820)
+]
+coclass MofCompiler
+{
+    interface IMofCompiler;
+};
+
 [
     uuid(49bd2028-1523-11d1-ad79-00c04fd8fdff)
 ]
@@ -945,3 +1092,208 @@ coclass WbemContext
 {
     interface IWbemContext;
 }
+
+cpp_quote("enum tag_WBEM_BACKUP_RESTORE_FLAGS")
+cpp_quote("{")
+cpp_quote("    WBEM_FLAG_BACKUP_RESTORE_DEFAULT = 0,")
+cpp_quote("    WBEM_FLAG_BACKUP_RESTORE_FORCE_SHUTDOWN = 1,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_COMPARISON_FLAG")
+cpp_quote("{")
+cpp_quote("    WBEM_COMPARISON_INCLUDE_ALL = 0,")
+cpp_quote("    WBEM_FLAG_IGNORE_QUALIFIERS = 1,")
+cpp_quote("    WBEM_FLAG_IGNORE_OBJECT_SOURCE = 2,")
+cpp_quote("    WBEM_FLAG_IGNORE_DEFAULT_VALUES = 4,")
+cpp_quote("    WBEM_FLAG_IGNORE_CLASS = 8,")
+cpp_quote("    WBEM_FLAG_IGNORE_CASE = 0x10,")
+cpp_quote("    WBEM_FLAG_IGNORE_FLAVOR = 0x20,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_CONNECT_OPTIONS")
+cpp_quote("{")
+cpp_quote("    WBEM_FLAG_CONNECT_REPOSITORY_ONLY = 0x40,")
+cpp_quote("    WBEM_FLAG_CONNECT_USE_MAX_WAIT = 0x80,")
+cpp_quote("    WBEM_FLAG_CONNECT_PROVIDERS = 0x100,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_INFORMATION_FLAG_TYPE")
+cpp_quote("{")
+cpp_quote("    WBEM_FLAG_SHORT_NAME = 1,")
+cpp_quote("    WBEM_FLAG_LONG_NAME = 2,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_LIMITATION_FLAG_TYPE")
+cpp_quote("{")
+cpp_quote("    WBEM_FLAG_EXCLUDE_OBJECT_QUALIFIERS = 0x10,")
+cpp_quote("    WBEM_FLAG_EXCLUDE_PROPERTY_QUALIFIERS = 0x20,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_LIMITS")
+cpp_quote("{")
+cpp_quote("    WBEM_MAX_IDENTIFIER = 0x1000,")
+cpp_quote("    WBEM_MAX_QUERY = 0x4000,")
+cpp_quote("    WBEM_MAX_PATH = 0x2000,")
+cpp_quote("    WBEM_MAX_OBJECT_NESTING = 0x40,")
+cpp_quote("    WBEM_MAX_USER_PROPERTIES = 0x400,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_LOCKING")
+cpp_quote("{")
+cpp_quote("    WBEM_FLAG_ALLOW_READ = 1,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_SECURITY_FLAGS")
+cpp_quote("{")
+cpp_quote("    WBEM_ENABLE = 1,")
+cpp_quote("    WBEM_METHOD_EXECUTE = 2,")
+cpp_quote("    WBEM_FULL_WRITE_REP = 4,")
+cpp_quote("    WBEM_PARTIAL_WRITE_REP = 8,")
+cpp_quote("    WBEM_WRITE_PROVIDER = 0x10,")
+cpp_quote("    WBEM_REMOTE_ACCESS = 0x20,")
+cpp_quote("    WBEM_RIGHT_SUBSCRIBE = 0x40,")
+cpp_quote("    WBEM_RIGHT_PUBLISH = 0x80,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_SHUTDOWN_FLAGS")
+cpp_quote("{")
+cpp_quote("    WBEM_SHUTDOWN_UNLOAD_COMPONENT = 1,")
+cpp_quote("    WBEM_SHUTDOWN_WMI = 2,")
+cpp_quote("    WBEM_SHUTDOWN_OS = 3,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEM_TEXT_FLAG_TYPE")
+cpp_quote("{")
+cpp_quote("    WBEM_FLAG_NO_FLAVORS = 1,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WBEMSTATUS_FORMAT")
+cpp_quote("{")
+cpp_quote("    WBEMSTATUS_FORMAT_NEWLINE = 0,")
+cpp_quote("    WBEMSTATUS_FORMAT_NO_NEWLINE = 1,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("enum tag_WMI_OBJ_TEXT")
+cpp_quote("{")
+cpp_quote("    WMI_OBJ_TEXT_CIM_DTD_2_0 = 1,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_DTD_2_0 = 2,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT1 = 3,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT2 = 4,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT3 = 5,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT4 = 6,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT5 = 7,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT6 = 8,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT7 = 9,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT8 = 0xA,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT9 = 0xB,")
+cpp_quote("    WMI_OBJ_TEXT_WMI_EXT10 = 0xC,")
+cpp_quote("    WMI_OBJ_TEXT_LAST = 0xD,")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("typedef struct IWbemBackupRestore IWbemBackupRestore;")
+cpp_quote("")
+cpp_quote("typedef struct IWbemBackupRestoreEx IWbemBackupRestoreEx;")
+cpp_quote("")
+cpp_quote("struct IWbemBackupRestoreExVtbl")
+cpp_quote("{")
+cpp_quote("    HRESULT (WINAPI *QueryInterface)(IWbemBackupRestoreEx *, const IID *const , void **);")
+cpp_quote("    ULONG (WINAPI *AddRef)(IWbemBackupRestoreEx *);")
+cpp_quote("    ULONG (WINAPI *Release)(IWbemBackupRestoreEx *);")
+cpp_quote("    HRESULT (WINAPI *Backup)(IWbemBackupRestoreEx *, LPCWSTR, long);")
+cpp_quote("    HRESULT (WINAPI *Restore)(IWbemBackupRestoreEx *, LPCWSTR, long);")
+cpp_quote("    HRESULT (WINAPI *Pause)(IWbemBackupRestoreEx *);")
+cpp_quote("    HRESULT (WINAPI *Resume)(IWbemBackupRestoreEx *);")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("struct IWbemBackupRestoreVtbl")
+cpp_quote("{")
+cpp_quote("    HRESULT (WINAPI *QueryInterface)(IWbemBackupRestore *, const IID *const , void **);")
+cpp_quote("    ULONG (WINAPI *AddRef)(IWbemBackupRestore *);")
+cpp_quote("    ULONG (WINAPI *Release)(IWbemBackupRestore *);")
+cpp_quote("    HRESULT (WINAPI *Backup)(IWbemBackupRestore *, LPCWSTR, long);")
+cpp_quote("    HRESULT (WINAPI *Restore)(IWbemBackupRestore *, LPCWSTR, long);")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("typedef struct IWbemObjectSinkEx IWbemObjectSinkEx;")
+cpp_quote("")
+cpp_quote("struct IWbemObjectSinkExVtbl")
+cpp_quote("{")
+cpp_quote("    HRESULT (WINAPI *QueryInterface)(IWbemObjectSinkEx *, const IID *const , void **);")
+cpp_quote("    ULONG (WINAPI *AddRef)(IWbemObjectSinkEx *);")
+cpp_quote("    ULONG (WINAPI *Release)(IWbemObjectSinkEx *);")
+cpp_quote("    HRESULT (WINAPI *Indicate)(IWbemObjectSinkEx *, long, IWbemClassObject **);")
+cpp_quote("    HRESULT (WINAPI *SetStatus)(IWbemObjectSinkEx *, long, HRESULT, BSTR, IWbemClassObject *);")
+cpp_quote("    HRESULT (WINAPI *WriteMessage)(IWbemObjectSinkEx *, ULONG, const BSTR);")
+cpp_quote("    HRESULT (WINAPI *WriteError)(IWbemObjectSinkEx *, IWbemClassObject *, unsigned char *);")
+cpp_quote("    HRESULT (WINAPI *PromptUser)(IWbemObjectSinkEx *, const BSTR, unsigned char, unsigned char *);")
+cpp_quote("    HRESULT (WINAPI *WriteProgress)(IWbemObjectSinkEx *, const BSTR, const BSTR, const BSTR, ULONG, ULONG);")
+cpp_quote("    HRESULT (WINAPI *WriteStreamParameter)(IWbemObjectSinkEx *, const BSTR, VARIANT *, ULONG, ULONG);")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("typedef struct IWbemObjectTextSrc IWbemObjectTextSrc;")
+cpp_quote("")
+cpp_quote("struct IWbemObjectTextSrcVtbl")
+cpp_quote("{")
+cpp_quote("    HRESULT (WINAPI *QueryInterface)(IWbemObjectTextSrc *, const IID *const , void **);")
+cpp_quote("    ULONG (WINAPI *AddRef)(IWbemObjectTextSrc *);")
+cpp_quote("    ULONG (WINAPI *Release)(IWbemObjectTextSrc *);")
+cpp_quote("    HRESULT (WINAPI *GetText)(IWbemObjectTextSrc *, long, IWbemClassObject *, ULONG, IWbemContext *, BSTR *);")
+cpp_quote("    HRESULT (WINAPI *CreateFromText)(IWbemObjectTextSrc *, long, BSTR, ULONG, IWbemContext *, IWbemClassObject **);")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("typedef struct IWbemShutdown IWbemShutdown;")
+cpp_quote("")
+cpp_quote("struct IWbemShutdownVtbl")
+cpp_quote("{")
+cpp_quote("    HRESULT (WINAPI *QueryInterface)(IWbemShutdown *, const IID *const , void **);")
+cpp_quote("    ULONG (WINAPI *AddRef)(IWbemShutdown *);")
+cpp_quote("    ULONG (WINAPI *Release)(IWbemShutdown *);")
+cpp_quote("    HRESULT (WINAPI *Shutdown)(IWbemShutdown *, LONG, ULONG, IWbemContext *);")
+cpp_quote("};")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_BACKUP_RESTORE_FLAGS WBEM_BACKUP_RESTORE_FLAGS;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_COMPARISON_FLAG WBEM_COMPARISON_FLAG;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_CONNECT_OPTIONS WBEM_CONNECT_OPTIONS;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_INFORMATION_FLAG_TYPE WBEM_INFORMATION_FLAG_TYPE;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_LIMITATION_FLAG_TYPE WBEM_LIMITATION_FLAG_TYPE;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_LIMITS WBEM_LIMITS;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_LOCKING WBEM_LOCKING_FLAG_TYPE;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_SECURITY_FLAGS WBEM_SECURITY_FLAGS;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_SHUTDOWN_FLAGS WBEM_SHUTDOWN_FLAGS;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEM_TEXT_FLAG_TYPE WBEM_TEXT_FLAG_TYPE;")
+cpp_quote("")
+cpp_quote("typedef struct WbemBackupRestore WbemBackupRestore;")
+cpp_quote("")
+cpp_quote("typedef struct WbemLocator WbemLocator;")
+cpp_quote("")
+cpp_quote("typedef struct WbemObjectTextSrc WbemObjectTextSrc;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WBEMSTATUS_FORMAT WBEMSTATUS_FORMAT;")
+cpp_quote("")
+cpp_quote("typedef enum tag_WMI_OBJ_TEXT WMI_OBJ_TEXT;")
+

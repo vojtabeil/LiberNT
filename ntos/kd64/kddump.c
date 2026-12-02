@@ -11,7 +11,7 @@
 #include <ntddstor.h>
 #define NDEBUG
 #include <debug.h>
-#include <reactos/drivers/dumpstor.h>
+#include <libernt/drivers/dumpstor.h>
 #ifdef _WIN64
 #include <mm/nt/mmkernel.h>
 #endif
@@ -202,8 +202,21 @@ static VOID KdpDisplayCrashDumpProgress(_In_ ULONG Percent)
 
     Percent = min(Percent, 100);
     RtlStringCbPrintfA(ProgressText, sizeof(ProgressText), "\rDumping memory to storage: %3lu%% complete", Percent);
-    DbgPrint("%s", ProgressText);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", ProgressText);
     InbvDisplayString(ProgressText);
+}
+
+#define KDP_DUMP_BREAKIN_POLL_PAGES 256
+
+/* A host that asks for the debugger while the dump is written gets it then; the dump resumes when it continues */
+static VOID KdpPollBreakInDuringDump(_In_ ULONG64 PagesWritten)
+{
+#ifndef _WINKD_
+    if (((PagesWritten % KDP_DUMP_BREAKIN_POLL_PAGES) == 0) && KdBugCheckBreakInPending())
+        DbgBreakPointWithStatus(DBG_STATUS_BUGCHECK_FIRST);
+#else
+    UNREFERENCED_PARAMETER(PagesWritten);
+#endif
 }
 
 static VOID KdpDisplayCrashDumpFailure(_In_ NTSTATUS Status)
@@ -212,7 +225,7 @@ static VOID KdpDisplayCrashDumpFailure(_In_ NTSTATUS Status)
     PCSTR Reason = KdpGetCrashDumpFailureReason(Status);
 
     RtlStringCbPrintfA(FailureText, sizeof(FailureText), "\nMemory dump failed: %s (0x%08lx).\n", Reason, Status);
-    DbgPrint("%s", FailureText);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", FailureText);
     RtlStringCbPrintfA(FailureText, sizeof(FailureText), "\r\nMemory dump failed: %s (0x%08lx).\r\n", Reason, Status);
     InbvDisplayString(FailureText);
 }
@@ -225,7 +238,7 @@ static VOID KdpDisplayCrashDumpInitializationFailure(_In_ NTSTATUS Status)
     if (Stage == NULL)
         Stage = "unknown initialization stage";
     RtlStringCbPrintfA(FailureText, sizeof(FailureText), "\nMemory dump unavailable: %s (0x%08lx).\n", Stage, Status);
-    DbgPrint("%s", FailureText);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", FailureText);
     RtlStringCbPrintfA(FailureText, sizeof(FailureText), "\r\nMemory dump unavailable: %s (0x%08lx).\r\n", Stage, Status);
     InbvDisplayString(FailureText);
 }
@@ -236,7 +249,7 @@ static VOID KdpDisplayCrashLogFailure(_In_ NTSTATUS Status)
     PCSTR Reason = (Status == STATUS_NOT_FOUND) ? "no crash log data was available" : KdpGetCrashDumpFailureReason(Status);
 
     RtlStringCbPrintfA(FailureText, sizeof(FailureText), "\nCrash log failed: %s (0x%08lx); memory dump saved.\n", Reason, Status);
-    DbgPrint("%s", FailureText);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", FailureText);
     RtlStringCbPrintfA(FailureText, sizeof(FailureText), "\r\nCrash log failed: %s (0x%08lx).\r\nMemory dump was saved.\r\n", Reason, Status);
     InbvDisplayString(FailureText);
 }
@@ -247,6 +260,9 @@ static NTSTATUS KdpSendDeviceIoControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ UL
     KEVENT Event;
     PIRP Irp;
     NTSTATUS Status;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(!KeAreAllApcsDisabled());
 
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
     Irp = IoBuildDeviceIoControlRequest(ControlCode, DeviceObject, InputBuffer, InputLength, OutputBuffer, OutputLength, FALSE, &Event, &IoStatus);
@@ -259,6 +275,7 @@ static NTSTATUS KdpSendDeviceIoControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ UL
         KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
         Status = IoStatus.Status;
     }
+    ASSERT(NT_ERROR(Status) || KeReadStateEvent(&Event) != 0);
 
     return Status;
 }
@@ -762,7 +779,7 @@ BOOLEAN NTAPI KdpInitializeCrashDump(_In_ HANDLE DumpFileHandle)
     return TRUE;
 
 Failure:
-    DPRINT1("KD: Crash dump target initialization failed while %s (0x%08lx)\n", KdpCrashDumpInitializationStage, Status);
+    DPRINT("KD: Crash dump target initialization failed while %s (0x%08lx)\n", KdpCrashDumpInitializationStage, Status);
     KdpCrashDumpInitializationStatus = Status;
     KdpCleanupCrashDumpTarget();
     return FALSE;
@@ -1473,7 +1490,7 @@ static ULONG64 KdpMarkDumpRange(_Inout_ PRTL_BITMAP Bitmap, _In_opt_ PVOID Base,
 
 static ULONG64 KdpMarkAnalysisPages(_Inout_ PRTL_BITMAP Bitmap)
 {
-    PLDR_DATA_TABLE_ENTRY Module;
+    PKLDR_DATA_TABLE_ENTRY Module;
     PLIST_ENTRY ListEntry;
     PKPRCB Prcb;
     PKTHREAD Thread;
@@ -1487,7 +1504,7 @@ static ULONG64 KdpMarkAnalysisPages(_Inout_ PRTL_BITMAP Bitmap)
              (ListEntry != &PsLoadedModuleList) && (ListEntry != NULL) && (Modules < KDP_DUMP_MAX_IMAGES);
              ListEntry = ListEntry->Flink, Modules++)
         {
-            Module = CONTAINING_RECORD(ListEntry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+            Module = CONTAINING_RECORD(ListEntry, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
             Marked += KdpMarkDumpRange(Bitmap, Module, sizeof(*Module));
             Marked += KdpMarkDumpRange(Bitmap, Module->DllBase, Module->SizeOfImage);
             Marked += KdpMarkDumpRange(Bitmap, Module->FullDllName.Buffer, Module->FullDllName.MaximumLength);
@@ -1495,7 +1512,7 @@ static ULONG64 KdpMarkAnalysisPages(_Inout_ PRTL_BITMAP Bitmap)
         }
     }
 
-    for (Processor = 0; Processor < (ULONG)KeNumberProcessors; Processor++)
+    for (Processor = 0; Processor < KeProcessorCount; Processor++)
     {
         Prcb = KiProcessorBlock[Processor];
         if (Prcb == NULL)
@@ -1522,13 +1539,13 @@ static VOID KdpCaptureEarlyCrashDiagnostics(VOID)
     if (!KdpCrashDumpState.CoreInitialized || (KdpCrashDumpState.CrashLogBuffer == NULL) || (KdpCrashDumpState.CrashLogBufferSize == 0))
         return;
 
-    DbgPrint("KD: Persistent crash target is unavailable; preserving diagnostics in the preallocated early-crash buffer.\n");
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Persistent crash target is unavailable; preserving diagnostics in the preallocated early-crash buffer.\n");
     LogLength = KdpCopyPrintBuffer(KdpCrashDumpState.CrashLogBuffer, KdpCrashDumpState.CrashLogBufferSize, &RolloverCount);
     KdpCrashDumpState.EarlyCrashLogLength = LogLength;
     KdpCrashDumpState.EarlyCrashLogRolloverCount = RolloverCount;
     if (LogLength != 0)
     {
-        DbgPrint("KD: Captured %lu bytes of volatile early-crash diagnostics; no persistent storage target was configured.\n", LogLength);
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Captured %lu bytes of volatile early-crash diagnostics; no persistent storage target was configured.\n", LogLength);
         InbvDisplayString("\r\nEarly crash diagnostics captured in memory; persistent storage was not ready.\r\n");
     }
 }
@@ -1565,7 +1582,7 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
         if (NT_SUCCESS(BootLogStatus))
             InbvDisplayString("\r\nCrash log saved to lastboot.log on the boot volume.\r\n");
         else if (BootLogStatus != STATUS_NOT_FOUND)
-            DbgPrint("KD: Boot log tail write failed with status 0x%08lx.\n", BootLogStatus);
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Boot log tail write failed with status 0x%08lx.\n", BootLogStatus);
         return Status;
     }
 
@@ -1624,7 +1641,7 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
         RequestedPages = TotalPages;
     }
 
-    DbgPrint("KD: Crash dump selected %I64u pages, writing %I64u pages (%I64u bytes) to a %I64u-byte target.\n", RequestedPages, TotalPages, KdpCrashDumpState.Header->RequiredDumpSpace.QuadPart, KdpCrashDumpState.Capacity.QuadPart);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Crash dump selected %I64u pages, writing %I64u pages (%I64u bytes) to a %I64u-byte target.\n", RequestedPages, TotalPages, KdpCrashDumpState.Header->RequiredDumpSpace.QuadPart, KdpCrashDumpState.Capacity.QuadPart);
 
     /*
      * Keep the header invalid until every selected physical page has reached
@@ -1639,17 +1656,17 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
 
     BootLogStatus = KdpWriteBootLogAtCrash(&KdpCrashDumpState.Storage, KdpCrashDumpState.FileObject);
     if (!NT_SUCCESS(BootLogStatus) && (BootLogStatus != STATUS_NOT_FOUND))
-        DbgPrint("KD: Boot log tail write failed with status 0x%08lx.\n", BootLogStatus);
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Boot log tail write failed with status 0x%08lx.\n", BootLogStatus);
 
     /* Commit diagnostics first so a later memory-page failure cannot erase the useful crash report. */
     if (KdpCrashDumpState.Dedicated)
     {
-        DbgPrint("\nKD: Saving crash diagnostic log before physical memory data.\n");
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "\nKD: Saving crash diagnostic log before physical memory data.\n");
         LogStatus = KdpWriteCrashLog();
         if (NT_SUCCESS(LogStatus))
             LogSaved = TRUE;
         else
-            DbgPrint("KD: Early crash boot log write failed with status 0x%08lx.\n", LogStatus);
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Early crash boot log write failed with status 0x%08lx.\n", LogStatus);
     }
 
     FileOffset = 0;
@@ -1687,6 +1704,7 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
                 goto Exit;
 
             PagesWritten++;
+            KdpPollBreakInDuringDump(PagesWritten);
             while ((Step <= KDP_DUMP_DATA_PROGRESS_STEPS) && (PagesWritten >= ProgressPages[Step - 1]))
             {
                 ULONG Percent = Step * (100 / KDP_DUMP_PROGRESS_STEPS);
@@ -1712,6 +1730,7 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
             PhysicalAddress.QuadPart += Length;
             Remaining -= Length;
             PagesWritten += Length >> PAGE_SHIFT;
+            KdpPollBreakInDuringDump(PagesWritten);
             while ((Step <= KDP_DUMP_DATA_PROGRESS_STEPS) && (PagesWritten >= ProgressPages[Step - 1]))
             {
                 ULONG Percent = Step * (100 / KDP_DUMP_PROGRESS_STEPS);
@@ -1739,7 +1758,7 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
         KdpWriteBootLogAtCrash(&KdpCrashDumpState.Storage, KdpCrashDumpState.FileObject);
     if (KdpCrashDumpState.Dedicated)
     {
-        DbgPrint("\nKD: Physical memory data written; refreshing crash boot log.\n");
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "\nKD: Physical memory data written; refreshing crash boot log.\n");
         RefreshStatus = KdpWriteCrashLog();
         if (NT_SUCCESS(RefreshStatus))
         {
@@ -1750,7 +1769,7 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
         {
             if (!LogSaved)
                 LogStatus = RefreshStatus;
-            DbgPrint("KD: Crash boot log refresh failed with status 0x%08lx.\n", RefreshStatus);
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Crash boot log refresh failed with status 0x%08lx.\n", RefreshStatus);
         }
     }
 
@@ -1767,13 +1786,13 @@ NTSTATUS NTAPI KdpWriteCrashDump(VOID)
         if (!KdpCrashDumpState.Dedicated)
         {
             KdpDisplayCrashDumpProgress(100);
-            DbgPrint("\nKD: Memory dump saved successfully.\n");
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "\nKD: Memory dump saved successfully.\n");
             InbvDisplayString("\r\nCrash dump status: memory dump saved successfully.\r\n");
         }
         else if (LogSaved)
         {
             KdpDisplayCrashDumpProgress(100);
-            DbgPrint("\nKD: Memory dump and crash boot log saved successfully.\n");
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "\nKD: Memory dump and crash boot log saved successfully.\n");
             InbvDisplayString("\r\nCrash dump status: memory dump and boot log saved successfully.\r\n");
         }
         else
@@ -1788,7 +1807,7 @@ Exit:
         KdpDisplayCrashDumpFailure(Status);
         if (LogSaved)
         {
-            DbgPrint("KD: Crash boot log was saved before the memory dump failed.\n");
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "KD: Crash boot log was saved before the memory dump failed.\n");
             InbvDisplayString("\r\nCrash log saved; the memory dump itself failed.\r\n");
         }
     }
@@ -2079,6 +2098,7 @@ Exit:
 #else
     UNREFERENCED_PARAMETER(Control);
     UNREFERENCED_PARAMETER(PreviousMode);
+    /* TODO: dumps of a 32-bit kernel; the layout of their files has no public source */
     return STATUS_NOT_SUPPORTED;
 #endif
 }

@@ -1,13 +1,11 @@
 /*
- * COPYRIGHT:       See COPYING in the top level directory
- * PROJECT:         ReactOS kernel
- * FILE:            ntoskrnl/kd/i386/kdbg.c
- * PURPOSE:         Serial i/o functions for the kernel debugger.
- * PROGRAMMER:      Alex Ionescu
- *                  Hervé Poussineau
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     x86 kernel debugger serial port input and output
+ * COPYRIGHT:   Copyright Alex Ionescu
+ *              Copyright Hervé Poussineau
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
@@ -15,15 +13,6 @@
 
 //#include <cportlib/cportlib.h>
 #include <cportlib/uartinfo.h>
-
-/* STATIC VARIABLES ***********************************************************/
-
-// static CPPORT DefaultPort = {0, 0, 0};
-
-/* The COM port must only be initialized once! */
-// static BOOLEAN PortInitialized = FALSE;
-
-/* REACTOS FUNCTIONS **********************************************************/
 
 BOOLEAN
 NTAPI
@@ -36,49 +25,11 @@ KdPortIsComPortNumberValid(
 BOOLEAN
 NTAPI
 KdPortInitializeEx(
-    IN PCPPORT PortInformation,
-    IN ULONG ComPortNumber)
+    _In_ PCPPORT PortInformation,
+    _In_ ULONG ComPortNumber)
 {
     NTSTATUS Status;
 
-#if 0 // Deactivated because never used in fact (was in KdPortInitialize but we use KdPortInitializeEx)
-    /*
-     * Find the port if needed
-     */
-
-    if (!PortInitialized)
-    {
-        DefaultPort.BaudRate = PortInformation->BaudRate;
-
-        if (ComPortNumber == 0)
-        {
-            /*
-             * Enumerate COM ports from the last to the first one, and stop
-             * when we find a valid port. If we reach the first list element
-             * (the undefined COM port), no valid port was found.
-             */
-            for (ComPortNumber = MAX_COM_PORTS; ComPortNumber > 0; ComPortNumber--)
-            {
-                if (CpDoesPortExist(UlongToPtr(BaseArray[ComPortNumber])))
-                {
-                    PortInformation->Address = DefaultPort.Address = BaseArray[ComPortNumber];
-                    break;
-                }
-            }
-            if (ComPortNumber == 0)
-            {
-                HalDisplayString("\r\nKernel Debugger: No serial port found\r\n\r\n");
-                return FALSE;
-            }
-        }
-
-        PortInitialized = TRUE;
-    }
-#endif
-
-    /*
-     * Initialize the port
-     */
     Status = CpInitialize(PortInformation,
                           (ComPortNumber == 0 ? PortInformation->Address
                                               : UlongToPtr(BaseArray[ComPortNumber])),
@@ -95,7 +46,6 @@ KdPortInitializeEx(
         int Length;
         CHAR Buffer[82];
 
-        /* Print message to blue screen */
         Length = snprintf(Buffer, sizeof(Buffer),
                           "\r\nKernel Debugger: Using COM%lu (Port 0x%p) BaudRate %lu\r\n\r\n",
                           ComPortNumber,
@@ -103,17 +53,12 @@ KdPortInitializeEx(
                           PortInformation->BaudRate);
         if (Length == -1)
         {
-            /* Terminate it if we went over-board */
             Buffer[sizeof(Buffer) - 1] = ANSI_NULL;
         }
 
         HalDisplayString(Buffer);
-#endif /* NDEBUG */
-
-#if 0
-        /* Set global info */
-        KdComPortInUse = DefaultPort.Address;
 #endif
+
         return TRUE;
     }
 }
@@ -121,8 +66,8 @@ KdPortInitializeEx(
 BOOLEAN
 NTAPI
 KdPortGetByteEx(
-    IN PCPPORT PortInformation,
-    OUT PUCHAR ByteReceived)
+    _In_ PCPPORT PortInformation,
+    _Out_ PUCHAR ByteReceived)
 {
     return (CpGetByte(PortInformation, ByteReceived, FALSE, FALSE) == CP_GET_SUCCESS);
 }
@@ -130,8 +75,8 @@ KdPortGetByteEx(
 VOID
 NTAPI
 KdPortPutByteEx(
-    IN PCPPORT PortInformation,
-    IN UCHAR ByteToSend)
+    _In_ PCPPORT PortInformation,
+    _In_ UCHAR ByteToSend)
 {
     CpPutByte(PortInformation, ByteToSend);
 }
@@ -139,9 +84,9 @@ KdPortPutByteEx(
 VOID
 NTAPI
 KdPortPutBufferEx(
-    IN PCPPORT PortInformation,
-    IN PCCH Buffer,
-    IN ULONG Length)
+    _In_ PCPPORT PortInformation,
+    _In_ PCCH Buffer,
+    _In_ ULONG Length)
 {
     ULONG Index;
 
@@ -156,5 +101,3 @@ KdpArchKeyboardControllerPresent(VOID)
 {
     return TRUE;
 }
-
-/* EOF */

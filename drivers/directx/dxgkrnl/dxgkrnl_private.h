@@ -40,33 +40,6 @@
 
 #include "../wddm_cleanroom_gate.h"
 
-/* ---- Minimum OS version for dxgkrnl ------------------------------------ */
-/*
- * dxgkrnl.sys uses the Windows 8 kernel API declaration set.
- * Override both _WIN32_WINNT and NTDDI_VERSION before including any kernel
- * headers so that those declarations are visible.
- *
- * The separately selected DXGKDDI interface level is WDDM 2.0; this NT target
- * controls kernel declarations and does not lower that graphics contract.
- *
- * Windows 8 is the floor rather than Windows 7 because registering the
- * miniport's runtime power components uses the Power Framework -
- * PoFxRegisterDevice, PoFxActivateComponent and the PO_FX_DEVICE description -
- * which <potypes.h> declares only from NTDDI_WIN8 and which ntoskrnl exports
- * at the same level.  Functions such as PsSetCreateProcessNotifyRoutineEx
- * remain declared.
- *
- * The ReactOS build system sets _WIN32_WINNT=0x0502 (Server 2003) globally,
- * but dxgkrnl is a WDDM driver that only loads on Vista+.  The
- * sdkddkver.h consistency check requires (NTDDI_VERSION >> 16) == _WIN32_WINNT,
- * so both values must be updated together, and must agree with the values the
- * module's CMakeLists.txt puts on the command line.
- */
-#undef  _WIN32_WINNT
-#define _WIN32_WINNT  0x0602    /* Windows 8 */
-#undef  NTDDI_VERSION
-#define NTDDI_VERSION 0x06020000 /* NTDDI_WIN8 */
-
 /* ---- Standard kernel headers ------------------------------------------- */
 #include <ntifs.h>
 #include <ntddk.h>
@@ -84,6 +57,7 @@
 #include "node_stats_core.h"
 #include "postdisplay_core.h"
 #include "vsync_power_core.h"
+#include "vidsch_policy_core.h"
 
 /* ---- WDDM DDI interface version selection ------------------------------ */
 /*
@@ -115,11 +89,11 @@
  */
 #include <dispmprt.h>
 #include <d3dkmthk.h>
-#include <reactos/drivers/directx/dxgmms2.h>
+#include <libernt/drivers/directx/dxgmms2.h>
 #include "d3dkmt.h"
 
 /* ---- ReactOS WDDM private adapter-level interface ---------------------- */
-#include <reactos/rddm/rxgkinterface.h>
+#include <libernt/rddm/rxgkinterface.h>
 
 struct _DXGK_REDIRECTION_SURFACE_CREATE;
 struct _VIDEO_MODE_INFORMATION;
@@ -155,13 +129,13 @@ extern NTKERNELAPI PVOID MmSystemRangeStart;
 
 /* ---- Debug helpers ----------------------------------------------------- */
 /*
- * Use the full path <reactos/debug.h> to avoid accidentally finding the
+ * Use the full path <libernt/debug.h> to avoid accidentally finding the
  * local dxgkrnl "debug.h" via the angle-bracket search path.
- * The local "debug.h" must come after <reactos/debug.h> because it uses
+ * The local "debug.h" must come after <libernt/debug.h> because it uses
  * DPRINT / DPRINT1 macros defined by the system header.
  */
 #define NDEBUG
-#include <reactos/debug.h>
+#include <libernt/debug.h>
 #include "debug.h"
 
 /* Pool tag for display/vidpn-related allocations */
@@ -204,6 +178,7 @@ typedef struct _DXGKVMM_RESOURCE DXGKVMM_RESOURCE, *PDXGKVMM_RESOURCE;
 #define TAG_DXGK_SUBMITDMA  'QxgD'   /* DXGQ - tracked submit DMA buffers */
 #define TAG_DXGK_HANDLE     'HxgD'   /* DXGH - typed D3DKMT handle entry   */
 #define TAG_DXGK_CAPTURE    'UxgD'   /* DXGU - captured user buffers       */
+#define TAG_DXGK_SWAPCHAIN  'WxgD'   /* DXGW - swap chain metadata         */
 #define TAG_DXGK_OVERLAY    'OxgD'   /* DXGO - hardware overlays           */
 #define DXGKP_MAX_USER_PRIVATE_DATA (1024U * 1024U)
 #define DXGKP_MAX_CAPTURE_ALLOCATIONS 4096U
@@ -564,6 +539,14 @@ typedef struct _TDR_CONFIG
 extern TDR_CONFIG g_TdrConfig;
 BOOLEAN DxgkpBootLogHoldsDisplay(VOID);
 BOOLEAN DxgkpScreenLogRequested(VOID);
+BOOLEAN DxgkBootScreenDrawsToCopy(VOID);
+
+NTSTATUS
+DxgkDetachBootScreen(
+    _In_ PHYSICAL_ADDRESS ApertureBase,
+    _In_ ULONG AperturePageSize,
+    _In_ ULONG FirstPage,
+    _In_ ULONG PageCount);
 
 /* Direct counters include every committed tracked submission.  The public
  * virtgpu escape path also precharges queued PREPARED work against these
@@ -640,6 +623,28 @@ typedef struct _DXGKP_ACPI_EVENTS
  *
  * Stored in the FDO's DeviceExtension.  Lifetime: AddDevice → RemoveDevice.
  * ====================================================================== */
+#define DXGKRNL_MAX_SOURCE_PRIMARIES 16
+
+/* The primary a further source of an extended desktop scans out; the desktop source uses the adapter's shared primary */
+typedef struct _DXGKRNL_SOURCE_PRIMARY
+{
+    HANDLE                      AllocationHandle;
+    D3DKMT_HANDLE               ResourceHandle;
+    D3DKMT_HANDLE               GlobalShareHandle;
+    ULONG                       Width;
+    ULONG                       Height;
+    D3DDDIFORMAT                Format;
+    BOOLEAN                     ScannedOut;
+} DXGKRNL_SOURCE_PRIMARY, *PDXGKRNL_SOURCE_PRIMARY;
+
+typedef struct _DXGKRNL_SOURCE_POINTER
+{
+    LONG                        X;
+    LONG                        Y;
+    BOOLEAN                     Visible;
+    BOOLEAN                     ShapeValid;
+} DXGKRNL_SOURCE_POINTER, *PDXGKRNL_SOURCE_POINTER;
+
 struct _DXGKRNL_ADAPTER
 {
     /* Back-pointer to the per-miniport driver context. */
@@ -787,6 +792,9 @@ struct _DXGKRNL_ADAPTER
     volatile LONG               BasicDisplayUiSuppressed;
     BOOLEAN                     IsBasicDisplayFallback;
     volatile LONG               MiniportStartFailed;
+    BOOLEAN                     StartDeferred;
+    PCM_RESOURCE_LIST           DeferredResources;
+    PCM_RESOURCE_LIST           DeferredTranslatedResources;
 
     /* Serializes concurrent PnP and boot-display handover stop requests. */
     KEVENT                      AdapterStopCompletedEvent;
@@ -867,6 +875,8 @@ struct _DXGKRNL_ADAPTER
      * Count matches NumberOfChildren.
      */
     PDXGK_CHILD_DESCRIPTOR      ChildDescriptors;
+    struct _DXGK_CHILD_CONNECTION_RECORD *ChildConnectionRecords;
+    ULONG                       ChildConnectionRecordCount;
     DECLSPEC_ALIGN(8) volatile LONG64 ChildEnumerationEpoch;
     volatile LONG               ChildRelationsEnumerated;
 
@@ -915,6 +925,7 @@ struct _DXGKRNL_ADAPTER
     /* Adapter-wide counters answered by D3DKMTQueryStatistics(ADAPTER). */
     volatile LONG               TdrDetectedCount;
     volatile LONG               VsyncInterruptEnabled;
+    volatile LONG               VsyncEnableDeferred;
     DXGK_VSYNC_POWER_CORE       VsyncPower;
     KMUTEX                      VsyncControlMutex;
     WORK_QUEUE_ITEM             VsyncPowerWorkItem;
@@ -945,6 +956,7 @@ struct _DXGKRNL_ADAPTER
     BOOLEAN                     SupportMultiPlaneOverlay;
     UINT                        MaxOverlayPlanes;
     BOOLEAN                     IndependentVidPnVSyncControl;
+    BOOLEAN                     SupportContextlessPresent;
     BOOLEAN                     DisplayableSupport;
     ULONG                       DriverCapsWddmVersion;
     BOOLEAN                     SurpriseRemovalHandled;
@@ -1158,6 +1170,8 @@ struct _DXGKRNL_ADAPTER
     ULONG                       SharedPrimaryHeight;
     D3DDDIFORMAT                SharedPrimaryFormat;
     BOOLEAN                     SharedPrimaryIsGopBacked;
+    /* Guarded by SharedPrimaryMutex */
+    DXGKRNL_SOURCE_PRIMARY      SourcePrimaries[DXGKRNL_MAX_SOURCE_PRIMARIES];
     D3DKMT_HANDLE               SharedShadowResourceHandle;
     D3DKMT_HANDLE               SharedShadowGlobalShareHandle;
     HANDLE                      SharedShadowAllocationHandle;
@@ -1189,14 +1203,21 @@ struct _DXGKRNL_ADAPTER
      */
     ULONG                       CommittedWidth;
     ULONG                       CommittedHeight;
+    ULONG                       InheritedDesktopWidth;
+    ULONG                       InheritedDesktopHeight;
     BOOLEAN                     VidPnCommitted;
     BOOLEAN                     HeadlessDesktop;
+    BOOLEAN                     MonitorEventValid;
+    ULONG                       MonitorEventChildUid;
+    ULONG64                     MonitorEventConnectSequence;
     struct _DXGKP_DISPLAY_MODE_CACHE *DisplayModeCache;
     ULONG                       DisplayModeGeneration;
     DECLSPEC_ALIGN(8) volatile LONG64 HotPlugGeneration;
+    LONG64                      HotPlugRebuiltGeneration;
     volatile LONG               HotPlugWorkActive;
     WORK_QUEUE_ITEM             HotPlugWorkItem;
     volatile LONG               ConnectorChangePending;
+    BOOLEAN                     HotPlugDetectEnabled;
 
     /*
      * Link re-training after SetTimingsFromVidPn reports
@@ -1255,6 +1276,7 @@ struct _DXGKRNL_ADAPTER
     BOOLEAN                     FirmwareTimingValid;
     D3DDDI_VIDEO_PRESENT_TARGET_ID FirmwareTargetId;
     D3DKMDT_VIDEO_SIGNAL_INFO   FirmwareTargetTiming;
+    D3DKMDT_WIRE_FORMAT_AND_PREFERENCE FirmwareWireFormat;
     BOOLEAN                     SystemDisplayEnabled;
     D3DDDIFORMAT                SystemDisplayColorFormat;
 
@@ -1286,10 +1308,8 @@ struct _DXGKRNL_ADAPTER
     BOOLEAN                     PointerHwSupported;
     ULONG                       PointerMaxWidth;
     ULONG                       PointerMaxHeight;
-    LONG                        PointerX;
-    LONG                        PointerY;
-    BOOLEAN                     PointerVisible;
-    BOOLEAN                     PointerShapeValid;
+    /* One pointer per VidPn source, driven by that source's display device */
+    DXGKRNL_SOURCE_POINTER      Pointers[DXGKRNL_MAX_SOURCE_PRIMARIES];
 
     /*
      * Set when the miniport was already stopped through
@@ -1515,6 +1535,7 @@ struct _DXGKRNL_ADAPTER
     UNICODE_STRING              DisplayAdapterInterfaceName;
     BOOLEAN                     DisplayAdapterInterfaceEnabled;
     WCHAR                       DisplayDeviceName[24];
+    struct _DXGKP_DISPLAY_BRIDGE *DisplayBridge;
 
     /* ACPI and power-state event subscriptions (acpievent.c). */
     DXGKP_ACPI_EVENTS           AcpiEvents;
@@ -2055,6 +2076,8 @@ struct _DXGKRNL_PROCESS
     /* Referenced owning process object and immutable adapter identity. */
     PEPROCESS                   Process;
     PDXGKRNL_ADAPTER            Adapter;
+    /* The adapter's paging process: same EPROCESS as the System record, own GPU VA space. */
+    BOOLEAN                     PagingProcess;
 
     /*
      * Shared adapter-handle/device ownership and serialized KMD process DDI
@@ -2251,6 +2274,9 @@ typedef struct _DXGKRNL_SYNC_OBJECT
     ULONG                       SemaphoreLimit;
     PVOID volatile              MutexQueuedOwner;
     volatile LONG64             SemaphoreQueuedCount;
+    /* Admitted semaphore waits in admission order; only the oldest may take the count. */
+    KSPIN_LOCK                  SemaphoreWaitLock;
+    LIST_ENTRY                  SemaphoreWaitQueue;
     PKEVENT                     CpuNotificationEvent;
     BOOLEAN                     CpuNotificationEventReferenced;
 #if (REACTOS_WDDM_TARGET_LEVEL >= 3000)
@@ -2303,6 +2329,11 @@ typedef struct _DXGKRNL_SYNC_OBJECT
     LIST_ENTRY                  ViewListHead;
     LIST_ENTRY                  ViewListEntry;
     volatile LONG               ViewCount;
+    /* A shared object's state lives in a core that belongs to no device; every holder, the creator included, holds a view of it. */
+    PDXGKRNL_ADAPTER            CoreAdapter;
+    LUID                        CoreAdapterLuid;
+    DXGK_SYNC_WAIT_CORE_REGISTRY CoreWaitRegistry;
+    struct _DXGKRNL_SYNC_OBJECT *HomeView;
     volatile LONG               MonitoredPageQuarantined;
 
     /*
@@ -2336,6 +2367,17 @@ typedef struct _DXGKRNL_SYNC_OBJECT
  */
 extern KSPIN_LOCK   DxgkAdapterGlobalListLock;
 extern LIST_ENTRY   DxgkAdapterGlobalListHead;
+
+VOID
+DxgkStartDeferredAdapters(VOID);
+
+BOOLEAN
+DxgkpIsPostDisplayOwner(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+DXGK_POST_DISPLAY_ROLE
+DxgkpPostDisplayRole(
+    _In_ PDXGKRNL_ADAPTER Adapter);
 
 /*
  * GDxgControlDeviceObject
@@ -2615,6 +2657,12 @@ DxgkAdvancedColorEscape(
     _In_ ULONG Size);
 
 NTSTATUS
+DxgkTargetInfoEscape(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _Inout_updates_bytes_(Size) PVOID Packet,
+    _In_ ULONG Size);
+
+NTSTATUS
 DxgkCollectAdapterDiagnosticInfo(
     _In_ PDXGKRNL_ADAPTER Adapter,
     _In_ DXGK_DIAGNOSTICINFO_TYPE Type);
@@ -2690,6 +2738,18 @@ DxgkAcquireKmdCallForDispatch(
 VOID
 DxgkReleaseKmdCall(
     _In_ PDXGKRNL_ADAPTER Adapter);
+
+FORCEINLINE
+BOOLEAN
+DxgkResetHoldsMiniport(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    PVOID Owner = InterlockedCompareExchangePointer((PVOID volatile *)&Adapter->KmdExclusiveOwnerThread, NULL, NULL);
+
+    return VidSchPolicyResetHoldsMiniport(InterlockedCompareExchange(&Adapter->TdrWorkQueued, 0, 0) != 0,
+                                          Owner,
+                                          (PVOID)PsGetCurrentThread());
+}
 
 VOID
 DxgkBeginKmdExclusive(
@@ -2941,6 +3001,11 @@ NTSTATUS
 DxgkDestroyAllocation(
     _In_ CONST D3DKMT_DESTROYALLOCATION *pDestroyAllocation);
 
+NTSTATUS
+DxgkDestroyAllocationWithFlags(
+    _In_ CONST D3DKMT_DESTROYALLOCATION *pDestroyAllocation,
+    _In_ D3DDDICB_DESTROYALLOCATION2FLAGS Flags);
+
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0)
 /* ========================================================================
  * Function prototypes — gpuva.c  (GPU virtual address management, WDDM 2.0)
@@ -3141,6 +3206,10 @@ NTSTATUS
 DxgkGpuVaInitializePageTablePool(
     _In_ PDXGKRNL_ADAPTER Adapter);
 
+NTSTATUS
+DxgkGpuVaRestorePagingProcess(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
 VOID
 DxgkGpuVaReleasePageTablePool(
     _In_ PDXGKRNL_ADAPTER Adapter);
@@ -3307,6 +3376,11 @@ DxgkAcquireProcessRecord(
     _Out_ PDXGKRNL_PROCESS *OutProcessRecord);
 
 NTSTATUS
+DxgkAcquirePagingProcessRecord(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _Out_ PDXGKRNL_PROCESS *OutProcessRecord);
+
+NTSTATUS
 DxgkCreateCddDevice(
     _Inout_ D3DKMT_CREATEDEVICE *CreateDevice);
 
@@ -3375,6 +3449,13 @@ DxgkD3dkmtDeviceCleanup(
 
 NTSTATUS
 DxgkSharedObjectsInitialize(VOID);
+
+NTSTATUS
+DxgkSwapChainInitialize(VOID);
+
+NTSTATUS
+DxgkSwapChainDispatch(
+    _Inout_ struct _RXGK_SWAPCHAIN_PACKET *Packet);
 
 NTSTATUS
 DxgkCleanupAdapterDevices(
@@ -3493,6 +3574,16 @@ DxgkpReferenceSyncObjectView(
 VOID
 DxgkSyncWakeViews(
     _In_opt_ PDXGKRNL_SYNC_OBJECT SyncObj);
+
+BOOLEAN
+DxgkSyncObjectOnAdapter(
+    _In_ PDXGKRNL_SYNC_OBJECT SyncObj,
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+BOOLEAN
+DxgkSyncObjectIsHomeDevice(
+    _In_ PDXGKRNL_SYNC_OBJECT SyncObj,
+    _In_ PDXGKRNL_DEVICE Device);
 
 NTSTATUS
 DxgkSyncSharedObjectsInitialize(VOID);
@@ -3765,6 +3856,10 @@ NTSTATUS
 DxgkVidPnQueueHotPlugRebuild(
     _In_ PDXGKRNL_ADAPTER Adapter);
 
+NTSTATUS
+DxgkVidPnQueueConnectionChangeDrain(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
 VOID
 DxgkVidPnRefreshConnectedChildEdids(
     _In_ PDXGKRNL_ADAPTER Adapter);
@@ -3864,6 +3959,10 @@ DxgkDisplayDetachDesktop(
 VOID
 DxgkDisplayAbortDetach(
     _In_ PDXGKRNL_ADAPTER Adapter);
+
+BOOLEAN
+DxgkIsDisplayBridgeDevice(
+    _In_opt_ PDEVICE_OBJECT DeviceObject);
 
 NTSTATUS
 DxgkCreateRedirectionSurface(
@@ -4038,6 +4137,28 @@ VOID
 DxgkDisplayUnregister(
     _In_ PDXGKRNL_ADAPTER Adapter);
 
+VOID
+DxgkDisplayInitializeGlobals(VOID);
+
+VOID
+DxgkDisplayRegisterSourceDisplays(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+NTSTATUS
+DxgkDisplayResolveVideoDevice(
+    _In_ PCUNICODE_STRING DeviceName,
+    _Out_ PDXGKRNL_ADAPTER *Adapter,
+    _Out_ D3DDDI_VIDEO_PRESENT_SOURCE_ID *SourceId);
+
+BOOLEAN
+DxgkDisplayBeginRemove(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+VOID
+DxgkDisplaySetRemovePending(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ BOOLEAN RemovePending);
+
 /*
  * Display dispatch helpers — called from dxgkrnl dispatch routines
  * to route IRPs targeting \Device\Video0 to the display handler.
@@ -4052,17 +4173,20 @@ DxgkDisplayDispatchIoctl(
 BOOLEAN
 DxgkDisplayDispatchCreate(
     _In_ PDEVICE_OBJECT DeviceObject,
-    _In_ PIRP           Irp);
+    _In_ PIRP           Irp,
+    _Out_ PNTSTATUS     Status);
 
 BOOLEAN
 DxgkDisplayDispatchClose(
     _In_ PDEVICE_OBJECT DeviceObject,
-    _In_ PIRP           Irp);
+    _In_ PIRP           Irp,
+    _Out_ PNTSTATUS     Status);
 
 BOOLEAN
 DxgkDisplayDispatchPnp(
     _In_ PDEVICE_OBJECT DeviceObject,
-    _In_ PIRP           Irp);
+    _In_ PIRP           Irp,
+    _Out_ PNTSTATUS     Status);
 
 NTSTATUS
 DxgkDisplayCommitVidPn(
@@ -4070,14 +4194,55 @@ DxgkDisplayCommitVidPn(
 
 VOID
 DxgkpDisplayPublishInitialMode(
-    _In_ PDXGKRNL_ADAPTER Adapter);
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ BOOLEAN RequestedMode);
 
 VOID
 DxgkDisplayNotifyMonitorEvent(
     _In_ PDXGKRNL_ADAPTER Adapter);
 
 VOID
+DxgkDisplayWin32kProcessCleanup(
+    _In_ PEPROCESS Process);
+
+typedef struct _DXGK_WIN32K_ATTACHMENT
+{
+    KAPC_STATE ApcState;
+    PEPROCESS Process;
+    PVOID Binding;
+    BOOLEAN Attached;
+} DXGK_WIN32K_ATTACHMENT, *PDXGK_WIN32K_ATTACHMENT;
+
+BOOLEAN
+DxgkDisplayAttachWin32kSession(
+    _In_ ULONG SessionId,
+    _Out_ PDXGK_WIN32K_ATTACHMENT Attachment);
+
+VOID
+DxgkDisplayDetachWin32kSession(
+    _Inout_ PDXGK_WIN32K_ATTACHMENT Attachment);
+
+VOID
 DxgkDisplayPresentBootScreen(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+NTSTATUS
+DxgkPresentScanOutSourcePrimary(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKVMM_ALLOCATION Allocation,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId,
+    _In_ ULONG Width,
+    _In_ ULONG Height);
+
+BOOLEAN
+DxgkVidPnGetSourcePrimarySize(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId,
+    _Out_ PULONG Width,
+    _Out_ PULONG Height);
+
+VOID
+DxgkpSyncSourcePrimariesLocked(
     _In_ PDXGKRNL_ADAPTER Adapter);
 
 NTSTATUS
@@ -4114,6 +4279,7 @@ DxgkpDisplayCommitSwitchesPrimary(
 NTSTATUS
 DxgkVidPnQueryVideoModes(
     _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId,
     _Out_writes_opt_(Capacity) struct _VIDEO_MODE_INFORMATION *Modes,
     _In_ ULONG Capacity,
     _Out_ PULONG Count,
@@ -4122,6 +4288,7 @@ DxgkVidPnQueryVideoModes(
 NTSTATUS
 DxgkVidPnSetVideoMode(
     _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId,
     _In_ ULONG ModeIndex);
 
 VOID
@@ -4525,6 +4692,17 @@ NTSTATUS
 DxgkGpuVaFlushPageTableUpdatesForDevice(
     _In_ PDXGKRNL_PROCESS Process,
     _In_ PDXGKRNL_DEVICE Device);
+
+/* For a worker a reset drains: STATUS_DELETE_PENDING while the reset owns KMD admission. */
+NTSTATUS
+DxgkGpuVaFlushPageTableUpdatesForDeviceNoResetWait(
+    _In_ PDXGKRNL_PROCESS Process,
+    _In_ PDXGKRNL_DEVICE Device);
+
+BOOLEAN
+DxgkGpuVaWaitForKmdResetBoundary(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_opt_ PDXGKRNL_DEVICE SubmissionDevice);
 
 /* Scratch mappings in the paging process for virtual paging operations. */
 BOOLEAN

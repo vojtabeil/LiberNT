@@ -2522,7 +2522,8 @@ co_UserCreateWindowEx(CREATESTRUCTW* Cs,
          EngSetLastError(ERROR_TLW_WITH_WSCHILD);
          goto cleanup;  /* WS_CHILD needs a parent, but WS_POPUP doesn't */
     }
-    else if (Cs->lpszClass != (LPCWSTR)MAKEINTATOM(gpsi->atomSysClass[ICLS_DESKTOP]) &&
+    else if (Class->fnid != FNID_DIALOG &&
+             Cs->lpszClass != (LPCWSTR)MAKEINTATOM(gpsi->atomSysClass[ICLS_DESKTOP]) &&
              (IS_INTRESOURCE(Cs->lpszClass) ||
               Cs->lpszClass != (LPCWSTR)MAKEINTATOM(gpsi->atomSysClass[ICLS_HWNDMESSAGE]) ||
               _wcsicmp(Cs->lpszClass, L"Message") != 0))
@@ -3000,7 +3001,15 @@ ProbeAndCaptureLargeString(
     }
     _SEH2_END
 
-    if (lstrTemp.Length != 0)
+    if (lstrTemp.Length == 0 && lstrTemp.Buffer)
+    {
+        pvBuffer = ExAllocatePoolZero(PagedPool, sizeof(WCHAR), TAG_STRING);
+        if (!pvBuffer)
+        {
+            return STATUS_NO_MEMORY;
+        }
+    }
+    else if (lstrTemp.Length != 0)
     {
         /* Allocate a buffer from paged pool */
         pvBuffer = ExAllocatePoolWithTag(PagedPool, lstrTemp.Length, TAG_STRING);
@@ -3424,11 +3433,11 @@ BOOLEAN co_UserDestroyWindow(PVOID Object)
 /*
  * @implemented
  */
-BOOLEAN APIENTRY
+BOOL APIENTRY
 NtUserDestroyWindow(HWND Wnd)
 {
    PWND Window;
-   BOOLEAN ret = FALSE;
+   BOOL ret = FALSE;
    USER_REFERENCE_ENTRY Ref;
 
    TRACE("Enter NtUserDestroyWindow\n");
@@ -3878,9 +3887,11 @@ NtUserGetComboBoxInfo(
    PPROCESSINFO ppi;
    BOOL NotSameppi = FALSE;
    BOOL Ret = TRUE;
+   DWORD cbSize;
+   COMBOBOXINFO Info;
 
    TRACE("Enter NtUserGetComboBoxInfo\n");
-   UserEnterShared();
+   UserEnterExclusive();
 
    if (!(Wnd = UserGetWindowObject(hWnd)))
    {
@@ -3890,6 +3901,7 @@ NtUserGetComboBoxInfo(
    _SEH2_TRY
    {
         ProbeForWrite(pcbi, sizeof(COMBOBOXINFO), 1);
+        cbSize = pcbi->cbSize;
    }
    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
    {
@@ -3899,18 +3911,32 @@ NtUserGetComboBoxInfo(
    }
    _SEH2_END;
 
-   if (pcbi->cbSize < sizeof(COMBOBOXINFO))
+   if (cbSize < sizeof(COMBOBOXINFO))
    {
       EngSetLastError(ERROR_INVALID_PARAMETER);
       Ret = FALSE;
       goto Exit;
    }
 
-   // Pass the user pointer, it was already probed.
+   RtlZeroMemory(&Info, sizeof(Info));
    if ((Wnd->pcls->atomClassName != gpsi->atomSysClass[ICLS_COMBOBOX]) && Wnd->fnid != FNID_COMBOBOX)
    {
-      Ret = (BOOL)co_IntSendMessage(UserHMGetHandle(Wnd), CB_GETCOMBOBOXINFO, 0, (LPARAM)pcbi);
-      goto Exit;
+      PCOMBOBOXINFO Sent = ExAllocatePoolWithTag(PagedPool, sizeof(*Sent), TAG_MSG);
+
+      if (!Sent)
+      {
+         EngSetLastError(ERROR_NOT_ENOUGH_MEMORY);
+         Ret = FALSE;
+         goto Exit;
+      }
+      RtlZeroMemory(Sent, sizeof(*Sent));
+      Sent->cbSize = sizeof(*Sent);
+      ASSERT(UserIsEnteredExclusive());
+      Ret = (BOOL)co_IntSendMessage(UserHMGetHandle(Wnd), CB_GETCOMBOBOXINFO, 0, (LPARAM)Sent);
+      if (Ret)
+         Info = *Sent;
+      ExFreePoolWithTag(Sent, TAG_MSG);
+      goto Copy;
    }
 
    ppi = PsGetCurrentProcessWin32Process();
@@ -3926,31 +3952,33 @@ NtUserGetComboBoxInfo(
       if (PsGetProcessWow64Process(Wnd->head.pti->ppi->peProcess))
       {
          HEADCOMBO32 *lphc32 = UlongToPtr(*(PULONG)&((PWND2CBOX)Wnd)->pCBox);
-         pcbi->rcItem = lphc32->textRect;
-         pcbi->rcButton = lphc32->buttonRect;
-         pcbi->stateButton = 0;
+         ProbeForRead(lphc32, sizeof(*lphc32), 1);
+         Info.rcItem = lphc32->textRect;
+         Info.rcButton = lphc32->buttonRect;
+         Info.stateButton = 0;
          if (lphc32->wState & CBF_BUTTONDOWN)
-            pcbi->stateButton |= STATE_SYSTEM_PRESSED;
-         if (RECTL_bIsEmptyRect(&lphc32->buttonRect))
-            pcbi->stateButton |= STATE_SYSTEM_INVISIBLE;
-         pcbi->hwndCombo = UlongToHandle(lphc32->self);
-         pcbi->hwndItem = UlongToHandle(lphc32->hWndEdit);
-         pcbi->hwndList = UlongToHandle(lphc32->hWndLBox);
+            Info.stateButton |= STATE_SYSTEM_PRESSED;
+         if (RECTL_bIsEmptyRect(&Info.rcButton))
+            Info.stateButton |= STATE_SYSTEM_INVISIBLE;
+         Info.hwndCombo = UlongToHandle(lphc32->self);
+         Info.hwndItem = UlongToHandle(lphc32->hWndEdit);
+         Info.hwndList = UlongToHandle(lphc32->hWndLBox);
       }
       else
 #endif
       {
          LPHEADCOMBO lphc = ((PWND2CBOX)Wnd)->pCBox;
-         pcbi->rcItem = lphc->textRect;
-         pcbi->rcButton = lphc->buttonRect;
-         pcbi->stateButton = 0;
+         ProbeForRead(lphc, sizeof(*lphc), 1);
+         Info.rcItem = lphc->textRect;
+         Info.rcButton = lphc->buttonRect;
+         Info.stateButton = 0;
          if (lphc->wState & CBF_BUTTONDOWN)
-            pcbi->stateButton |= STATE_SYSTEM_PRESSED;
-         if (RECTL_bIsEmptyRect(&lphc->buttonRect))
-            pcbi->stateButton |= STATE_SYSTEM_INVISIBLE;
-         pcbi->hwndCombo = lphc->self;
-         pcbi->hwndItem = lphc->hWndEdit;
-         pcbi->hwndList = lphc->hWndLBox;
+            Info.stateButton |= STATE_SYSTEM_PRESSED;
+         if (RECTL_bIsEmptyRect(&Info.rcButton))
+            Info.stateButton |= STATE_SYSTEM_INVISIBLE;
+         Info.hwndCombo = lphc->self;
+         Info.hwndItem = lphc->hWndEdit;
+         Info.hwndList = lphc->hWndLBox;
       }
    }
    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
@@ -3959,6 +3987,29 @@ NtUserGetComboBoxInfo(
       SetLastNtError(_SEH2_GetExceptionCode());
    }
    _SEH2_END;
+
+   if (NotSameppi)
+   {
+      KeDetachProcess();
+      NotSameppi = FALSE;
+   }
+
+Copy:
+   if (Ret)
+   {
+      _SEH2_TRY
+      {
+         RtlCopyMemory(&pcbi->rcItem,
+                       &Info.rcItem,
+                       sizeof(COMBOBOXINFO) - FIELD_OFFSET(COMBOBOXINFO, rcItem));
+      }
+      _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+      {
+         Ret = FALSE;
+         SetLastNtError(_SEH2_GetExceptionCode());
+      }
+      _SEH2_END;
+   }
 
 Exit:
    if (NotSameppi) KeDetachProcess();
@@ -4030,7 +4081,7 @@ NtUserGetListBoxInfo(
    DWORD Ret = 0;
 
    TRACE("Enter NtUserGetListBoxInfo\n");
-   UserEnterShared();
+   UserEnterExclusive();
 
    if (!(Wnd = UserGetWindowObject(hWnd)))
    {
@@ -4057,12 +4108,14 @@ NtUserGetListBoxInfo(
       if (PsGetProcessWow64Process(Wnd->head.pti->ppi->peProcess))
       {
          LB_DESCR32 *descr32 = UlongToPtr(*(PULONG)&((PWND2LB)Wnd)->pLBiv);
+         ProbeForRead(descr32, sizeof(*descr32), 1);
          Ret = descr32->page_size;
       }
       else
 #endif
       {
          LB_DESCR *descr = ((PWND2LB)Wnd)->pLBiv;
+         ProbeForRead(descr, sizeof(*descr), 1);
          // See Controls ListBox.c:LB_GETLISTBOXINFO must match...
          Ret = descr->page_size;
       }
@@ -4301,7 +4354,9 @@ co_IntSetWindowLongPtr(HWND hWnd, DWORD Index, LONG_PTR NewValue, BOOL Ansi, ULO
 
    if ((INT)Index >= 0)
    {
-      if ((Index + Size) > Window->cbwndExtra)
+      if ((ULONG)Index < FNID_PRIVATE_EXTRA_SIZE(Window->fnid) ||
+          (ULONG)Index > Window->cbwndExtra ||
+          (Window->cbwndExtra - (ULONG)Index) < Size)
       {
          EngSetLastError(ERROR_INVALID_INDEX);
          OldValue = 0;
@@ -4348,7 +4403,7 @@ co_IntSetWindowLongPtr(HWND hWnd, DWORD Index, LONG_PTR NewValue, BOOL Ansi, ULO
          if ((Index != GWL_STYLE) &&
              (Index != GWL_EXSTYLE) &&
              (Index != GWL_ID) &&
-             (Index != GWL_USERDATA))
+             (Index != GWLP_USERDATA))
          {
             ERR("NtUserSetWindowLong(): Index requires pointer size: %lu\n", Index);
             EngSetLastError(ERROR_INVALID_INDEX);
@@ -4365,12 +4420,21 @@ co_IntSetWindowLongPtr(HWND hWnd, DWORD Index, LONG_PTR NewValue, BOOL Ansi, ULO
             Style.styleOld = OldValue;
             Style.styleNew = NewValue;
 
+            if (((ULONG)NewValue ^ Window->ExStyle) & WS_EX_NOREDIRECTIONBITMAP)
+            {
+               EngSetLastError(ERROR_INVALID_PARAMETER);
+               OldValue = 0;
+               goto Exit;
+            }
+
             co_IntSendMessage(hWnd, WM_STYLECHANGING, GWL_EXSTYLE, (LPARAM) &Style);
             if (Window->state & WNDS_DESTROYED)
             {
                OldValue = 0;
                goto Exit;
             }
+            Style.styleNew = (Style.styleNew & ~WS_EX_NOREDIRECTIONBITMAP) |
+                             (Window->ExStyle & WS_EX_NOREDIRECTIONBITMAP);
 
             /*
              * Remove extended window style bit WS_EX_TOPMOST for shell windows.
@@ -4660,7 +4724,9 @@ NtUserSetWindowWord(HWND hWnd, INT Index, WORD NewValue)
       goto Exit; // Return 0
    }
 
-   if ((ULONG)Index > (Window->cbwndExtra - sizeof(WORD)))
+   if ((ULONG)Index < FNID_PRIVATE_EXTRA_SIZE(Window->fnid) ||
+       (ULONG)Index > Window->cbwndExtra ||
+       (Window->cbwndExtra - (ULONG)Index) < sizeof(WORD))
    {
       EngSetLastError(ERROR_INVALID_INDEX);
       goto Exit; // Return 0
@@ -5210,6 +5276,309 @@ IntShowOwnedPopups(PWND OwnerWnd, BOOL fShow )
    ExFreePoolWithTag(win_array, USERTAG_WINDOWLIST);
    TRACE("Leave ShowOwnedPopups\n");
    return TRUE;
+}
+
+DWORD
+FASTCALL
+IntGetWindowDisplayAffinity(
+    _In_ PWND pWnd)
+{
+    ASSERT(UserIsEntered());
+    ASSERT(pWnd != NULL);
+
+    return (DWORD)(ULONG_PTR)UserGetProp(pWnd, AtomDisplayAffinity, TRUE);
+}
+
+static
+BOOL
+IntSetWindowDisplayAffinity(
+    _In_ PWND pWnd,
+    _In_ DWORD dwAffinity)
+{
+    ASSERT(UserIsEnteredExclusive());
+
+    if (pWnd->head.pti == NULL || pWnd->head.pti->ppi != PsGetCurrentProcessWin32Process())
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (pWnd->style & WS_CHILD)
+    {
+        EngSetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (dwAffinity != WDA_NONE && dwAffinity != WDA_MONITOR && dwAffinity != WDA_EXCLUDEFROMCAPTURE)
+    {
+        EngSetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!IntCompositionIsEnabled())
+    {
+        EngSetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+
+    if (dwAffinity == WDA_NONE)
+    {
+        UserRemoveProp(pWnd, AtomDisplayAffinity, TRUE);
+        return TRUE;
+    }
+    return UserSetProp(pWnd, AtomDisplayAffinity, (HANDLE)(ULONG_PTR)dwAffinity, TRUE);
+}
+
+BOOL
+APIENTRY
+NtUserSetWindowDisplayAffinity(
+    _In_ HWND hWnd,
+    _In_ DWORD dwAffinity)
+{
+    PWND pWnd;
+    BOOL Ret = FALSE;
+
+    UserEnterExclusive();
+
+    pWnd = UserGetWindowObject(hWnd);
+    if (pWnd != NULL)
+        Ret = IntSetWindowDisplayAffinity(pWnd, dwAffinity);
+
+    UserLeave();
+    return Ret;
+}
+
+BOOL
+APIENTRY
+NtUserGetWindowDisplayAffinity(
+    _In_ HWND hWnd,
+    _Out_ PDWORD pdwAffinity)
+{
+    PWND pWnd;
+    DWORD Affinity;
+    BOOL Ret = FALSE;
+
+    UserEnterShared();
+
+    pWnd = UserGetWindowObject(hWnd);
+    if (pWnd != NULL)
+    {
+        Affinity = IntGetWindowDisplayAffinity(pWnd);
+        _SEH2_TRY
+        {
+            ProbeForWrite(pdwAffinity, sizeof(*pdwAffinity), 1);
+            *pdwAffinity = Affinity;
+            Ret = TRUE;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            SetLastNtError(_SEH2_GetExceptionCode());
+        }
+        _SEH2_END;
+    }
+
+    UserLeave();
+    return Ret;
+}
+
+/* FIXME: WDA_EXCLUDEFROMCAPTURE windows come out black like WDA_MONITOR ones instead of being left out of the capture */
+/* FIXME: another process reading a protected window through that window's own DC still gets its content */
+/* TODO: DXGI desktop duplication, Windows.Graphics.Capture and the AlphaBlend, TransparentBlt and PlgBlt screen reads do not exclude protected windows */
+/* Another process reading a protected window through a DC of that window gets none of its content (documented-safe:
+   the window is protected from capture by public APIs); the owning process still reads its own window */
+static
+PREGION
+UserCaptureForeignWindowRegion(
+    _In_ HDC hdcSrc)
+{
+    PREGION prgn = NULL;
+    PWND pwnd, pwndRoot;
+    HWND hwnd;
+
+    UserEnterShared();
+    hwnd = IntWindowFromDC(hdcSrc);
+    pwnd = (hwnd != NULL) ? ValidateHwndNoErr(hwnd) : NULL;
+    pwndRoot = (pwnd != NULL) ? UserGetAncestor(pwnd, GA_ROOT) : NULL;
+    if (pwndRoot != NULL && pwndRoot != UserGetDesktopWindow() && pwndRoot->head.pti != NULL &&
+        pwndRoot->head.pti->ppi->peProcess != PsGetCurrentProcess() &&
+        IntGetWindowDisplayAffinity(pwndRoot) != WDA_NONE)
+    {
+        prgn = IntSysCreateRectpRgn(-MAXLONG / 2, -MAXLONG / 2, MAXLONG / 2, MAXLONG / 2);
+    }
+    UserLeave();
+    return prgn;
+}
+
+static
+PREGION
+UserCaptureAffinityRegion(
+    _In_ HDC hdcSrc,
+    _In_ BOOL ExcludeFromCaptureOnly)
+{
+    PREGION prgnExcluded = NULL, prgnVis;
+    PWND pwndDesktop, pwnd;
+    PDC pdc;
+    BOOL Screen;
+    BOOL Direct;
+
+    if (hdcSrc == NULL || ExGetPreviousMode() != UserMode || UserIsEntered() || IntCompositionIsAttachedProcess())
+        return NULL;
+
+    pdc = DC_LockDc(hdcSrc);
+    if (pdc == NULL)
+        return NULL;
+    Screen = pdc->dctype == DCTYPE_DIRECT && pdc->ppdev != NULL &&
+             pdc->dclevel.pSurface != NULL && pdc->dclevel.pSurface == pdc->ppdev->pSurface;
+    Direct = (pdc->dctype == DCTYPE_DIRECT);
+    DC_UnlockDc(pdc);
+    if (!Screen)
+        return (Direct && !ExcludeFromCaptureOnly) ? UserCaptureForeignWindowRegion(hdcSrc) : NULL;
+
+    UserEnterShared();
+    pwndDesktop = UserGetDesktopWindow();
+    for (pwnd = pwndDesktop ? pwndDesktop->spwndChild : NULL; pwnd != NULL; pwnd = pwnd->spwndNext)
+    {
+        if (IntGetWindowDisplayAffinity(pwnd) == WDA_NONE ||
+            (ExcludeFromCaptureOnly && IntGetWindowDisplayAffinity(pwnd) != WDA_EXCLUDEFROMCAPTURE))
+            continue;
+        prgnVis = VIS_ComputeVisibleRegion(pwnd, FALSE, FALSE, TRUE);
+        if (prgnVis == NULL)
+            continue;
+        if (prgnExcluded == NULL)
+        {
+            prgnExcluded = prgnVis;
+            continue;
+        }
+        IntGdiCombineRgn(prgnExcluded, prgnExcluded, prgnVis, RGN_OR);
+        REGION_Delete(prgnVis);
+    }
+    UserLeave();
+
+    return prgnExcluded;
+}
+
+PREGION
+FASTCALL
+UserCaptureExcludedRegion(
+    _In_ HDC hdcSrc)
+{
+    return UserCaptureAffinityRegion(hdcSrc, FALSE);
+}
+
+/* Screen reads show what lies under a WDA_EXCLUDEFROMCAPTURE window, which only the windows' own backings hold */
+PREGION
+FASTCALL
+UserCaptureExcludeFromCaptureRegion(
+    _In_ HDC hdcSrc)
+{
+    if (!IntCompositionIsEnabled())
+        return NULL;
+    return UserCaptureAffinityRegion(hdcSrc, TRUE);
+}
+
+/* Paints the parts of prgnRestore inside the source rectangle from the windows under the excluded ones, bottom up */
+VOID
+FASTCALL
+UserCaptureRestoreExcluded(
+    _In_ HDC hdcDest,
+    _In_ const RECTL *prclSource,
+    _In_ PREGION prgnRestore,
+    _In_ PUSER_CAPTURE_MAP_RECT MapRect,
+    _In_ PVOID Context)
+{
+    PWND pwndDesktop, pwnd;
+    RECTL rclWindow, rcl, rclDest;
+    HDC hdcWindow;
+    DWORD Affinity;
+    ULONG Index;
+
+    ASSERT(prgnRestore != NULL);
+    ASSERT(prgnRestore->rdh.nCount == 0 || prgnRestore->Buffer != NULL);
+    if (UserIsEntered())
+        return;
+
+    UserEnterExclusive();
+    pwndDesktop = UserGetDesktopWindow();
+    for (pwnd = pwndDesktop ? pwndDesktop->spwndChild : NULL; pwnd != NULL && pwnd->spwndNext != NULL; pwnd = pwnd->spwndNext)
+        ;
+
+    /* FIXME: windows under an excluded one are copied as rectangles, without their window region or DWM effects */
+    for (; pwnd != NULL; pwnd = pwnd->spwndPrev)
+    {
+        if (!(pwnd->style & WS_VISIBLE) || (pwnd->style & WS_MINIMIZE))
+            continue;
+        Affinity = IntGetWindowDisplayAffinity(pwnd);
+        if (Affinity == WDA_EXCLUDEFROMCAPTURE)
+            continue;
+
+        if (!RECTL_bIntersectRect(&rclWindow, &pwnd->rcWindow, prclSource))
+            continue;
+
+        hdcWindow = NULL;
+        for (Index = 0; Index < prgnRestore->rdh.nCount; Index++)
+        {
+            if (!RECTL_bIntersectRect(&rcl, &prgnRestore->Buffer[Index], &rclWindow))
+                continue;
+            if (!MapRect(Context, &rcl, &rclDest))
+                continue;
+
+            if (Affinity == WDA_MONITOR)
+            {
+                NtGdiPatBlt(hdcDest, rclDest.left, rclDest.top, rclDest.right - rclDest.left,
+                            rclDest.bottom - rclDest.top, BLACKNESS);
+                continue;
+            }
+
+            if (hdcWindow == NULL)
+                hdcWindow = UserGetDCEx(pwnd, NULL, DCX_CACHE | DCX_WINDOW);
+            if (hdcWindow == NULL)
+                break;
+            NtGdiStretchBlt(hdcDest, rclDest.left, rclDest.top, rclDest.right - rclDest.left, rclDest.bottom - rclDest.top,
+                            hdcWindow, rcl.left - pwnd->rcWindow.left, rcl.top - pwnd->rcWindow.top,
+                            rcl.right - rcl.left, rcl.bottom - rcl.top, SRCCOPY, CLR_INVALID);
+        }
+        if (hdcWindow != NULL)
+            UserReleaseDC(pwnd, hdcWindow, FALSE);
+    }
+    UserLeave();
+}
+
+/* The pixel at a screen point under a WDA_EXCLUDEFROMCAPTURE window: the topmost window there that is not excluded */
+COLORREF
+FASTCALL
+UserCaptureExcludedPixel(
+    _In_ LONG x,
+    _In_ LONG y)
+{
+    PWND pwndDesktop, pwnd;
+    COLORREF Color = RGB(0, 0, 0);
+    HDC hdcWindow;
+    DWORD Affinity;
+
+    if (UserIsEntered())
+        return Color;
+
+    UserEnterExclusive();
+    pwndDesktop = UserGetDesktopWindow();
+    for (pwnd = pwndDesktop ? pwndDesktop->spwndChild : NULL; pwnd != NULL; pwnd = pwnd->spwndNext)
+    {
+        if (!(pwnd->style & WS_VISIBLE) || (pwnd->style & WS_MINIMIZE))
+            continue;
+        if (x < pwnd->rcWindow.left || x >= pwnd->rcWindow.right || y < pwnd->rcWindow.top || y >= pwnd->rcWindow.bottom)
+            continue;
+        Affinity = IntGetWindowDisplayAffinity(pwnd);
+        if (Affinity == WDA_EXCLUDEFROMCAPTURE)
+            continue;
+        if (Affinity == WDA_MONITOR)
+            break;
+
+        hdcWindow = UserGetDCEx(pwnd, NULL, DCX_CACHE | DCX_WINDOW);
+        if (hdcWindow != NULL)
+        {
+            Color = NtGdiGetPixel(hdcWindow, x - pwnd->rcWindow.left, y - pwnd->rcWindow.top);
+            UserReleaseDC(pwnd, hdcWindow, FALSE);
+        }
+        break;
+    }
+    UserLeave();
+    return Color;
 }
 
 /* EOF */

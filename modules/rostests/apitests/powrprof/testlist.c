@@ -4,14 +4,20 @@
 
 extern void func_power(void);
 extern void func_power_profile(void);
+extern void func_PowerNotification(void);
 extern void func_PowerRequest(void);
+extern void func_PowerScheme(void);
+extern void func_SettingAttributes(void);
 extern void func_SystemPowerInformation(void);
 
 const struct test winetest_testlist[] =
 {
     { "power", func_power },
     { "power_profile", func_power_profile },
+    { "PowerNotification", func_PowerNotification },
     { "PowerRequest", func_PowerRequest },
+    { "PowerScheme", func_PowerScheme },
+    { "SettingAttributes", func_SettingAttributes },
     { "SystemPowerInformation", func_SystemPowerInformation },
     { 0, 0 }
 };

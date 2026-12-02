@@ -8,8 +8,8 @@
 #include <usbbusif.h>
 #include <usbdlib.h>
 #include <classpnp.h>
-#include <reactos/drivers/dumpstor.h>
-#include <reactos/drivers/dumpscsi.h>
+#include <libernt/drivers/dumpstor.h>
+#include <libernt/drivers/dumpscsi.h>
 
 #define USB_STOR_TAG 'sbsu'
 
@@ -123,6 +123,7 @@ typedef struct __COMMON_DEVICE_EXTENSION__
 #define USBSTOR_FDO_FLAGS_DEVICE_RESETTING   0x00000001 // hard reset is in progress
 #define USBSTOR_FDO_FLAGS_IRP_LIST_FREEZE    0x00000002 // the irp list is freezed
 #define USBSTOR_FDO_FLAGS_RESET_REQUIRED     0x00000004 // a failed reset must be retried before I/O
+#define USBSTOR_FDO_FLAGS_DEVICE_GONE        0x00000008 // the device reported itself disconnected; recovery is pointless
 
 typedef struct
 {
@@ -192,6 +193,8 @@ typedef struct _USBSTOR_DUMP_CONTEXT
     CSW Csw;
     ULONG BytesPerSector;
     ULONG Tag;
+    SENSE_DATA Sense;
+    BOOLEAN NoSynchronizeCache;
 } USBSTOR_DUMP_CONTEXT, *PUSBSTOR_DUMP_CONTEXT;
 
 // we need this to be compatible with ReactOS' classpnp (which is compiled with NTDDI_WIN8)

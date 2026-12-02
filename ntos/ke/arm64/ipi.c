@@ -7,7 +7,7 @@
  */
 
 #include <ntoskrnl.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 
 #ifdef CONFIG_SMP
 static struct
@@ -45,7 +45,7 @@ static __inline __attribute__((always_inline))
 VOID
 KiArm64IpiWakeWaiters(VOID)
 {
-    ARM64_DMB(ISHST);
+    ARM64_DSB(ISHST);
     ARM64_SEV();
 }
 #endif
@@ -63,23 +63,6 @@ KiArm64RequestIpiMask(
     KeInitializeAffinityEx(&Affinity);
     Affinity.Bitmap[0] = TargetSet;
     HalRequestIpi(IpiAffinity, &Affinity);
-}
-
-VOID
-NTAPI
-KiIpiGenericCallTarget(
-    _In_ PKIPI_CONTEXT PacketContext,
-    _In_ PVOID BroadcastFunction,
-    _In_ PVOID Argument,
-    _In_ PVOID Count)
-{
-    UNREFERENCED_PARAMETER(PacketContext);
-    UNREFERENCED_PARAMETER(Count);
-
-    if (BroadcastFunction != NULL)
-    {
-        ((PKIPI_BROADCAST_WORKER)BroadcastFunction)((ULONG_PTR)Argument);
-    }
 }
 
 VOID
@@ -109,6 +92,13 @@ KiIpiSend(
         if (Prcb != NULL)
         {
             InterlockedOr((PLONG)&Prcb->RequestSummary, (LONG)IpiRequest);
+            if (IpiRequest == IPI_DPC)
+            {
+                /* Pairs with the barrier after the idle loop publishes or retracts its polling state */
+                ARM64_DMB(ISH);
+                if (ReadNoFence(&Prcb->Sleeping) == KI_ARM64_IDLE_POLLING)
+                    TargetSet &= ~AFFINITY_MASK(Index);
+            }
         }
     }
 
@@ -117,59 +107,6 @@ KiIpiSend(
     UNREFERENCED_PARAMETER(TargetSet);
     UNREFERENCED_PARAMETER(IpiRequest);
 #endif
-}
-
-/*
- * The KPRCB-packet IPI protocol (KiIpiSendPacket / KiIpiSignalPacketDone /
- * KiIpiSignalPacketDoneAndStall) is unused on ARM64: the generic ke/ipi.c that
- * drives it is excluded from the ARM64 build (ntos.cmake) in favour of this
- * file's self-contained KeIpiGenericCall. These remain only to satisfy the
- * internal prototypes. If a future shared path ever calls them, the warning
- * below makes the otherwise-silent no-op visible instead of dropping the work.
- */
-VOID
-NTAPI
-KiIpiSendPacket(
-    _In_ KAFFINITY TargetSet,
-    _In_ PKIPI_WORKER WorkerFunction,
-    _In_ PKIPI_BROADCAST_WORKER BroadcastFunction,
-    _In_ ULONG_PTR Context,
-    _Inout_ PULONG Count)
-{
-    UNREFERENCED_PARAMETER(TargetSet);
-    UNREFERENCED_PARAMETER(WorkerFunction);
-    UNREFERENCED_PARAMETER(BroadcastFunction);
-    UNREFERENCED_PARAMETER(Context);
-
-    DbgPrint("[arm64] KiIpiSendPacket called but unimplemented on ARM64; use "
-             "KeIpiGenericCall instead (packet IPI work dropped)\n");
-
-    if (Count != NULL)
-    {
-        *Count = 1;
-    }
-}
-
-VOID
-FASTCALL
-KiIpiSignalPacketDone(
-    _In_ PKIPI_CONTEXT PacketContext)
-{
-    UNREFERENCED_PARAMETER(PacketContext);
-}
-
-VOID
-FASTCALL
-KiIpiSignalPacketDoneAndStall(
-    _In_ PKIPI_CONTEXT PacketContext,
-    _Inout_ volatile PULONG ReverseStall)
-{
-    UNREFERENCED_PARAMETER(PacketContext);
-
-    if (ReverseStall != NULL)
-    {
-        *ReverseStall = 0;
-    }
 }
 
 BOOLEAN
@@ -327,7 +264,7 @@ KeIpiGenericCall(
 
     ASSERT(KiArm64IpiPacket.Function == NULL);
     ASSERT(KiArm64IpiPacket.TargetCount == 0);
-    Targets = KeActiveProcessors & ~KeGetCurrentPrcb()->SetMember;
+    Targets = KeActiveProcessors.Bitmap[0] & ~KeGetCurrentPrcb()->SetMember;
     TargetCount = 0;
     for (KAFFINITY Bit = Targets; Bit != 0; Bit &= (Bit - 1))
     {
@@ -362,7 +299,7 @@ KeIpiGenericCall(
 
             if (SmpDbgEnabled && ((SpinCount & 0x3FFFFFF) == 0))
             {
-                DbgPrint("SMP4DBG KeIpiGenericCall quiesce stuck: cpu=%lu arrived=%ld/%ld targets=0x%Ix\n",
+                DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "SMP4DBG KeIpiGenericCall quiesce stuck: cpu=%lu arrived=%ld/%ld targets=0x%Ix\n",
                          KeGetCurrentProcessorNumber(),
                          KiArm64IpiPacket.Arrived, TargetCount, (ULONG_PTR)Targets);
             }
@@ -401,7 +338,7 @@ KeIpiGenericCall(
              */
             if (SmpDbgEnabled && ((SpinCount & 0x3FFFFFF) == 0))
             {
-                DbgPrint("SMP4DBG KeIpiGenericCall stuck: cpu=%lu remaining=%ld targets=0x%Ix\n",
+                DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "SMP4DBG KeIpiGenericCall stuck: cpu=%lu remaining=%ld targets=0x%Ix\n",
                          KeGetCurrentProcessorNumber(),
                          KiArm64IpiPacket.TargetCount,
                          (ULONG_PTR)Targets);

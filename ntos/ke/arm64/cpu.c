@@ -8,12 +8,10 @@
 
 #include <ntoskrnl.h>
 #if defined(_M_ARM64)
-#include <reactos/cpuaudit.h>
+#include <libernt/cpuaudit.h>
 #endif
 #define NDEBUG
 #include <debug.h>
-
-#define ARM64_STUB() UNIMPLEMENTED_DBGBREAK()
 
 #define READ_SYSREG64(_var, _reg) ((_var) = ARM64_READ_SYSREG(_reg))
 #define WRITE_SYSREG64(_reg, _val) ARM64_WRITE_SYSREG(_reg, _val)
@@ -687,6 +685,29 @@ KeInvalidateAllCaches(VOID)
     return TRUE;
 }
 
+static
+ULONG_PTR
+KiArm64CacheWritebackGranule(VOID)
+{
+    ULONG Cwg = (ULONG)((ARM64_READ_SYSREG(CTR_EL0) >> 24) & 0xF);
+
+    return (Cwg != 0) ? ((ULONG_PTR)4 << Cwg) : 2048;
+}
+
+static
+BOOLEAN
+KiArm64GranuleInRange(
+    _In_ ULONG_PTR Address,
+    _In_ ULONG_PTR Granule,
+    _In_ ULONG_PTR Start,
+    _In_ ULONG_PTR End)
+{
+    ULONG_PTR First = Address & ~(Granule - 1);
+
+    ASSERT((Granule & (Granule - 1)) == 0);
+    return (First >= Start) && (First + Granule <= End);
+}
+
 VOID
 FASTCALL
 KeInvalidateRangeAllCaches(
@@ -694,21 +715,29 @@ KeInvalidateRangeAllCaches(
     _In_ ULONG Length)
 {
     ULONG_PTR Address, EndAddress;
-    ULONG CacheLineSize;
+    ULONG DcacheLineSize, IcacheLineSize;
 
     if (!Length)
         return;
 
-    CacheLineSize = KeLargestCacheLine ? KeLargestCacheLine : 64;
-    Address = (ULONG_PTR)BaseAddress & ~((ULONG_PTR)CacheLineSize - 1);
+    KiArm64GetCacheLineSizes(&DcacheLineSize, &IcacheLineSize);
+    ASSERT((DcacheLineSize & (DcacheLineSize - 1)) == 0);
+    ASSERT((IcacheLineSize & (IcacheLineSize - 1)) == 0);
     EndAddress = (ULONG_PTR)BaseAddress + Length;
 
     ARM64_DSB(SY);
+    Address = (ULONG_PTR)BaseAddress & ~((ULONG_PTR)DcacheLineSize - 1);
     do
     {
         ARM64_DC(CIVAC, Address);
+        Address += DcacheLineSize;
+    } while ((Address < EndAddress) && (Address != 0));
+    ARM64_DSB(SY);
+    Address = (ULONG_PTR)BaseAddress & ~((ULONG_PTR)IcacheLineSize - 1);
+    do
+    {
         ARM64_IC(IVAU, Address);
-        Address += CacheLineSize;
+        Address += IcacheLineSize;
     } while ((Address < EndAddress) && (Address != 0));
     ARM64_DSB(SY);
     ARM64_ISB();
@@ -749,14 +778,6 @@ NTAPI
 KeSetDmaIoCoherency(_In_ ULONG Coherency)
 {
     KiDmaIoCoherency = Coherency;
-}
-
-VOID
-__cdecl
-KeSaveStateForHibernate(_In_ PKPROCESSOR_STATE State)
-{
-    UNREFERENCED_PARAMETER(State);
-    ARM64_STUB();
 }
 
 VOID
@@ -863,6 +884,8 @@ KeFlushIoBuffers(_Inout_ PMDL Mdl,
     ULONG_PTR EndAddress;
     ULONG_PTR CacheAddress;
     ULONG CacheLineSize;
+    ULONG IcacheLineSize;
+    ULONG_PTR Granule;
     BOOLEAN MappedByUs = FALSE;
     BOOLEAN UsePfnAlias = FALSE;
     PPFN_NUMBER MdlPages = NULL;
@@ -893,11 +916,10 @@ KeFlushIoBuffers(_Inout_ PMDL Mdl,
     Length = Mdl->ByteCount;
     ByteOffset = MmGetMdlByteOffset(Mdl);
 
-    CacheLineSize = KeLargestCacheLine;
-    if (CacheLineSize == 0)
-    {
-        CacheLineSize = 64;  /* Default ARM64 cache line size */
-    }
+    KiArm64GetCacheLineSizes(&CacheLineSize, &IcacheLineSize);
+    Granule = KiArm64CacheWritebackGranule();
+    ASSERT((CacheLineSize & (CacheLineSize - 1)) == 0);
+    ASSERT(Granule >= CacheLineSize);
 
     /*
      * Prefer the stable PFN/KSEG0 alias for RAM-backed MDLs. This avoids cache
@@ -941,8 +963,7 @@ KeFlushIoBuffers(_Inout_ PMDL Mdl,
                 if (ReadOperation)
                 {
                     if (DmaOperation &&
-                        CacheAddress >= ChunkStart &&
-                        CacheAddress + CacheLineSize <= ChunkEnd)
+                        KiArm64GranuleInRange(CacheAddress, Granule, ChunkStart, ChunkEnd))
                     {
                         ARM64_DC(IVAC, CacheAddress);
                     }
@@ -1002,9 +1023,8 @@ KeFlushIoBuffers(_Inout_ PMDL Mdl,
              CacheAddress += CacheLineSize)
         {
             if (DmaOperation &&
-                CacheAddress >= (ULONG_PTR)VirtualAddress &&
-                CacheAddress + CacheLineSize <=
-                    (ULONG_PTR)VirtualAddress + Length)
+                KiArm64GranuleInRange(CacheAddress, Granule, (ULONG_PTR)VirtualAddress,
+                                      (ULONG_PTR)VirtualAddress + Length))
             {
                 ARM64_DC(IVAC, CacheAddress);
             }
@@ -1143,13 +1163,52 @@ KiDisplayBugCheckRegisterState(
     }
 }
 
+static
+PKPRCB
+KiArm64InterruptStackOwner(
+    _In_ ULONG64 Address)
+{
+    ULONG Index;
+
+    for (Index = 0; Index < KeProcessorCount; Index++)
+    {
+        PKPRCB Prcb = KiProcessorBlock[Index];
+        ULONG64 Top = (Prcb != NULL) ? (ULONG64)(ULONG_PTR)Prcb->IsrStack : 0;
+
+        if ((Top != 0) && (Address < Top) && (Address >= Top - KERNEL_STACK_SIZE))
+            return Prcb;
+    }
+
+    return NULL;
+}
+
 BOOLEAN
 NTAPI
 KiUnwindFrame(
     _Inout_ PCONTEXT Context,
     _In_ BOOLEAN CallerFrame)
 {
+    ULONG64 Frame = Context->Fp;
+    ULONG64 Record[2];
+    PKPRCB Owner;
+
     UNREFERENCED_PARAMETER(CallerFrame);
 
-    return KiUnwindFrameRecord(Context);
+    if (!KiUnwindFrameRecord(Context))
+        return FALSE;
+
+    /* The frame an interrupt returns to is on the interrupted stack, which may lie below the interrupt stack */
+    if (Context->Fp == 0)
+    {
+        Owner = KiArm64InterruptStackOwner(Frame);
+        if ((Owner != NULL) &&
+            KiReadValidMemory(Record, (ULONG_PTR)Frame, sizeof(Record)) &&
+            (Record[0] != 0) &&
+            (KiArm64InterruptStackOwner(Record[0]) != Owner))
+        {
+            Context->Fp = Record[0];
+        }
+    }
+
+    return TRUE;
 }

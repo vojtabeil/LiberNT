@@ -484,7 +484,8 @@ ApicInitializeLocalApic(ULONG Cpu)
     {
         HalpApicHvMsrs = ApicHvMsrsRecommended();
         DPRINT1("APIC: Hyper-V synthetic EOI/ICR MSRs %s\n", HalpApicHvMsrs ? "enabled" : "not used");
-        HalpX2ApicMode = ApicExtendedModeUsable();
+        BaseRegister.LongLong = __readmsr(MSR_APIC_BASE);
+        HalpX2ApicMode = BaseRegister.ExtendedMode && ApicExtendedModeUsable();
         DPRINT1("APIC: extended (x2APIC) mode %s\n", HalpX2ApicMode ? "enabled" : "not used");
     }
 
@@ -598,7 +599,7 @@ HalpAllocateSystemInterrupt(
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
 
     ASSERT(Irq < HalpIoApicMaxIrq);
-    ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_VECTOR);
+    ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_VECTOR || HalpVectorToIndex[Vector] == APIC_RESERVED_VECTOR);
 
     /* Setup a redirection entry. Use fixed physical delivery: lowest-priority logical delivery can land the vector on a CPU whose IDT was never patched by KeConnectInterrupt, where it would be swallowed by KiUnexpectedInterrupt. */
     ReDirReg.Vector = Vector;
@@ -685,8 +686,14 @@ HalpGetRootInterruptVector(
 
         if (Vector == 0)
         {
-            DPRINT1("HalpGetRootInterruptVector: spillover vector window exhausted for GSI %lu\n", BusInterruptLevel);
-            goto Reject;
+            KAFFINITY PoolAffinity;
+
+            /* The window is full: the line keeps a vector of the pool message interrupts are served from */
+            if (!HalpAllocateMsiVector(CLOCK_LEVEL - 1, &Vector, OutIrql, &PoolAffinity))
+            {
+                DPRINT1("HalpGetRootInterruptVector: no vector left for GSI %lu\n", BusInterruptLevel);
+                goto Reject;
+            }
         }
 
         Vector = HalpAllocateSystemInterrupt((UCHAR)BusInterruptLevel, Vector);
@@ -1379,8 +1386,9 @@ HalBeginSystemInterrupt(
             /* Read the I/O redirection entry */
             RedirReg = ApicReadIORedirectionEntry(Index);
 
-            /* Re-request the interrupt to be handled later */
-            ApicRequestSelfInterrupt(Vector, (UCHAR)RedirReg.TriggerMode);
+            /* A level line asserts again after the EOI; a self IPI is edge and would keep its next EOI from the I/O APIC */
+            if (RedirReg.TriggerMode == APIC_TGM_Edge)
+                ApicRequestSelfInterrupt(Vector, APIC_TGM_Edge);
        }
        else
        {

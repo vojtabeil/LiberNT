@@ -9,14 +9,17 @@ list(APPEND SOURCE
     DefaultProperties.cpp
     ILLoadFromStreamEx.cpp
     ItemPropertyStores.cpp
+    KnownFolderName.cpp
     LocalizedName.cpp
     SHAssocEnumHandlers.cpp
     SHGetDriveMedia.cpp
+    StockIconResources.c
     CFSFolder.cpp
     CheckEscapes.cpp
     CIDLData.cpp
     CMyComputer.cpp
     CommandLineToArgvW.cpp
+    ControlPanelItem.cpp
     CShellDesktop.cpp
     CShellDispatch.cpp
     CShellLink.cpp
@@ -29,6 +32,7 @@ list(APPEND SOURCE
     GetDisplayNameOf.cpp
     GUIDFromString.cpp
     IconPositions.cpp
+    ImageAssociations.cpp
     LockServer.cpp
     Int64ToString.cpp
     IShellFolderViewCB.cpp
@@ -44,7 +48,9 @@ list(APPEND SOURCE
     ProgramFilesDir.cpp
     SHGetFolderPathToken.cpp
     RealShellExecuteEx.cpp
+    RecycleBin.cpp
     RecentDocs.cpp
+    RunFileDlg.cpp
     RegItemDisplayName.cpp
     RegItemParse.cpp
     SearchFolder.cpp
@@ -65,7 +71,9 @@ list(APPEND SOURCE
     #ShellExec_RunDLL.cpp # Broke on Windows
     #ShellExecCmdLine.cpp # Broke on Windows
     ShellExecuteEx.cpp
+    ShellExecuteSlash.cpp
     ShellExecuteLink.cpp
+    ShellExecuteUrlExe.cpp
     #ShellExecuteW.cpp # Broke on Windows
     ShellHook.cpp
     ShellInfo.cpp
@@ -79,10 +87,12 @@ list(APPEND SOURCE
     SHSetUnreadMailCountW.cpp
     StrRStr.cpp
     Thumbnails.cpp
+    UsersFilesFolder.cpp
     menu.cpp
     shelltest.cpp)
 
 list(APPEND PCH_SKIP_SOURCE
+    LargeFileSize.c
     ModernShell.c
     StartMenuPin.c
     Win81Ordinals.c

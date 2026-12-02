@@ -8,7 +8,7 @@ Préparez l'environnement de compilation et configurez une compilation comme dé
 
 | Commande | Crée | Pour |
 |---|---|---|
-| `ninja bootcd` | `bootcd.iso` | Lancer LiberNT depuis une image de CD, ou y démarrer l'installation de LiberNT et installer LiberNT sur un disque. |
+| `ninja liberntiso` | `LiberNT.iso` | Lancer LiberNT depuis une image de CD, ou y démarrer l'installation de LiberNT et installer LiberNT sur un disque. |
 | `ninja liberntimg` | `LiberNT.img` | Démarrer un disque où LiberNT est déjà installé. Il démarre en UEFI ou en BIOS. |
 | `ninja liberntvhd` | `LiberNT.vhd`, `LiberNT.vhdx` | Utiliser le même disque préinstallé dans des machines virtuelles : le VHD dans VirtualBox et Hyper-V génération 1, le VHDX dans Hyper-V génération 2, qui n'accepte pas les disques VHD. |
 
@@ -16,7 +16,7 @@ Chaque cible compile d'abord tout ce dont elle a besoin, et les fichiers sont é
 
 ## Installer depuis le CD d'installation
 
-Démarrez `bootcd.iso` dans une machine virtuelle ou sur un PC, et suivez les instructions de l'installation de LiberNT. L'installation affiche les disques comme le programme d'installation de Windows, et peut créer, supprimer, formater, réduire et étendre des partitions. Elle installe LiberNT sur NTFS et crée la partition système EFI dont il a besoin.
+Démarrez `LiberNT.iso` dans une machine virtuelle ou sur un PC, et suivez les instructions de l'installation de LiberNT. L'installation affiche les disques comme le programme d'installation de Windows, et peut créer, supprimer, formater, réduire et étendre des partitions. Elle installe LiberNT sur NTFS et crée la partition système EFI dont il a besoin.
 
 ## Utiliser le disque préinstallé
 
@@ -26,4 +26,4 @@ Le disque préinstallé contient aussi l'installation de LiberNT. Lancez `C:\<ar
 
 ## Aide
 
-En cas de problème, signalez-le dans les [Issues](https://github.com/LiberNT/LiberNT/issues) en précisant l'architecture, le type de compilation, le commit que vous avez compilé et les étapes qui mènent au problème. Les guides et les notes se trouvent dans le [Wiki](https://github.com/LiberNT/LiberNT/wiki), et vous pouvez interroger l'équipe sur [Discord](https://discord.gg/BpcKg7FZ2) ou sur [Matrix](https://matrix.to/#/#libernt:matrix.org).
+En cas de problème, signalez-le dans les [Issues](https://github.com/LiberNT/LiberNT/issues) en précisant l'architecture, le type de compilation, le commit que vous avez compilé et les étapes qui mènent au problème. Les guides et les notes se trouvent dans le [Wiki](https://github.com/LiberNT/LiberNT/wiki), et vous pouvez interroger l'équipe sur [Discord](https://discord.gg/ETvp4kxHDZ) ou sur [Matrix](https://matrix.to/#/#libernt:matrix.org).

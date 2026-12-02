@@ -119,7 +119,7 @@ ACCESS_MASK IopSetOperationAccess[FileMaximumInformation] =
     [FileAllocationInformation] = FILE_WRITE_DATA,
     [FileEndOfFileInformation] = FILE_WRITE_DATA,
     [FilePipeInformation] = FILE_WRITE_ATTRIBUTES,
-    [FileMailslotSetInformation] = FILE_WRITE_ATTRIBUTES,
+    [FileMailslotSetInformation] = 0,
     [FileMoveClusterInformation] = FILE_WRITE_DATA,
     [FileTrackingInformation] = FILE_WRITE_DATA,
     [FileValidDataLengthInformation] = FILE_WRITE_DATA,
@@ -595,10 +595,6 @@ IopQueryAttributesFile(
 {
     DUMMY_FILE_OBJECT LocalFileObject;
     OPEN_PACKET OpenPacket;
-    ACCESS_STATE AccessState;
-    AUX_ACCESS_DATA AuxData;
-    NTSTATUS Status;
-    HANDLE Handle;
 
     PAGED_CODE();
 
@@ -628,28 +624,7 @@ IopQueryAttributesFile(
         OpenPacket.NetworkInformation = FileInformation;
     }
 
-    Status = SeCreateAccessState(&AccessState,
-                                 &AuxData,
-                                 FILE_READ_ATTRIBUTES,
-                                 &IoFileObjectType->TypeInfo.GenericMapping);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    Status = ObOpenObjectByName(ObjectAttributes,
-                                NULL,
-                                AccessMode,
-                                &AccessState,
-                                FILE_READ_ATTRIBUTES,
-                                &OpenPacket,
-                                &Handle);
-
-    SeDeleteAccessState(&AccessState);
-
-    if (OpenPacket.ParseCheck == 0)
-    {
-        return NT_SUCCESS(Status) ? STATUS_OBJECT_TYPE_MISMATCH : Status;
-    }
-
-    return OpenPacket.FinalStatus;
+    return IopOpenByNameWithoutHandle(ObjectAttributes, FILE_READ_ATTRIBUTES, &OpenPacket);
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -993,7 +968,7 @@ NtQueryInformationFile(
         (FileObject->Flags & FO_SYNCHRONOUS_IO))
     {
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (!NT_SUCCESS(Status))
+        if (Status != STATUS_SUCCESS)
         {
             ObDereferenceObject(FileObject);
             return Status;
@@ -1072,7 +1047,7 @@ NtQueryInformationFile(
     if (FileObject->Flags & FO_SYNCHRONOUS_IO)
     {
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (!NT_SUCCESS(Status))
+        if (Status != STATUS_SUCCESS)
         {
             ObDereferenceObject(FileObject);
             return Status;
@@ -1472,7 +1447,7 @@ NtSetInformationFile(
         }
 
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (NT_SUCCESS(Status))
+        if (Status == STATUS_SUCCESS)
         {
             FileObject->CurrentByteOffset = Offset;
             IopUnlockFileObject(FileObject);
@@ -1496,7 +1471,7 @@ NtSetInformationFile(
     if (FileObject->Flags & FO_SYNCHRONOUS_IO)
     {
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (!NT_SUCCESS(Status))
+        if (Status != STATUS_SUCCESS)
         {
             ExFreePoolWithTag(Buffer, TAG_IOBUF);
             ObDereferenceObject(FileObject);
@@ -1777,7 +1752,7 @@ NtQueryVolumeInformationFile(
     if (FileObject->Flags & FO_SYNCHRONOUS_IO)
     {
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (!NT_SUCCESS(Status))
+        if (Status != STATUS_SUCCESS)
         {
             ObDereferenceObject(FileObject);
             return Status;
@@ -1934,7 +1909,7 @@ NtSetVolumeInformationFile(
     if (FileObject->Flags & FO_SYNCHRONOUS_IO)
     {
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (!NT_SUCCESS(Status))
+        if (Status != STATUS_SUCCESS)
         {
             ObDereferenceObject(FileObject);
             return Status;

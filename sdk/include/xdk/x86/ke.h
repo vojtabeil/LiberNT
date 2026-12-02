@@ -46,6 +46,7 @@ typedef struct _KFLOATING_SAVE {
 extern NTKERNELAPI volatile KSYSTEM_TIME KeTickCount;
 
 #define YieldProcessor _mm_pause
+#define ReadTimeStampCounter() ((ULONG64)__rdtsc())
 
 FORCEINLINE
 VOID
@@ -246,6 +247,7 @@ $if (_NTDDK_)
 #define CONTEXT_SERVICE_ACTIVE 0x10000000
 #define CONTEXT_EXCEPTION_REQUEST 0x40000000
 #define CONTEXT_EXCEPTION_REPORTING 0x80000000
+#define CONTEXT_UNWOUND_TO_CALL 0x20000000
 
 #endif /* !defined(RC_INVOKED) */
 

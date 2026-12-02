@@ -63,15 +63,16 @@ vDbgPrintExWithPrefixInternal(IN PCCH Prefix,
     INT Printed = 0;
     EXCEPTION_RECORD ExceptionRecord;
 
+    if (!RtlpDebugPrintWanted(&Status)) return Status;
+
     /* Check if we should print it or not */
     if ((ComponentId != MAXULONG) &&
+        !((ComponentId == DPFLTR_DEFAULT_ID) && RtlpCheckForActiveDebugger()) &&
         (NtQueryDebugFilterState(ComponentId, Level)) != (NTSTATUS)TRUE)
     {
         /* This message is masked */
         return STATUS_SUCCESS;
     }
-
-    if (!RtlpDebugPrintWanted(&Status)) return Status;
 
     /* For user mode, don't recursively DbgPrint */
     if (RtlpSetInDbgPrint()) return STATUS_SUCCESS;
@@ -222,8 +223,8 @@ DbgPrint(PCCH Format,
     /* Call the internal routine that also handles ControlC */
     va_start(ap, Format);
     Status = vDbgPrintExWithPrefixInternal("",
-                                           -1,
-                                           DPFLTR_ERROR_LEVEL,
+                                           DPFLTR_DEFAULT_ID,
+                                           DPFLTR_INFO_LEVEL,
                                            Format,
                                            ap,
                                            TRUE);
@@ -270,8 +271,8 @@ DbgPrintReturnControlC(PCCH Format,
     /* Call the internal routine that also handles ControlC */
     va_start(ap, Format);
     Status = vDbgPrintExWithPrefixInternal("",
-                                           -1,
-                                           DPFLTR_ERROR_LEVEL,
+                                           DPFLTR_DEFAULT_ID,
+                                           DPFLTR_INFO_LEVEL,
                                            Format,
                                            ap,
                                            FALSE);
@@ -286,8 +287,8 @@ ChpeVDbgPrintReturnControlC(PCCH Format,
                             va_list Arguments)
 {
     return vDbgPrintExWithPrefixInternal("",
-                                         (ULONG)-1,
-                                         DPFLTR_ERROR_LEVEL,
+                                         DPFLTR_DEFAULT_ID,
+                                         DPFLTR_INFO_LEVEL,
                                          Format,
                                          Arguments,
                                          FALSE);
@@ -339,8 +340,7 @@ DbgSetDebugFilterState(IN ULONG ComponentId,
                        IN ULONG Level,
                        IN BOOLEAN State)
 {
-    /* Call the Nt routine */
-    return NtSetDebugFilterState(ComponentId, Level, State);
+    return ZwSetDebugFilterState(ComponentId, Level, State);
 }
 
 /*

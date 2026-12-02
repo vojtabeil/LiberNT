@@ -78,11 +78,14 @@ LibTCPEmptyQueue(PCONNECTION_ENDPOINT Connection)
     DereferenceObject(Connection);
 }
 
-void LibTCPEnqueuePacket(PCONNECTION_ENDPOINT Connection, PTCP_PCB pcb, struct pbuf *p)
+BOOLEAN LibTCPEnqueuePacket(PCONNECTION_ENDPOINT Connection, PTCP_PCB pcb, struct pbuf *p)
 {
     PQUEUE_ENTRY qp;
 
     qp = (PQUEUE_ENTRY)ExAllocateFromNPagedLookasideList(&QueueEntryLookasideList);
+    if (qp == NULL)
+        return FALSE;
+
     qp->p = p;
     qp->Offset = 0;
     qp->Urgent = pcb->urg_in_data;
@@ -92,6 +95,7 @@ void LibTCPEnqueuePacket(PCONNECTION_ENDPOINT Connection, PTCP_PCB pcb, struct p
     LockObject(Connection);
     InsertTailList(&Connection->PacketQueue, &qp->ListEntry);
     UnlockObject(Connection);
+    return TRUE;
 }
 
 PQUEUE_ENTRY LibTCPDequeuePacket(PCONNECTION_ENDPOINT Connection)
@@ -405,7 +409,10 @@ InternalRecvEventHandler(void *arg, PTCP_PCB pcb, struct pbuf *p, const err_t er
             return ERR_OK;
         }
 
-        LibTCPEnqueuePacket(Connection, pcb, p);
+        /* A segment that is refused stays with the stack, which offers it again */
+        /* FIXME: the stream filter above then classifies the same segment a second time */
+        if (!LibTCPEnqueuePacket(Connection, pcb, p))
+            return ERR_MEM;
 
         TCPRecvEventHandler(arg);
     }
@@ -1238,6 +1245,14 @@ LibTCPSetNoDelay(
 }
 
 void
+LibTCPSetQosTos(
+    PTCP_PCB pcb,
+    UCHAR QosTos)
+{
+    pcb->tos = (u8_t)((pcb->tos & 3) | QosTos);
+}
+
+void
 LibTCPSetKeepAlive(
     PTCP_PCB pcb,
     BOOLEAN Set)
@@ -1257,7 +1272,60 @@ LibTcpSetKeepAliveValues(
 {
     pcb->keep_idle = KeepAliveTime;
     pcb->keep_intvl = KeepAliveInterval;
-    pcb->keep_cnt = 10;
+}
+
+void
+LibTcpSetKeepAliveCount(
+    PTCP_PCB pcb,
+    u32_t KeepAliveCount)
+{
+    pcb->keep_cnt = KeepAliveCount;
+}
+
+void
+LibTCPGetStatistics(
+    BOOLEAN Ip6,
+    PLIBTCP_STATISTICS Statistics)
+{
+    struct tcp_pcb_listen *Listener;
+    struct tcp_pcb *pcb;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    RtlZeroMemory(Statistics, sizeof(*Statistics));
+
+    LOCK_TCPIP_CORE();
+    /* FIXME: lwIP keeps one set of MIB-II counters for both address families */
+    Statistics->ActiveOpens = lwip_stats.mib2.tcpactiveopens;
+    Statistics->PassiveOpens = lwip_stats.mib2.tcppassiveopens;
+    Statistics->AttemptFails = lwip_stats.mib2.tcpattemptfails;
+    Statistics->EstablishedResets = lwip_stats.mib2.tcpestabresets;
+    Statistics->InSegments = lwip_stats.mib2.tcpinsegs;
+    Statistics->OutSegments = lwip_stats.mib2.tcpoutsegs;
+    Statistics->RetransmittedSegments = lwip_stats.mib2.tcpretranssegs;
+    Statistics->InErrors = lwip_stats.mib2.tcpinerrs;
+    Statistics->OutResets = lwip_stats.mib2.tcpoutrsts;
+
+    for (pcb = tcp_active_pcbs; pcb; pcb = pcb->next)
+    {
+        if (IP_IS_V6(&pcb->local_ip) != Ip6)
+            continue;
+        Statistics->Connections++;
+        if (pcb->state == ESTABLISHED || pcb->state == CLOSE_WAIT)
+            Statistics->CurrentEstablished++;
+    }
+    for (pcb = tcp_tw_pcbs; pcb; pcb = pcb->next)
+    {
+        if (IP_IS_V6(&pcb->local_ip) == Ip6)
+            Statistics->Connections++;
+    }
+    for (Listener = tcp_listen_pcbs.listen_pcbs; Listener; Listener = Listener->next)
+    {
+        if (IP_IS_V6(&Listener->local_ip) == Ip6)
+            Statistics->Connections++;
+    }
+    UNLOCK_TCPIP_CORE();
+
+    ASSERT(Statistics->CurrentEstablished <= Statistics->Connections);
 }
 
 void

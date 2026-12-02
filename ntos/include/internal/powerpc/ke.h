@@ -7,6 +7,7 @@
 #pragma once
 
 #define KI_EMULATED_USER_MACHINE 0
+#define KI_EMPTY_YIELD_STALL_NS 700
 #define KI_EMULATED_USER_SYSTEM_DLL NULL
 #define KiEmulationProcessorArchitecture(Process) KeProcessorArchitecture
 
@@ -16,19 +17,6 @@
 /* PReP external interrupts run above dispatch/synchronization IRQL. Their
  * controller is deferred only at this device level or higher. */
 #define KI_PPC_EXTERNAL_IRQL (IPI_LEVEL - 2)
-
-FORCEINLINE
-ULONG64
-ReadTimeStampCounter(VOID)
-{
-    ULONG Upper, Lower, Check;
-
-    do
-    {
-        __asm__ __volatile__("mftbu %0\n\tmftb %1\n\tmftbu %2" : "=r"(Upper), "=r"(Lower), "=r"(Check));
-    } while (Upper != Check);
-    return ((ULONG64)Upper << 32) | Lower;
-}
 
 /*
  * Trap model. Interrupts enter little-endian real mode (MSR[ILE]). The
@@ -259,6 +247,7 @@ DECLSPEC_NORETURN VOID KiExceptionExit(PKTRAP_FRAME TrapFrame, PKEXCEPTION_FRAME
 VOID NTAPI KiPpcFlushTranslation(_In_ PVOID Address);
 VOID NTAPI KiPpcFlushAllTranslations(VOID);
 VOID NTAPI KiPpcLoadAddressSpace(_In_ ULONG_PTR DirectoryTableBase, _In_ ULONG VsidBase);
+VOID NTAPI KiPpcLoadSessionSegment(_In_ ULONG_PTR DirectoryTableBase);
 PKTRAP_FRAME NTAPI KeGetTrapFrame(_In_ PKTHREAD Thread);
 PKEXCEPTION_FRAME NTAPI KeGetExceptionFrame(_In_ PKTHREAD Thread);
 ULONG_PTR NTAPI KeGetTrapFramePc(_In_ PKTRAP_FRAME TrapFrame);
@@ -266,16 +255,24 @@ BOOLEAN NTAPI KeGetTrapFrameInterruptState(_In_ PKTRAP_FRAME TrapFrame);
 BOOLEAN NTAPI KiUserTrap(_In_ PKTRAP_FRAME TrapFrame);
 #define KiIsUserModeTrap(TrapFrame) KiUserTrap(TrapFrame)
 
+#define KiArchSetGuiServiceTable(Thread) \
+    ((VOID)((Thread)->Tcb.ServiceTable = KeServiceDescriptorTableShadow))
+
+#define KiArchSetInitialServiceTable(Thread) \
+    ((VOID)((Thread)->ServiceTable = KeServiceDescriptorTable))
+
 /* The trap frame holds every register: nothing lives in an exception frame. */
 #define KI_NO_EXCEPTION_FRAME
 
 /* User-mode SList pops recover through SEH: ntdll has no pop sequence for the
  * fault handler to roll back. */
-#define KI_USER_SLIST_POP_NO_ROLLBACK
+#define KiArchSystemDllSListMarkersPresent(End, Fault, Resume) \
+    ((VOID)(End), (VOID)(Fault), (VOID)(Resume), TRUE)
 
 /* Native assembly entry used by KD to recognize user callback transitions. */
 #define KI_USER_MODE_CALLBACK_ENTRY KiPpcCallUserMode
 #define KiArchCallUserMode(Frame, Result, ResultLength) KiPpcCallUserMode((Frame), (Result), (ResultLength))
+#define KiArchIdleLoopPollsForWork() FALSE
 
 NTSTATUS
 NTAPI
@@ -391,87 +388,6 @@ _KeIsExecutingDpc(VOID)
     return Active;
 }
 
-FORCEINLINE
-BOOLEAN
-KiIsDpcInterruptRequested(
-    _In_ PKPRCB Prcb)
-{
-    return Prcb->DpcInterruptRequested != FALSE;
-}
-
-FORCEINLINE
-VOID
-KiSetDpcInterruptRequested(
-    _Inout_ PKPRCB Prcb)
-{
-    Prcb->DpcInterruptRequested = TRUE;
-}
-
-FORCEINLINE
-VOID
-KiClearDpcInterruptRequested(
-    _Inout_ PKPRCB Prcb)
-{
-    Prcb->DpcInterruptRequested = FALSE;
-}
-
-FORCEINLINE
-VOID
-KiSetDpcPresent(
-    _Inout_ PKPRCB Prcb)
-{
-    UNREFERENCED_PARAMETER(Prcb);
-}
-
-FORCEINLINE
-VOID
-KiClearDpcRequestState(
-    _Inout_ PKPRCB Prcb)
-{
-    Prcb->DpcInterruptRequested = FALSE;
-}
-
-FORCEINLINE
-BOOLEAN
-KiIsDpcThreadActive(
-    _In_ PKPRCB Prcb)
-{
-    return Prcb->DpcThreadActive != FALSE;
-}
-
-FORCEINLINE
-BOOLEAN
-KiIsDpcThreadRequested(
-    _In_ PKPRCB Prcb)
-{
-    return Prcb->DpcThreadRequested != FALSE;
-}
-
-FORCEINLINE
-VOID
-KiSetDpcThreadActive(
-    _Inout_ PKPRCB Prcb)
-{
-    Prcb->DpcThreadActive = TRUE;
-}
-
-FORCEINLINE
-VOID
-KiSetDpcThreadRequested(
-    _Inout_ PKPRCB Prcb)
-{
-    Prcb->DpcThreadRequested = TRUE;
-}
-
-FORCEINLINE
-VOID
-KiClearDpcThreadState(
-    _Inout_ PKPRCB Prcb)
-{
-    Prcb->DpcThreadActive = FALSE;
-    Prcb->DpcThreadRequested = FALSE;
-}
-
 #define KiPrcbDpcTimeCount(Prcb) ((Prcb)->DpcTimeCount)
 #define KiPrcbDpcTimeLimit(Prcb) ((Prcb)->DpcTimeLimitTicks)
 #define KiPrcbDpcWatchdogCount(Prcb) ((Prcb)->DpcWatchdogCount)
@@ -485,4 +401,5 @@ extern PCONTEXT KiProcessorContext[MAXIMUM_PROCESSORS];
 #define KiClockTickSuspended(Prcb) FALSE
 #define KiClockTimerInserted(DueTime) ((VOID)(DueTime))
 #define KiRefreshProcessorRunTime(Prcb) ((VOID)(Prcb))
+#define KiQueryEffectiveProcessorMhz(Number) (KiProcessorBlock[(Number)]->MHz)
 #define KiQueryClockTickBaseline(Counter, Remainder) (*(Counter) = KeQueryPerformanceCounter(NULL), *(Remainder) = 0)

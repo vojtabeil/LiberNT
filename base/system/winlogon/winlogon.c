@@ -290,7 +290,7 @@ DisplayStatusMessage(
 {
     WCHAR StatusMsg[MAX_PATH];
 
-    if (Session->Gina.Version < WLX_VERSION_1_3)
+    if (!Session->Gina.Initialized || Session->Gina.Version < WLX_VERSION_1_3)
         return TRUE;
 
     if (Session->SuppressStatus)
@@ -307,7 +307,7 @@ BOOL
 RemoveStatusMessage(
     IN PWLSESSION Session)
 {
-    if (Session->Gina.Version < WLX_VERSION_1_3)
+    if (!Session->Gina.Initialized || Session->Gina.Version < WLX_VERSION_1_3)
         return TRUE;
 
     return Session->Gina.Functions.WlxRemoveStatusMessage(Session->Gina.Context);
@@ -561,6 +561,9 @@ WinMain(
         ExitProcess(2);
     }
 
+    if (!GetSetupType() && !StartRemoteConsole(WLSession))
+        TRACE("WL: No remote console for this session\n");
+
     // DisplayStatusMessage(Session, Session->WinlogonDesktop, IDS_PREPARENETWORKCONNECTIONS);
     // DisplayStatusMessage(Session, Session->WinlogonDesktop, IDS_APPLYINGCOMPUTERSETTINGS);
 
@@ -583,10 +586,6 @@ WinMain(
         else
             PostMessageW(WLSession->SASWindow, WLX_WM_SAS, WLX_SAS_TYPE_CTRL_ALT_DEL, 0);
     }
-
-    /* Tell kernel that CurrentControlSet is good (needed
-     * to support Last good known configuration boot) */
-    NtInitializeRegistry(CM_BOOT_FLAG_ACCEPTED | 1);
 
     /* Message loop for the SAS window */
     while (GetMessageW(&Msg, WLSession->SASWindow, 0, 0))

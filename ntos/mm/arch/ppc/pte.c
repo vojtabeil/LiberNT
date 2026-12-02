@@ -198,6 +198,13 @@ MiArchPteSetAccessed(_In_ MI_PTE Pte, _In_ BOOLEAN Accessed)
 }
 
 BOOLEAN
+MiArchPteMayBeCached(_In_ MI_PTE Pte)
+{
+    UNREFERENCED_PARAMETER(Pte);
+    return TRUE;
+}
+
+BOOLEAN
 MiArchPteNeedsBreak(_In_ MI_PTE Old, _In_ MI_PTE New)
 {
     /* A valid entry may be replaced in place; the caller invalidates the
@@ -216,8 +223,9 @@ MiArchInitializeProcessRoot(_In_ ULONG64 SystemRootFrame, _In_ ULONG64 ProcessRo
 
     MI_ASSERT(SystemRootFrame != ProcessRootFrame);
 
-    /* The system root owns a table for both supervisor slots, so sharing
-     * the root entries shares all kernel mappings. */
+    /* Supervisor root entries do not change after boot, so sharing them
+     * shares all kernel mappings; session entries stay empty until the
+     * session code installs them. */
     for (Index = 0; Index < MI_PPC_ROOT_ENTRIES; Index++)
     {
         MI_PTE Value = (Index >= MI_PPC_ROOT_KERNEL_INDEX) ? MiArchPteRead(&System[Index]) : 0;

@@ -20,15 +20,24 @@ list(APPEND SOURCE
     ../crt/ceil.c
     ../crt/cos.c
     ../crt/exp.c
+    hypot.c
+    ../crt/frexp.c
+    ../crt/log2.c
+    ../crt/ldexp.c
+    ../crt/fma.c
     ../crt/log.c
     ../crt/log10.c
+    log1p.c
     ../crt/round.c
     ../crt/setjmp.c
     ../crt/sin.c
+    remainder.c
     ../crt/sqrt.c
     ../crt/system.c
     ../crt/tan.c
+    trunc.c
     ../crt/wctomb.c
+    nextafter.c
     testlist.c
 )
 

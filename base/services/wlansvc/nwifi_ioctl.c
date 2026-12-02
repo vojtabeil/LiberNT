@@ -5,7 +5,7 @@
  * PURPOSE:     IOCTL bridge to the nwifi.sys control device
  * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  *
- * Issues the <reactos/nwifi_ioctl.h> IOCTLs on \\.\Nwifi; a worker thread
+ * Issues the <libernt/nwifi_ioctl.h> IOCTLs on \\.\Nwifi; a worker thread
  * pends GET_NOTIFICATION and turns kernel events into WLAN ACM notifications.
  * If nwifi is not loaded, entry points fail and no interfaces are presented.
  */
@@ -283,6 +283,40 @@ NwifiSetKey(PNWIFI_SET_KEY pKey)
 }
 
 DWORD
+NwifiIhvControl(ULONG InterfaceIndex, const BYTE *pIn, DWORD InSize,
+                LPBYTE pOut, DWORD OutSize, LPDWORD pBytesReturned)
+{
+    PNWIFI_IHV_CONTROL pReq;
+    HANDLE hDev;
+    DWORD size, err;
+
+    *pBytesReturned = 0;
+
+    hDev = NwifiGetControlHandle();
+    if (hDev == INVALID_HANDLE_VALUE)
+        return ERROR_NOT_READY;
+
+    if (InSize > MAXDWORD - FIELD_OFFSET(NWIFI_IHV_CONTROL, Input))
+        return ERROR_INVALID_PARAMETER;
+
+    size = FIELD_OFFSET(NWIFI_IHV_CONTROL, Input) + InSize;
+    pReq = HeapAlloc(GetProcessHeap(), 0, size);
+    if (pReq == NULL)
+        return ERROR_NOT_ENOUGH_MEMORY;
+
+    pReq->Size = FIELD_OFFSET(NWIFI_IHV_CONTROL, Input);
+    pReq->InterfaceIndex = InterfaceIndex;
+    pReq->InputLength = InSize;
+    if (InSize != 0)
+        CopyMemory(pReq->Input, pIn, InSize);
+
+    err = NwifiIoctl(hDev, IOCTL_NWIFI_IHV_CONTROL, pReq, size,
+                     pOut, OutSize, pBytesReturned);
+    HeapFree(GetProcessHeap(), 0, pReq);
+    return err;
+}
+
+DWORD
 NwifiGetAuthCipherPairs(ULONG InterfaceIndex, ULONG64 UpperLuid,
                         PNWIFI_AUTH_CIPHER_PAIRS *ppPairs)
 {
@@ -349,6 +383,30 @@ NwifiQueryState(ULONG InterfaceIndex, ULONG64 UpperLuid,
                       pState, sizeof(*pState), &ret);
 }
 
+DWORD
+NwifiQueryCapability(ULONG InterfaceIndex, ULONG64 UpperLuid,
+                     const DOT11_MAC_ADDRESS *pMac,
+                     PNWIFI_INTERFACE_CAPABILITY pCapability)
+{
+    NWIFI_INTERFACE_REF ref;
+    HANDLE hDev = NwifiGetControlHandle();
+    DWORD ret;
+
+    if (hDev == INVALID_HANDLE_VALUE)
+        return ERROR_NOT_READY;
+
+    ZeroMemory(&ref, sizeof(ref));
+    ref.Size = sizeof(ref);
+    ref.InterfaceIndex = InterfaceIndex;
+    ref.UpperLuid = UpperLuid;
+    if (pMac != NULL)
+        ref.MacAddress = *pMac;
+
+    ZeroMemory(pCapability, sizeof(*pCapability));
+    return NwifiIoctl(hDev, IOCTL_NWIFI_QUERY_CAPABILITY, &ref, sizeof(ref),
+                      pCapability, sizeof(*pCapability), &ret);
+}
+
 /*
  * Notification worker: pends IOCTL_NWIFI_GET_NOTIFICATION on a private handle
  * in a loop; each completed NWIFI_NOTIFICATION is translated into the matching
@@ -368,6 +426,8 @@ NwifiReasonFromStatus(NDIS_STATUS Status)
             return WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT;
         case NWIFI_STATUS_KEY_SUCCESS_TIMEOUT:
             return WLAN_REASON_CODE_MSMSEC_KEY_SUCCESS_TIMEOUT;
+        case NWIFI_STATUS_PSK_MISMATCH:
+            return WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED;
         default:
             return WLAN_REASON_CODE_UNKNOWN;
     }
@@ -426,7 +486,15 @@ NwifiDispatchNotification(const NWIFI_NOTIFICATION *pNotif)
         case NwifiNotifyConnectComplete:
             if (iface != NULL)
             {
+                PWLANSVC_PROFILE profile = (iface->ConnectedProfile[0] != L'\0')
+                                               ? WlanSvcFindProfile(iface, iface->ConnectedProfile)
+                                               : NULL;
+
                 WlanSvcUpdateLinkState(iface);
+                if (profile != NULL && pNotif->StatusCode == NWIFI_STATUS_PSK_MISMATCH)
+                    profile->KeyRejected = TRUE;
+                else if (profile != NULL && pNotif->StatusCode == 0 /* NDIS_STATUS_SUCCESS */)
+                    profile->KeyRejected = FALSE;
                 if (pNotif->StatusCode == 0 /* NDIS_STATUS_SUCCESS */ &&
                     iface->Connected)
                 {

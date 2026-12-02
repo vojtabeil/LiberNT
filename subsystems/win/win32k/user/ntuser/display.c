@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include "drivers/wddm/wddm_bridge.h"
 DBG_DEFAULT_CHANNEL(UserDisplay);
 
 BOOL gbBaseVideo = FALSE;
@@ -28,7 +29,6 @@ RegWriteDisplaySettings(HKEY hkey, PDEVMODEW pdm)
     RegWriteDWORD(hkey, L"DefaultSettings.FixedOutput", pdm->dmDisplayFixedOutput);
     RegWriteDWORD(hkey, L"Attach.RelativeX", pdm->dmPosition.x);
     RegWriteDWORD(hkey, L"Attach.RelativeY", pdm->dmPosition.y);
-//    RegWriteDWORD(hkey, L"Attach.ToDesktop, pdm->dmBitsPerPel", pdm->);
 }
 
 VOID
@@ -59,6 +59,18 @@ RegReadDisplaySettings(HKEY hkey, PDEVMODEW pdm)
     READ(dmDisplayFixedOutput, "DefaultSettings.FixedOutput", DM_DISPLAYFIXEDOUTPUT);
     READ(dmPosition.x, "Attach.RelativeX", DM_POSITION);
     READ(dmPosition.y, "Attach.RelativeY", DM_POSITION);
+}
+
+PEPROCESS
+NTAPI
+RosWddmHandOverDisplayProcess(VOID)
+{
+    PUSER_SESSION Session;
+
+    if (!WddmHandOverIsActive())
+        return NULL;
+    Session = UserGetCurrentSession();
+    return Session != NULL ? Session->CsrProcess : NULL;
 }
 
 PGRAPHICS_DEVICE
@@ -93,6 +105,14 @@ InitDisplayDriver(
                            REG_MULTI_SZ,
                            awcBuffer,
                            &cbSize);
+    if (!NT_SUCCESS(Status) && WddmHandOverIsActive())
+    {
+        static const WCHAR CanonicalDisplayDriver[] = L"cdd\0";
+
+        RtlCopyMemory(awcBuffer, CanonicalDisplayDriver, sizeof(CanonicalDisplayDriver));
+        cbSize = sizeof(CanonicalDisplayDriver);
+        Status = STATUS_SUCCESS;
+    }
     if (!NT_SUCCESS(Status))
     {
         ERR("Didn't find 'InstalledDisplayDrivers', status = 0x%lx\n", Status);
@@ -162,6 +182,16 @@ InitVideo(VOID)
     gbBaseVideo = NT_SUCCESS(Status);
     if (gbBaseVideo)
         ERR("VGA mode requested.\n");
+
+    if (WddmBridgeIsProviderBound() && !WddmHandOverIsActive())
+    {
+        UNICODE_STRING FirmwareDisplay = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\uefifb");
+
+        /* FIXME: the firmware framebuffer keeps being drawn to after the provider commits a VidPn of its own */
+        /* FIXME: only the session that opens the firmware display draws; session 0 has no dummy display as on Windows */
+        Status = ZwLoadDriver(&FirmwareDisplay);
+        ERR("dxgkrnl has no win32k bridge, firmware framebuffer display: 0x%lx\n", Status);
+    }
 
     /*
      * Initialize all display devices.
@@ -239,6 +269,80 @@ UserRefreshDisplay(IN PPDEVOBJ ppdev)
     PDEVOBJ_vRelease(ppdev);
 }
 
+/* GUID_DEVINTERFACE_MONITOR (ntddvdeo.h) */
+static const GUID UserMonitorInterfaceGuid =
+    { 0xe6f07b5f, 0xee97, 0x4a90, { 0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7 } };
+
+/* The monitor's device interface path in its user-mode form (\\?\...). */
+static VOID
+UserMonitorInterfaceName(
+    _In_ PDEVICE_OBJECT Pdo,
+    _Out_writes_(Capacity) PWCHAR Buffer,
+    _In_ ULONG Capacity)
+{
+    PWSTR List;
+
+    Buffer[0] = UNICODE_NULL;
+    if (!NT_SUCCESS(IoGetDeviceInterfaces(&UserMonitorInterfaceGuid, Pdo, 0, &List)))
+        return;
+    if (List[0] == L'\\' && List[1] == L'?' && List[2] == L'?' && List[3] == L'\\')
+    {
+        RtlStringCchCopyW(Buffer, Capacity, List);
+        Buffer[1] = L'\\';
+    }
+    ExFreePool(List);
+}
+
+/* A monitor's DeviceKey is its driver key under the device class keys. */
+static VOID
+UserMonitorDeviceKey(
+    _In_ PDEVICE_OBJECT Pdo,
+    _Out_writes_(Capacity) PWCHAR Buffer,
+    _In_ ULONG Capacity)
+{
+    static const WCHAR ClassRoot[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\";
+    WCHAR DriverKey[64];
+    ULONG Length;
+
+    Buffer[0] = UNICODE_NULL;
+    if (!NT_SUCCESS(IoGetDeviceProperty(Pdo, DevicePropertyDriverKeyName, sizeof(DriverKey), DriverKey, &Length)))
+        return;
+    RtlStringCchCopyW(Buffer, Capacity, ClassRoot);
+    RtlStringCchCatW(Buffer, Capacity, DriverKey);
+}
+
+static
+PGRAPHICS_DEVICE
+UserGetRemoteDisplayDevice(VOID)
+{
+    if (gulRemoteSessionId != PsGetCurrentProcessSessionId() || !gppdevDetached ||
+        UserIsLogonProcess(PsGetCurrentProcessId()) || !gpmdev || !gpmdev->ppdevGlobal)
+    {
+        return NULL;
+    }
+    return gpmdev->ppdevGlobal->pGraphicsDevice;
+}
+
+static
+PGRAPHICS_DEVICE
+UserFindDisplaySettingsDevice(
+    _In_opt_ PUNICODE_STRING pustrDevice)
+{
+    PGRAPHICS_DEVICE pGraphicsDevice = NULL;
+    PPDEVOBJ ppdev;
+
+    if (pustrDevice)
+        return EngpFindGraphicsDevice(pustrDevice, 0);
+
+    ppdev = EngpGetPDEV(NULL);
+    if (ppdev)
+    {
+        pGraphicsDevice = ppdev->pGraphicsDevice;
+        PDEVOBJ_vRelease(ppdev);
+    }
+    return pGraphicsDevice ? pGraphicsDevice : EngpFindGraphicsDevice(NULL, 0);
+}
+
 NTSTATUS
 NTAPI
 UserEnumDisplayDevices(
@@ -247,8 +351,9 @@ UserEnumDisplayDevices(
     PDISPLAY_DEVICEW pdispdev,
     DWORD dwFlags)
 {
-    PGRAPHICS_DEVICE pGraphicsDevice;
+    PGRAPHICS_DEVICE pGraphicsDevice, pRemoteDevice;
     PDEVICE_OBJECT pdo;
+    VIDEO_MONITOR_DEVICE Monitor = { 0 };
     PWCHAR pHardwareId;
     ULONG cbSize, dwLength;
     HKEY hkey;
@@ -261,7 +366,13 @@ UserEnumDisplayDevices(
     }
 
     /* Ask gdi for the GRAPHICS_DEVICE */
-    pGraphicsDevice = EngpFindGraphicsDevice(pustrDevice, iDevNum);
+    pRemoteDevice = UserGetRemoteDisplayDevice();
+    if (pRemoteDevice && !pustrDevice)
+        pGraphicsDevice = iDevNum == 0 ? pRemoteDevice : NULL;
+    else
+        pGraphicsDevice = EngpFindGraphicsDevice(pustrDevice, iDevNum);
+    if (pRemoteDevice && pGraphicsDevice != pRemoteDevice)
+        pGraphicsDevice = NULL;
     if (!pGraphicsDevice)
     {
         /* No device found */
@@ -279,12 +390,12 @@ UserEnumDisplayDevices(
     else
     {
         EngpUpdateMonitorDevices(pGraphicsDevice);
-        if (iDevNum >= pGraphicsDevice->dwMonCnt)
+        if (!EngpReferenceMonitorDevice(pGraphicsDevice, iDevNum, &Monitor))
         {
             TRACE("No monitor #%u for '%wZ'\n", iDevNum + 1, pustrDevice);
             return STATUS_UNSUCCESSFUL;
         }
-        pdo = pGraphicsDevice->pvMonDev[iDevNum].pdo;
+        pdo = Monitor.pdo;
     }
 
 
@@ -294,6 +405,8 @@ UserEnumDisplayDevices(
     {
         /* No device found */
         ERR("Could not open reg key\n");
+        if (Monitor.pdo)
+            ObDereferenceObject(Monitor.pdo);
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -314,6 +427,8 @@ UserEnumDisplayDevices(
         RtlStringCbCopyW(pdispdev->DeviceName, sizeof(pdispdev->DeviceName), pGraphicsDevice->szWinDeviceName);
         RtlStringCbCopyW(pdispdev->DeviceString, sizeof(pdispdev->DeviceString), pGraphicsDevice->pwszDescription);
         pdispdev->StateFlags = pGraphicsDevice->StateFlags;
+        if (pRemoteDevice)
+            pdispdev->StateFlags |= DISPLAY_DEVICE_REMOTE;
     }
     else
     {
@@ -327,13 +442,18 @@ UserEnumDisplayDevices(
                                          &dwLength);
             if (!NT_SUCCESS(Status))
                 pdispdev->DeviceString[0] = UNICODE_NULL;
+            UserMonitorDeviceKey(pdo, pdispdev->DeviceKey, ARRAYSIZE(pdispdev->DeviceKey));
         }
-        pdispdev->StateFlags = pGraphicsDevice->pvMonDev[iDevNum].flag;
+        pdispdev->StateFlags = Monitor.flag;
     }
     pdispdev->DeviceID[0] = UNICODE_NULL;
 
     /* Fill in DeviceID */
-    if (pdo != NULL && (pustrDevice || !(dwFlags & EDD_GET_DEVICE_INTERFACE_NAME)))
+    if (pdo != NULL && pustrDevice && (dwFlags & EDD_GET_DEVICE_INTERFACE_NAME))
+    {
+        UserMonitorInterfaceName(pdo, pdispdev->DeviceID, ARRAYSIZE(pdispdev->DeviceID));
+    }
+    else if (pdo != NULL && (pustrDevice || !(dwFlags & EDD_GET_DEVICE_INTERFACE_NAME)))
     {
         Status = IoGetDeviceProperty(pdo,
                                      DevicePropertyHardwareID,
@@ -349,6 +469,8 @@ UserEnumDisplayDevices(
             if (!pHardwareId)
             {
                 EngSetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                if (Monitor.pdo)
+                    ObDereferenceObject(Monitor.pdo);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
 
@@ -395,6 +517,8 @@ UserEnumDisplayDevices(
         }
     }
 
+    if (Monitor.pdo)
+        ObDereferenceObject(Monitor.pdo);
     return STATUS_SUCCESS;
 }
 
@@ -407,8 +531,10 @@ NtUserEnumDisplayDevices(
     DWORD dwFlags)
 {
     UNICODE_STRING ustrDevice;
+    UNICODE_STRING ustrCaptured;
     WCHAR awcDevice[CCHDEVICENAME];
     DISPLAY_DEVICEW dispdev;
+    DWORD cbOut;
     NTSTATUS Status;
 
     TRACE("Enter NtUserEnumDisplayDevices(%wZ, %lu)\n",
@@ -425,10 +551,11 @@ NtUserEnumDisplayDevices(
         {
             /* Probe the UNICODE_STRING and the buffer */
             ProbeForRead(pustrDevice, sizeof(UNICODE_STRING), 1);
-            ProbeForRead(pustrDevice->Buffer, pustrDevice->Length, 1);
+            ustrCaptured = *pustrDevice;
+            ProbeForRead(ustrCaptured.Buffer, ustrCaptured.Length, 1);
 
             /* Copy the string */
-            RtlCopyUnicodeString(&ustrDevice, pustrDevice);
+            RtlCopyUnicodeString(&ustrDevice, &ustrCaptured);
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
@@ -461,14 +588,14 @@ NtUserEnumDisplayDevices(
             ProbeForWrite(&pDisplayDevice->cb, sizeof(DWORD), 1);
 
             /* Check the buffer size */
-            if (pDisplayDevice->cb)
+            cbOut = min(pDisplayDevice->cb, sizeof(dispdev));
+            if (cbOut)
             {
                 /* Probe the output buffer */
-                pDisplayDevice->cb = min(pDisplayDevice->cb, sizeof(dispdev));
-                ProbeForWrite(pDisplayDevice, pDisplayDevice->cb, 1);
+                ProbeForWrite(pDisplayDevice, cbOut, 1);
 
                 /* Copy as much as the given buffer allows */
-                RtlCopyMemory(pDisplayDevice, &dispdev, pDisplayDevice->cb);
+                RtlCopyMemory(pDisplayDevice, &dispdev, cbOut);
             }
             else
             {
@@ -493,8 +620,15 @@ UserEnumCurrentDisplaySettings(
     PDEVMODEW *ppdm,
     PPOINTL pptlPosition)
 {
+    PGRAPHICS_DEVICE pRemoteDevice;
     PPDEVOBJ ppdev;
     PMONITOR pMonitor;
+    PDEVMODEW pdmCurrent;
+    SIZE_T cjMode;
+
+    pRemoteDevice = UserGetRemoteDisplayDevice();
+    if (pRemoteDevice && pustrDevice && EngpFindGraphicsDevice(pustrDevice, 0) != pRemoteDevice)
+        return STATUS_INVALID_PARAMETER_1;
 
     /* Get the PDEV for the device */
     ppdev = EngpGetPDEV(pustrDevice);
@@ -505,7 +639,23 @@ UserEnumCurrentDisplaySettings(
         return STATUS_INVALID_PARAMETER_1;
     }
 
-    *ppdm = ppdev->pdmwDev;
+    *ppdm = NULL;
+    EngAcquireSemaphore(ppdev->hsemDevLock);
+    pdmCurrent = ppdev->pdmwDev;
+    if (pdmCurrent)
+    {
+        cjMode = (SIZE_T)pdmCurrent->dmSize + pdmCurrent->dmDriverExtra;
+        *ppdm = ExAllocatePoolWithTag(PagedPool, cjMode, GDITAG_DEVMODE);
+        if (*ppdm)
+            RtlCopyMemory(*ppdm, pdmCurrent, cjMode);
+    }
+    EngReleaseSemaphore(ppdev->hsemDevLock);
+    if (!*ppdm)
+    {
+        PDEVOBJ_vRelease(ppdev);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     pptlPosition->x = pptlPosition->y = 0;
     pMonitor = UserGetMonitorFromHDev((HDEV)ppdev);
     if (pMonitor)
@@ -527,56 +677,39 @@ UserEnumDisplaySettings(
    DWORD dwFlags)
 {
     PGRAPHICS_DEVICE pGraphicsDevice;
-    PDEVMODEENTRY pdmentry;
-    ULONG i, iFoundMode;
     PPDEVOBJ ppdev;
 
     TRACE("Enter UserEnumDisplaySettings('%wZ', %lu)\n",
           pustrDevice, iModeNum);
 
     /* Ask GDI for the GRAPHICS_DEVICE */
-    pGraphicsDevice = EngpFindGraphicsDevice(pustrDevice, 0);
-    ppdev = EngpGetPDEV(pustrDevice);
-
-    if (!pGraphicsDevice || !ppdev)
+    pGraphicsDevice = UserFindDisplaySettingsDevice(pustrDevice);
+    if (!pGraphicsDevice || (UserGetRemoteDisplayDevice() && pGraphicsDevice != UserGetRemoteDisplayDevice()))
     {
         /* No device found */
         ERR("No device found!\n");
         return STATUS_INVALID_PARAMETER_1;
     }
 
-    /* let's politely ask the driver for an updated mode list,
-       just in case there's something new in there (vbox) */
-
-    if (iModeNum == 0)
-        PDEVOBJ_vRefreshModeList(ppdev);
-    PDEVOBJ_vRelease(ppdev);
-
-    iFoundMode = 0;
-    for (i = 0; i < pGraphicsDevice->cDevModes; i++)
+    ppdev = EngpGetPDEV(pustrDevice);
+    if (ppdev)
     {
-        pdmentry = &pGraphicsDevice->pDevModeList[i];
+        /* let's politely ask the driver for an updated mode list,
+           just in case there's something new in there (vbox) */
 
-        /* FIXME: Consider EDS_RAWMODE */
-#if 0
-        if ((!(dwFlags & EDS_RAWMODE) && (pdmentry->dwFlags & 1)) ||!
-            (dwFlags & EDS_RAWMODE))
-#endif
-        {
-            /* Is this the one we want? */
-            if (iFoundMode == iModeNum)
-            {
-                *ppdm = pdmentry->pdm;
-                return STATUS_SUCCESS;
-            }
-
-            /* Increment number of found modes */
-            iFoundMode++;
-        }
+        if (iModeNum == 0)
+            PDEVOBJ_vRefreshModeList(ppdev);
+        PDEVOBJ_vRelease(ppdev);
+    }
+    else if (!EngpBuildDetachedModeList(pGraphicsDevice, FALSE))
+    {
+        /* A display device that is not attached to the desktop still lists the modes of its output */
+        return STATUS_INVALID_PARAMETER_2;
     }
 
-    /* Nothing was found */
-    return STATUS_INVALID_PARAMETER_2;
+    /* FIXME: Consider EDS_RAWMODE */
+    UNREFERENCED_PARAMETER(dwFlags);
+    return EngpCaptureListedMode(pGraphicsDevice, iModeNum, ppdm);
 }
 
 NTSTATUS
@@ -597,7 +730,7 @@ UserOpenDisplaySettingsKey(
     if (!pustrDevice)
         EngpUpdateGraphicsDeviceList();
 
-    pGraphicsDevice = EngpFindGraphicsDevice(pustrDevice, 0);
+    pGraphicsDevice = UserFindDisplaySettingsDevice(pustrDevice);
     if (!pGraphicsDevice)
         return STATUS_UNSUCCESSFUL;
 
@@ -664,6 +797,7 @@ NtUserEnumDisplaySettings(
     NTSTATUS Status;
     ULONG cbSize = 0, cbExtra = 0;
     DEVMODEW dmReg, *pdm;
+    PDEVMODEW pdmCaptured = NULL;
     POINTL ptlPosition;
     BOOL bCurrent = FALSE;
 
@@ -732,13 +866,15 @@ NtUserEnumDisplaySettings(
     else if (iModeNum == ENUM_CURRENT_SETTINGS || iModeNum == (DWORD)-3)
     {
         /* Get the current settings */
-        Status = UserEnumCurrentDisplaySettings(pustrDevice, &pdm, &ptlPosition);
+        Status = UserEnumCurrentDisplaySettings(pustrDevice, &pdmCaptured, &ptlPosition);
+        pdm = pdmCaptured;
         bCurrent = TRUE;
     }
     else
     {
         /* Get specified settings */
-        Status = UserEnumDisplaySettings(pustrDevice, iModeNum, &pdm, dwFlags);
+        Status = UserEnumDisplaySettings(pustrDevice, iModeNum, &pdmCaptured, dwFlags);
+        pdm = pdmCaptured;
     }
 
     /* Release lock */
@@ -779,6 +915,9 @@ NtUserEnumDisplaySettings(
         _SEH2_END;
     }
 
+    if (pdmCaptured)
+        ExFreePoolWithTag(pdmCaptured, GDITAG_DEVMODE);
+
     return Status;
 }
 
@@ -790,6 +929,404 @@ UserUpdateFullscreen(
         gpFullscreen = gptiCurrent->ppi;
     else
         gpFullscreen = NULL;
+}
+
+static LONG
+UserStoreDisplayTopology(
+    _In_ PUNICODE_STRING pustrDevice,
+    _In_opt_ PDEVMODEW pdm,
+    _In_ BOOL bAttached,
+    _In_ DWORD flags)
+{
+    HKEY hkey;
+    NTSTATUS Status = UserOpenDisplaySettingsKey(&hkey, pustrDevice, flags & CDS_GLOBAL);
+
+    if (!NT_SUCCESS(Status))
+        return DISP_CHANGE_NOTUPDATED;
+    if (pdm != NULL)
+        RegWriteDisplaySettings(hkey, pdm);
+    RegWriteDWORD(hkey, L"Attach.ToDesktop", bAttached ? 1 : 0);
+    ZwClose(hkey);
+    return DISP_CHANGE_SUCCESSFUL;
+}
+
+/* Whether a display's stored attachment differs from the desktop's displays */
+static BOOL
+UserDisplayTopologyChanged(VOID)
+{
+    UNICODE_STRING ustrName;
+    PGRAPHICS_DEVICE pGraphicsDevice;
+    PPDEVOBJ ppdev;
+    ULONG iDevNum;
+    BOOL bChanged = FALSE;
+
+    for (iDevNum = 0; !bChanged && (pGraphicsDevice = EngpFindGraphicsDevice(NULL, iDevNum)) != NULL; iDevNum++)
+    {
+        RtlInitUnicodeString(&ustrName, pGraphicsDevice->szWinDeviceName);
+        ppdev = EngpGetPDEV(&ustrName);
+        bChanged = (ppdev != NULL) != EngpIsDisplayAttached(pGraphicsDevice);
+        if (ppdev != NULL)
+            PDEVOBJ_vRelease(ppdev);
+    }
+    return bChanged;
+}
+
+static VOID
+UserDisplayChangeDone(VOID);
+
+static VOID
+UserNotifyDisplayChange(
+    _In_ WORD OrigBC,
+    _In_ DWORD flags);
+
+static BOOL
+UserDetachDisplay(
+    _In_ PPDEVOBJ ppdevDisplay)
+{
+    PPDEVOBJ ppdevGlobal, ppdevRemaining;
+    PVOID pvOldCursor;
+    BOOL bSingle, bSuccess;
+
+    ASSERT(gpmdev != NULL);
+    ASSERT(gpmdev->cDev > 1);
+    ppdevGlobal = gpmdev->ppdevGlobal;
+    bSingle = gpmdev->cDev == 2;
+    pvOldCursor = UserSetCursor(NULL, TRUE);
+    IntCompositionOnDisplayChangeBegin();
+    bSuccess = PDEVOBJ_bDetachDisplay(&gpmdev, ppdevDisplay, &ppdevRemaining);
+    IntCompositionOnDisplayChangeEnd();
+    pvOldCursor = UserSetCursor(pvOldCursor, TRUE);
+    ASSERT(pvOldCursor == NULL);
+    if (!bSuccess)
+        return FALSE;
+
+    ASSERT(gpmdev->ppdevGlobal == ppdevGlobal);
+    ASSERT(bSingle == (gpmdev->cDev == 1));
+    UserDetachMonitor((HDEV)ppdevDisplay);
+    if (bSingle)
+        UserSetMonitorDevice((HDEV)ppdevRemaining, (HDEV)ppdevGlobal);
+    UserDisplayChangeDone();
+    return TRUE;
+}
+
+/* The displays of the desktop changed: update its monitors, metrics and window, and tell the applications */
+static VOID
+UserDisplayChangeDone(VOID)
+{
+    PDESKTOP pdesk;
+    ULONG i;
+
+    ASSERT(gpmdev != NULL);
+    for (i = 0; i < gpmdev->cDev; i++)
+        UserUpdateMonitorSize((HDEV)gpmdev->dev[i].ppdev);
+    InitMetrics();
+    pdesk = IntGetActiveDesktop();
+    if (pdesk != NULL)
+        co_IntShowDesktop(pdesk, gpsi->aiSysMet[SM_CXVIRTUALSCREEN], gpsi->aiSysMet[SM_CYVIRTUALSCREEN], FALSE);
+    UserNotifyDisplayChange(gpsi->BitCount, 0);
+}
+
+static BOOL
+UserSwitchMultiDisplayMode(
+    _In_ PPDEVOBJ ppdev,
+    _In_ PDEVMODEW pdm)
+{
+    PVOID pvOldCursor;
+    BOOL bSuccess;
+
+    ASSERT(gpmdev != NULL);
+    ASSERT(gpmdev->cDev > 1);
+    pvOldCursor = UserSetCursor(NULL, TRUE);
+    IntCompositionOnDisplayChangeBegin();
+    bSuccess = PDEVOBJ_bSwitchMultiDisplayMode(gpmdev, ppdev, pdm);
+    IntCompositionOnDisplayChangeEnd();
+    pvOldCursor = UserSetCursor(pvOldCursor, TRUE);
+    ASSERT(pvOldCursor == NULL);
+    if (!bSuccess)
+        return FALSE;
+    UserDisplayChangeDone();
+    return TRUE;
+}
+
+static BOOL
+UserAttachDisplay(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ PDEVMODEW pdm)
+{
+    PPDEVOBJ ppdevGlobal, ppdevDisplay;
+    PVOID pvOldCursor;
+    BOOL bSingle, bSuccess;
+
+    ASSERT(gpmdev != NULL);
+    ppdevGlobal = gpmdev->ppdevGlobal;
+    bSingle = gpmdev->cDev == 1;
+    pvOldCursor = UserSetCursor(NULL, TRUE);
+    IntCompositionOnDisplayChangeBegin();
+    bSuccess = PDEVOBJ_bAttachDisplay(&gpmdev, pGraphicsDevice, pdm, &ppdevDisplay);
+    IntCompositionOnDisplayChangeEnd();
+    pvOldCursor = UserSetCursor(pvOldCursor, TRUE);
+    ASSERT(pvOldCursor == NULL);
+    if (!bSuccess)
+        return FALSE;
+
+    ASSERT(gpmdev->cDev > 1);
+    ASSERT(gpmdev->ppdevGlobal == ppdevGlobal);
+    if (bSingle)
+        UserSetMonitorDevice((HDEV)ppdevGlobal, (HDEV)gpmdev->dev[0].ppdev);
+    UserAttachMonitor((HDEV)ppdevDisplay);
+    UserDisplayChangeDone();
+    return TRUE;
+}
+
+
+/* A detach, a display outside the desktop, or any display of a multi-display desktop.
+ * Returns FALSE for an ordinary mode change of a single-display desktop. */
+static BOOL
+UserChangeDisplayTopology(
+    _In_opt_ PUNICODE_STRING pustrDevice,
+    _In_ PDEVMODEW pdm,
+    _In_ DWORD flags,
+    _Out_ PLONG plResult)
+{
+    PGRAPHICS_DEVICE pGraphicsDevice;
+    PDEVMODEW newDevMode = NULL;
+    UNICODE_STRING ustrPrimary;
+    PPDEVOBJ ppdev;
+    BOOL bOnDesktop, bDetach, bCurrent;
+    LONG lResult;
+
+    if (gpmdev == NULL)
+        return FALSE;
+    if (pustrDevice == NULL)
+    {
+        if (gpmdev->cDev == 1)
+            return FALSE;
+        RtlInitUnicodeString(&ustrPrimary, MultiPrimaryDisplay(gpmdev)->pGraphicsDevice->szWinDeviceName);
+        pustrDevice = &ustrPrimary;
+    }
+    pGraphicsDevice = EngpFindGraphicsDevice(pustrDevice, 0);
+    if (pGraphicsDevice == NULL)
+        return FALSE;
+    ppdev = EngpGetPDEV(pustrDevice);
+    bOnDesktop = ppdev != NULL;
+    bDetach = pdm->dmPelsWidth == 0 && pdm->dmPelsHeight == 0;
+    if (!bDetach && bOnDesktop && gpmdev->cDev == 1)
+    {
+        PDEVOBJ_vRelease(ppdev);
+        return FALSE;
+    }
+
+    if (bDetach)
+    {
+        /* TODO: make another display primary when the primary display is detached */
+        if (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+        {
+            if (ppdev != NULL)
+                PDEVOBJ_vRelease(ppdev);
+            *plResult = DISP_CHANGE_BADPARAM;
+            return TRUE;
+        }
+        lResult = DISP_CHANGE_SUCCESSFUL;
+        if (!(flags & CDS_TEST) && (flags & CDS_UPDATEREGISTRY))
+            lResult = UserStoreDisplayTopology(pustrDevice, NULL, FALSE, flags);
+        if (lResult == DISP_CHANGE_SUCCESSFUL && !(flags & (CDS_TEST | CDS_NORESET)) && bOnDesktop &&
+            (gpmdev->cDev < 2 || !UserDetachDisplay(ppdev)))
+        {
+            lResult = DISP_CHANGE_RESTART;
+        }
+        if (ppdev != NULL)
+            PDEVOBJ_vRelease(ppdev);
+        *plResult = lResult;
+        return TRUE;
+    }
+
+    if (!LDEVOBJ_bProbeAndCaptureDevmode(pGraphicsDevice, pdm, &newDevMode, FALSE))
+    {
+        if (ppdev != NULL)
+            PDEVOBJ_vRelease(ppdev);
+        *plResult = DISP_CHANGE_BADMODE;
+        return TRUE;
+    }
+    bCurrent = ppdev != NULL && ppdev->pdmwDev != NULL &&
+               ppdev->pdmwDev->dmPelsWidth == newDevMode->dmPelsWidth &&
+               ppdev->pdmwDev->dmPelsHeight == newDevMode->dmPelsHeight &&
+               ppdev->pdmwDev->dmBitsPerPel == newDevMode->dmBitsPerPel &&
+               ppdev->pdmwDev->dmDisplayFrequency == newDevMode->dmDisplayFrequency &&
+               ppdev->pdmwDev->dmPosition.x == newDevMode->dmPosition.x &&
+               ppdev->pdmwDev->dmPosition.y == newDevMode->dmPosition.y;
+    lResult = DISP_CHANGE_SUCCESSFUL;
+    if (!(flags & CDS_TEST) && (flags & CDS_UPDATEREGISTRY))
+        lResult = UserStoreDisplayTopology(pustrDevice, newDevMode, TRUE, flags);
+    if (lResult == DISP_CHANGE_SUCCESSFUL && !(flags & (CDS_TEST | CDS_NORESET)) && !bCurrent)
+    {
+        if (ppdev == NULL ? !UserAttachDisplay(pGraphicsDevice, newDevMode)
+                          : !UserSwitchMultiDisplayMode(ppdev, newDevMode))
+            lResult = DISP_CHANGE_RESTART;
+    }
+    if (ppdev != NULL)
+        PDEVOBJ_vRelease(ppdev);
+    ExFreePoolWithTag(newDevMode, GDITAG_DEVMODE);
+    *plResult = lResult;
+    return TRUE;
+}
+
+/* Applies the stored settings of each display: a mode or position change, or a display joining the desktop */
+static LONG
+UserApplyStoredDisplaySettings(
+    _In_ DWORD flags)
+{
+    PGRAPHICS_DEVICE pGraphicsDevice;
+    UNICODE_STRING ustrName;
+    PPDEVOBJ ppdev;
+    DEVMODEW dm;
+    LONG lResult = DISP_CHANGE_SUCCESSFUL;
+    LONG lDisplay;
+    ULONG i;
+
+    ASSERT(gpmdev != NULL);
+    for (i = 0; lResult == DISP_CHANGE_SUCCESSFUL && (pGraphicsDevice = EngpFindGraphicsDevice(NULL, i)) != NULL; i++)
+    {
+        if (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER)
+            continue;
+        RtlInitUnicodeString(&ustrName, pGraphicsDevice->szWinDeviceName);
+        ppdev = EngpGetPDEV(&ustrName);
+        if (ppdev != NULL)
+            PDEVOBJ_vRelease(ppdev);
+        if (!EngpIsDisplayAttached(pGraphicsDevice))
+        {
+            if (ppdev != NULL)
+            {
+                RtlZeroMemory(&dm, sizeof(dm));
+                dm.dmSize = sizeof(dm);
+                dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+                if (UserChangeDisplayTopology(&ustrName, &dm, flags & ~CDS_UPDATEREGISTRY, &lDisplay))
+                    lResult = lDisplay;
+            }
+            continue;
+        }
+        RtlZeroMemory(&dm, sizeof(dm));
+        dm.dmSize = sizeof(dm);
+        if (!NT_SUCCESS(UserEnumRegistryDisplaySettings(&ustrName, &dm)) ||
+            (dm.dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT)) != (DM_PELSWIDTH | DM_PELSHEIGHT))
+        {
+            continue;
+        }
+        if (UserChangeDisplayTopology(&ustrName, &dm, flags & ~CDS_UPDATEREGISTRY, &lDisplay))
+            lResult = lDisplay;
+    }
+    return lResult;
+}
+
+static
+VOID
+UserUpdateDisplayInfo(
+    _In_ PPDEVOBJ ppdev)
+{
+    TEXTMETRICW tmw;
+
+    /* Update the system metrics */
+    InitMetrics();
+
+    /* Set new size of the monitor */
+    UserUpdateMonitorSize((HDEV)ppdev);
+
+    /* Update the SERVERINFO */
+    gpsi->dmLogPixels = ppdev->gdiinfo.ulLogPixelsY;
+    gpsi->Planes      = ppdev->gdiinfo.cPlanes;
+    gpsi->BitsPixel   = ppdev->gdiinfo.cBitsPixel;
+    gpsi->BitCount    = gpsi->Planes * gpsi->BitsPixel;
+    gpsi->aiSysMet[SM_CXSCREEN] = ppdev->gdiinfo.ulHorzRes;
+    gpsi->aiSysMet[SM_CYSCREEN] = ppdev->gdiinfo.ulVertRes;
+    if (ppdev->gdiinfo.flRaster & RC_PALETTE)
+    {
+        gpsi->PUSIFlags |= PUSIF_PALETTEDISPLAY;
+    }
+    else
+    {
+        gpsi->PUSIFlags &= ~PUSIF_PALETTEDISPLAY;
+    }
+    // Font is realized and this dc was previously set to internal DC_ATTR.
+    gpsi->cxSysFontChar = IntGetCharDimensions(hSystemBM, &tmw, (DWORD*)&gpsi->cySysFontChar);
+    gpsi->tmSysFont     = tmw;
+}
+
+static
+VOID
+FASTCALL
+co_UserResizeDesktopForDisplayChange(
+    _In_ PDESKTOP pdesk)
+{
+    USER_REFERENCE_ENTRY Ref;
+    PWND DesktopWindow;
+
+    if ((pdesk->dwDTFlags & (DF_DESTROYED | DF_DYING | DF_DESKWNDDESTROYED)) || !pdesk->pDeskInfo)
+        return;
+    DesktopWindow = pdesk->pDeskInfo->spwnd;
+    if (!DesktopWindow)
+        return;
+    UserRefObjectCo(DesktopWindow, &Ref);
+    co_WinPosSetWindowPos(DesktopWindow, NULL,
+                          gpsi->aiSysMet[SM_XVIRTUALSCREEN], gpsi->aiSysMet[SM_YVIRTUALSCREEN],
+                          gpsi->aiSysMet[SM_CXVIRTUALSCREEN], gpsi->aiSysMet[SM_CYVIRTUALSCREEN],
+                          SWP_NOZORDER | SWP_NOACTIVATE);
+    UserDerefObjectCo(DesktopWindow);
+    if (pdesk != gpdeskInputDesktop)
+        pdesk->dwDTFlags |= DF_DISPLAYCHANGED;
+}
+
+VOID
+FASTCALL
+UserNotifyDesktopDisplayChange(
+    _In_ PDESKTOP pdesk)
+{
+    if (!(pdesk->dwDTFlags & DF_DISPLAYCHANGED))
+        return;
+    pdesk->dwDTFlags &= ~DF_DISPLAYCHANGED;
+    if (!pdesk->pDeskInfo || !pdesk->pDeskInfo->spwnd)
+        return;
+    UserSendNotifyMessageToDesktop(pdesk->pDeskInfo->spwnd,
+                                   WM_DISPLAYCHANGE,
+                                   gpsi->BitCount,
+                                   MAKELONG(gpsi->aiSysMet[SM_CXSCREEN], gpsi->aiSysMet[SM_CYSCREEN]));
+    IntUpdateMaximizedWindows(pdesk->pDeskInfo->spwnd);
+}
+
+static
+VOID
+UserNotifyDisplayChange(
+    _In_ WORD OrigBC,
+    _In_ DWORD flags)
+{
+    /* Remove all cursor clipping */
+    UserClipCursor(NULL);
+
+    //pdesk = IntGetActiveDesktop();
+    //IntHideDesktop(pdesk);
+
+    if (gpDisplaySession)
+        UserForEachSessionDesktop(gpDisplaySession, co_UserResizeDesktopForDisplayChange);
+
+    /* Send WM_DISPLAYCHANGE to all toplevel windows */
+    UserSendNotifyMessage(HWND_BROADCAST,
+                          WM_DISPLAYCHANGE,
+                          gpsi->BitCount,
+                          MAKELONG(gpsi->aiSysMet[SM_CXSCREEN], gpsi->aiSysMet[SM_CYSCREEN]));
+    IntUpdateMaximizedWindows(UserGetDesktopWindow());
+
+    ERR("BitCount New %d Orig %d\n", gpsi->BitCount, OrigBC);
+
+    /* Not full screen and different bit count, send messages */
+    if (!(flags & CDS_FULLSCREEN) &&
+        gpsi->BitCount != OrigBC)
+    {
+        ERR("Detect settings changed.\n");
+        UserSendNotifyMessage(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0);
+        UserSendNotifyMessage(HWND_BROADCAST, WM_SYSCOLORCHANGE, 0, 0);
+    }
+
+    //co_IntShowDesktop(pdesk, ppdev->gdiinfo.ulHorzRes, ppdev->gdiinfo.ulVertRes);
+
+    UserRedrawDesktop();
 }
 
 LONG
@@ -838,6 +1375,15 @@ UserChangeDisplaySettings(
         ERR("Devmode doesn't specify the resolution.\n");
         return DISP_CHANGE_BADMODE;
     }
+
+    if (!pdm && !pustrDevice && gpmdev != NULL && (gpmdev->cDev > 1 || UserDisplayTopologyChanged()))
+        return UserApplyStoredDisplaySettings(flags);
+    if (UserChangeDisplayTopology(pustrDevice, &dm, flags, &lResult))
+        return lResult;
+
+    /* FIXME: the stored displays of the desktop apply at the next start */
+    if (!pdm && !pustrDevice && UserDisplayTopologyChanged())
+        return DISP_CHANGE_RESTART;
 
     /* Get the PDEV */
     ppdev = EngpGetPDEV(pustrDevice);
@@ -915,7 +1461,6 @@ UserChangeDisplaySettings(
     {
         ULONG_PTR ulResult;
         PVOID pvOldCursor;
-        TEXTMETRICW tmw;
 
         /* Remove mouse pointer */
         pvOldCursor = UserSetCursor(NULL, TRUE);
@@ -952,66 +1497,14 @@ UserChangeDisplaySettings(
 
             UserUpdateFullscreen(flags);
 
-            /* Update the system metrics */
-            InitMetrics();
-
-            /* Set new size of the monitor */
-            UserUpdateMonitorSize((HDEV)ppdev);
-
-            /* Update the SERVERINFO */
-            gpsi->dmLogPixels = ppdev->gdiinfo.ulLogPixelsY;
-            gpsi->Planes      = ppdev->gdiinfo.cPlanes;
-            gpsi->BitsPixel   = ppdev->gdiinfo.cBitsPixel;
-            gpsi->BitCount    = gpsi->Planes * gpsi->BitsPixel;
-            gpsi->aiSysMet[SM_CXSCREEN] = ppdev->gdiinfo.ulHorzRes;
-            gpsi->aiSysMet[SM_CYSCREEN] = ppdev->gdiinfo.ulVertRes;
-            if (ppdev->gdiinfo.flRaster & RC_PALETTE)
-            {
-                gpsi->PUSIFlags |= PUSIF_PALETTEDISPLAY;
-            }
-            else
-            {
-                gpsi->PUSIFlags &= ~PUSIF_PALETTEDISPLAY;
-            }
-            // Font is realized and this dc was previously set to internal DC_ATTR.
-            gpsi->cxSysFontChar = IntGetCharDimensions(hSystemBM, &tmw, (DWORD*)&gpsi->cySysFontChar);
-            gpsi->tmSysFont     = tmw;
+            UserUpdateDisplayInfo(ppdev);
         }
 
         /*
          * Refresh the display on success and even on failure,
          * since the display may have been messed up.
          */
-
-        /* Remove all cursor clipping */
-        UserClipCursor(NULL);
-
-        //pdesk = IntGetActiveDesktop();
-        //IntHideDesktop(pdesk);
-
-        /* Send WM_DISPLAYCHANGE to all toplevel windows */
-        co_IntSendMessageTimeout( HWND_BROADCAST,
-                                  WM_DISPLAYCHANGE,
-                                  gpsi->BitCount,
-                                  MAKELONG(gpsi->aiSysMet[SM_CXSCREEN], gpsi->aiSysMet[SM_CYSCREEN]),
-                                  SMTO_NORMAL,
-                                  100,
-                                  &ulResult );
-
-        ERR("BitCount New %d Orig %d ChkNew %d\n",gpsi->BitCount,OrigBC,ppdev->gdiinfo.cBitsPixel);
-
-        /* Not full screen and different bit count, send messages */
-        if (!(flags & CDS_FULLSCREEN) &&
-            gpsi->BitCount != OrigBC)
-        {
-            ERR("Detect settings changed.\n");
-            UserSendNotifyMessage(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0);
-            UserSendNotifyMessage(HWND_BROADCAST, WM_SYSCOLORCHANGE, 0, 0);
-        }
-
-        //co_IntShowDesktop(pdesk, ppdev->gdiinfo.ulHorzRes, ppdev->gdiinfo.ulVertRes);
-
-        UserRedrawDesktop();
+        UserNotifyDisplayChange(OrigBC, flags);
     }
 
 leave:
@@ -1024,29 +1517,203 @@ leave:
     return lResult;
 }
 
+static
+BOOL
+UserIsExternalDisplay(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ PPDEVOBJ ppdev)
+{
+    return pGraphicsDevice != ppdev->pGraphicsDevice &&
+           pGraphicsDevice != ppdev->pGraphicsDevice->pVgaDevice &&
+           !(pGraphicsDevice->StateFlags & (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_ATTACHED_TO_DESKTOP));
+}
+
+static
+PDEVMODEW
+UserSelectExternalDisplayMode(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ PPDEVOBJ ppdev)
+{
+    UNICODE_STRING ustrDevice;
+    PDEVMODEW pdm = NULL;
+    DEVMODEW dm;
+    ULONG i;
+
+    if (!EngpBuildDetachedModeList(pGraphicsDevice, TRUE) || pGraphicsDevice->cDevModes == 0)
+        return NULL;
+
+    RtlInitUnicodeString(&ustrDevice, pGraphicsDevice->szWinDeviceName);
+    if (NT_SUCCESS(UserEnumRegistryDisplaySettings(&ustrDevice, &dm)) &&
+        dm.dmPelsWidth != 0 && dm.dmPelsHeight != 0)
+    {
+        dm.dmSize = sizeof(dm);
+        if (LDEVOBJ_bProbeAndCaptureDevmode(pGraphicsDevice, &dm, &pdm, FALSE))
+            return pdm;
+    }
+
+    for (i = 0; i < pGraphicsDevice->cDevModes; i++)
+    {
+        if (pGraphicsDevice->pDevModeList[i].pdm->dmBitsPerPel == ppdev->pdmwDev->dmBitsPerPel)
+            break;
+    }
+    if (i == pGraphicsDevice->cDevModes)
+        i = 0;
+
+    RtlZeroMemory(&dm, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    dm.dmPelsWidth = pGraphicsDevice->pDevModeList[i].pdm->dmPelsWidth;
+    dm.dmPelsHeight = pGraphicsDevice->pDevModeList[i].pdm->dmPelsHeight;
+    dm.dmBitsPerPel = pGraphicsDevice->pDevModeList[i].pdm->dmBitsPerPel;
+    dm.dmDisplayFrequency = pGraphicsDevice->pDevModeList[i].pdm->dmDisplayFrequency;
+    if (!LDEVOBJ_bProbeAndCaptureDevmode(pGraphicsDevice, &dm, &pdm, FALSE))
+        return NULL;
+    return pdm;
+}
+
+static
+BOOL
+UserMoveDesktopDisplay(
+    _In_ PPDEVOBJ ppdev,
+    _In_opt_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_opt_ PDEVMODEW pdm)
+{
+    WORD OrigBC = gpsi->BitCount;
+    PVOID pvOldCursor;
+    BOOL bRet;
+
+    pvOldCursor = UserSetCursor(NULL, TRUE);
+    IntCompositionOnDisplayChangeBegin();
+    if (pGraphicsDevice)
+        bRet = PDEVOBJ_bMoveToDisplay(ppdev, pGraphicsDevice, pdm);
+    else
+        bRet = PDEVOBJ_bReturnToDetachedDisplay(ppdev);
+    IntCompositionOnDisplayChangeEnd();
+    pvOldCursor = UserSetCursor(pvOldCursor, TRUE);
+    ASSERT(pvOldCursor == NULL);
+
+    if (!bRet)
+        return FALSE;
+
+    UserUpdateDisplayInfo(ppdev);
+    UserNotifyDisplayChange(OrigBC, 0);
+    return TRUE;
+}
+
+static
+LONG
+UserSetDisplayTopology(
+    _In_ UINT32 Topology,
+    _In_ BOOL bApply)
+{
+    PGRAPHICS_DEVICE pGraphicsDevice = NULL;
+    PDEVMODEW pdm;
+    PPDEVOBJ ppdev;
+    LONG lRet = ERROR_SUCCESS;
+    ULONG i;
+
+    ppdev = EngpGetPDEV(NULL);
+    if (!ppdev || !ppdev->pGraphicsDevice || gpmdev->cDev != 1)
+    {
+        /* TODO: topologies of a desktop that spans several displays */
+        lRet = ppdev ? ERROR_NOT_SUPPORTED : ERROR_GEN_FAILURE;
+        goto leave;
+    }
+
+    if (Topology == SDC_TOPOLOGY_INTERNAL)
+    {
+        if (bApply && gppdevDetached && !UserMoveDesktopDisplay(ppdev, NULL, NULL))
+            lRet = ERROR_GEN_FAILURE;
+        goto leave;
+    }
+
+    if (Topology != SDC_TOPOLOGY_EXTERNAL)
+    {
+        /* TODO: clone and extend the desktop to other displays */
+        EngpUpdateGraphicsDeviceList();
+        for (i = 0; (pGraphicsDevice = EngpFindGraphicsDevice(NULL, i)) != NULL; i++)
+        {
+            if (UserIsExternalDisplay(pGraphicsDevice, ppdev))
+                break;
+        }
+        lRet = (pGraphicsDevice || gppdevDetached) ? ERROR_NOT_SUPPORTED : ERROR_GEN_FAILURE;
+        goto leave;
+    }
+
+    if (gppdevDetached)
+        goto leave;
+
+    EngpUpdateGraphicsDeviceList();
+    for (i = 0; (pGraphicsDevice = EngpFindGraphicsDevice(NULL, i)) != NULL; i++)
+    {
+        if (UserIsExternalDisplay(pGraphicsDevice, ppdev))
+            break;
+    }
+    if (!pGraphicsDevice)
+    {
+        lRet = ERROR_GEN_FAILURE;
+        goto leave;
+    }
+    if (!bApply)
+        goto leave;
+
+    pdm = UserSelectExternalDisplayMode(pGraphicsDevice, ppdev);
+    if (!pdm || !UserMoveDesktopDisplay(ppdev, pGraphicsDevice, pdm))
+        lRet = ERROR_GEN_FAILURE;
+    if (pdm)
+        ExFreePoolWithTag(pdm, GDITAG_DEVMODE);
+
+leave:
+    if (ppdev)
+        PDEVOBJ_vRelease(ppdev);
+    return lRet;
+}
+
+LONG
+APIENTRY
+NtUserSetDisplayConfig(
+    _In_ UINT32 numPathArrayElements,
+    _In_reads_opt_(numPathArrayElements) DISPLAYCONFIG_PATH_INFO *pathArray,
+    _In_ UINT32 numModeInfoArrayElements,
+    _In_reads_opt_(numModeInfoArrayElements) DISPLAYCONFIG_MODE_INFO *modeInfoArray,
+    _In_ UINT32 flags)
+{
+    const UINT32 TopologyFlags = SDC_TOPOLOGY_INTERNAL | SDC_TOPOLOGY_CLONE | SDC_TOPOLOGY_EXTEND | SDC_TOPOLOGY_EXTERNAL;
+    UINT32 Topology = flags & TopologyFlags;
+    LONG lRet;
+
+    if (!(flags & (SDC_APPLY | SDC_VALIDATE)) || ((flags & SDC_APPLY) && (flags & SDC_VALIDATE)))
+        return ERROR_INVALID_PARAMETER;
+    if (numPathArrayElements || pathArray || numModeInfoArrayElements || modeInfoArray)
+        return ERROR_NOT_SUPPORTED;
+    if (!Topology || (Topology & (Topology - 1)))
+        return ERROR_INVALID_PARAMETER;
+
+    if (IntIsJobUiLimited(JOB_OBJECT_UILIMIT_DISPLAYSETTINGS))
+        return ERROR_ACCESS_DENIED;
+
+    UserEnterExclusive();
+    if (UserGetRemoteDisplayDevice())
+        lRet = ERROR_SUCCESS;
+    else
+        lRet = UserSetDisplayTopology(Topology, (flags & SDC_APPLY) != 0);
+    UserLeave();
+    return lRet;
+}
+
 static volatile LONG gUserDisplayConfigurationPending;
-static volatile LONG gUserDisplayConfigurationQueued;
-static WORK_QUEUE_ITEM gUserDisplayConfigurationWorkItem;
+static volatile LONG gUserDisplayDetachPending;
 
 static
 VOID
-NTAPI
-UserpDisplayConfigurationWorker(
-    _In_ PVOID Context)
+UserQueueDisplayConfigurationWorker(VOID)
 {
-    MSG Msg;
+    PUSER_SESSION Session;
 
-    UNREFERENCED_PARAMETER(Context);
-
-    InterlockedExchange(&gUserDisplayConfigurationQueued, 0);
-    UserEnterExclusive();
-    if (gpDisplaySession && gpDisplaySession->DesktopThread != NULL)
-    {
-        RtlZeroMemory(&Msg, sizeof(Msg));
-        Msg.message = WM_NULL;
-        MsqPostMessage(gpDisplaySession->DesktopThread, &Msg, FALSE, QS_POSTMESSAGE, 0, 0);
-    }
-    UserLeave();
+    /* The display driver reports from any thread, and the user lock may be held by one that waits for that driver */
+    Session = ReadPointerAcquire((PVOID volatile *)&gpDisplaySession);
+    if (Session != NULL)
+        UserWakeDesktopThread(Session);
 }
 
 VOID
@@ -1054,13 +1721,15 @@ NTAPI
 UserQueueDisplayConfigurationUpdate(VOID)
 {
     InterlockedExchange(&gUserDisplayConfigurationPending, 1);
-    if (InterlockedExchange(&gUserDisplayConfigurationQueued, 1) == 0)
-    {
-        ExInitializeWorkItem(&gUserDisplayConfigurationWorkItem,
-                             UserpDisplayConfigurationWorker,
-                             NULL);
-        ExQueueWorkItem(&gUserDisplayConfigurationWorkItem, DelayedWorkQueue);
-    }
+    UserQueueDisplayConfigurationWorker();
+}
+
+VOID
+NTAPI
+UserQueueDisplayDetach(VOID)
+{
+    InterlockedExchange(&gUserDisplayDetachPending, 1);
+    UserQueueDisplayConfigurationWorker();
 }
 
 VOID
@@ -1074,16 +1743,32 @@ co_UserProcessDisplayConfigurationUpdate(VOID)
     PPDEVOBJ ppdev;
     ULONG iDevNum, cbReturned;
     LONG lResult;
+    BOOL bEventDevice;
+
+    if (InterlockedExchange(&gUserDisplayDetachPending, 0) != 0)
+    {
+        lResult = UserSetDisplayTopology(SDC_TOPOLOGY_INTERNAL, TRUE);
+        if (lResult != ERROR_SUCCESS)
+            ERR("Could not move the desktop off a removed display: %ld\n", lResult);
+        EngpReleaseRemovedGraphicsDevices();
+    }
 
     if (InterlockedExchange(&gUserDisplayConfigurationPending, 0) == 0)
         return;
 
+    /* A source that starts driving an output has a display device that may be new to win32k */
+    EngpUpdateGraphicsDeviceList();
     for (iDevNum = 0; (pGraphicsDevice = EngpFindGraphicsDevice(NULL, iDevNum)) != NULL; ++iDevNum)
     {
+        bEventDevice = InterlockedExchange(&pGraphicsDevice->lMonitorEvent, 0) != 0;
         RtlInitUnicodeString(&ustrDevice, pGraphicsDevice->szWinDeviceName);
         ppdev = EngpGetPDEV(&ustrDevice);
         if (ppdev == NULL)
+        {
+            /* A detached display device lists the modes of whatever output it drives now */
+            (VOID)EngpBuildDetachedModeList(pGraphicsDevice, TRUE);
             continue;
+        }
 
         RtlZeroMemory(&ModeInfo, sizeof(ModeInfo));
         if (EngDeviceIoControl((HANDLE)pGraphicsDevice->DeviceObject,
@@ -1093,6 +1778,15 @@ co_UserProcessDisplayConfigurationUpdate(VOID)
                                &cbReturned) != ERROR_SUCCESS ||
             cbReturned < sizeof(ModeInfo) ||
             ModeInfo.VisScreenWidth == 0 || ModeInfo.VisScreenHeight == 0)
+        {
+            PDEVOBJ_vRelease(ppdev);
+            continue;
+        }
+
+        if (!bEventDevice &&
+            ModeInfo.VisScreenWidth == ppdev->pdmwDev->dmPelsWidth &&
+            ModeInfo.VisScreenHeight == ppdev->pdmwDev->dmPelsHeight &&
+            (ModeInfo.Frequency == 0 || ModeInfo.Frequency == ppdev->pdmwDev->dmDisplayFrequency))
         {
             PDEVOBJ_vRelease(ppdev);
             continue;
@@ -1143,6 +1837,7 @@ NtUserChangeDisplaySettings(
 {
     WCHAR awcDevice[CCHDEVICENAME];
     UNICODE_STRING ustrDevice;
+    UNICODE_STRING ustrCaptured;
     DEVMODEW dmLocal;
     LONG lRet;
 
@@ -1180,10 +1875,11 @@ NtUserChangeDisplaySettings(
         {
             /* Probe the UNICODE_STRING and the buffer */
             ProbeForRead(pustrDevice, sizeof(UNICODE_STRING), 1);
-            ProbeForRead(pustrDevice->Buffer, pustrDevice->Length, 1);
+            ustrCaptured = *pustrDevice;
+            ProbeForRead(ustrCaptured.Buffer, ustrCaptured.Length, 1);
 
             /* Copy the string */
-            RtlCopyUnicodeString(&ustrDevice, pustrDevice);
+            RtlCopyUnicodeString(&ustrDevice, &ustrCaptured);
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
@@ -1236,8 +1932,13 @@ NtUserChangeDisplaySettings(
     /* Acquire global USER lock */
     UserEnterExclusive();
 
-    /* Call internal function */
-    lRet = UserChangeDisplaySettings(pustrDevice, lpDevMode, dwflags, NULL);
+    /* A remote session keeps the display of its client */
+    if (UserGetRemoteDisplayDevice())
+        lRet = DISP_CHANGE_SUCCESSFUL;
+    else if (!(dwflags & CDS_NORESET) && GetW32ThreadInfo()->rpdesk != gpdeskInputDesktop)
+        lRet = DISP_CHANGE_FAILED;
+    else
+        lRet = UserChangeDisplaySettings(pustrDevice, lpDevMode, dwflags, NULL);
 
     /* Release lock */
     UserLeave();

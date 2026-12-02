@@ -114,6 +114,12 @@ ServiceControlHandler(DWORD dwControl,
                              &ServiceStatus);
             return ERROR_SUCCESS;
 
+        case PNP_CONTROL_SETUP_DEVICES_READY:
+            if (!SetupIsActive())
+                return ERROR_CALL_NOT_IMPLEMENTED;
+            SetEvent(hInstallEvent);
+            return ERROR_SUCCESS;
+
         case SERVICE_CONTROL_SHUTDOWN:
             DPRINT("  SERVICE_CONTROL_SHUTDOWN received\n");
             UpdateServiceStatus(SERVICE_STOP_PENDING, 1);
@@ -223,6 +229,7 @@ ServiceMain(DWORD argc, LPTSTR *argv)
 static DWORD
 InitializePnPManager(VOID)
 {
+    SECURITY_ATTRIBUTES NoPendingInstallsAttributes = { sizeof(NoPendingInstallsAttributes), NULL, FALSE };
     BOOLEAN OldValue;
     DWORD dwError;
 
@@ -231,7 +238,7 @@ InitializePnPManager(VOID)
     /* We need this privilege for using CreateProcessAsUserW */
     RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &OldValue);
 
-    hInstallEvent = CreateEventW(NULL, TRUE, SetupIsActive()/*FALSE*/, NULL);
+    hInstallEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (hInstallEvent == NULL)
     {
         dwError = GetLastError();
@@ -239,10 +246,22 @@ InitializePnPManager(VOID)
         return dwError;
     }
 
-    hNoPendingInstalls = CreateEventW(NULL,
+    /* Any process may wait for the installations to finish (CMP_WaitNoPendingInstallEvents); only the service sets the event */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;0x00100000;;;WD)",
+                                                              SDDL_REVISION_1,
+                                                              &NoPendingInstallsAttributes.lpSecurityDescriptor,
+                                                              NULL))
+    {
+        dwError = GetLastError();
+        DPRINT1("Could not build the Pending-Install Event security! (Error %lu)\n", dwError);
+        return dwError;
+    }
+
+    hNoPendingInstalls = CreateEventW(&NoPendingInstallsAttributes,
                                       TRUE,
                                       FALSE,
                                       L"Global\\PnP_No_Pending_Install_Events");
+    LocalFree(NoPendingInstallsAttributes.lpSecurityDescriptor);
     if (hNoPendingInstalls == NULL)
     {
         dwError = GetLastError();

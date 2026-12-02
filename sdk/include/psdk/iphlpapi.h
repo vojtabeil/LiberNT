@@ -75,6 +75,9 @@ IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetOwnerModuleFromTcpEntry(PMIB_TCPROW_OWNER_M
 #ifdef __REACTOS__
 IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetOwnerModuleFromUdpEntry(PMIB_UDPROW_OWNER_MODULE entry, TCPIP_OWNER_MODULE_INFO_CLASS infoclass, void *info, DWORD *size);
 #endif
+#ifdef _WS2IPDEF_
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetOwnerModuleFromUdp6Entry(PMIB_UDP6ROW_OWNER_MODULE entry, TCPIP_OWNER_MODULE_INFO_CLASS infoclass, void *info, DWORD *size);
+#endif
 IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetTcpStatistics(PMIB_TCPSTATS pStats);
 IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetTcpStatisticsEx(PMIB_TCPSTATS pStats, DWORD dwFamily);
 IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetPerTcpConnectionEStats(MIB_TCPROW *row, TCP_ESTATS_TYPE stats, UCHAR *rw, ULONG rw_version,
@@ -181,6 +184,91 @@ IPHLPAPI_DLL_LINKAGE DWORD WINAPI ParseNetworkString(const WCHAR *NetworkString,
                                                       BYTE *PrefixLength);
 
 #endif /* __WINE_WINDNS_H || (__REACTOS__ && _WINDNS_INCLUDED_) */
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+DWORD WINAPI RestoreMediaSense(OVERLAPPED * pOverlapped, LPDWORD lpdwEnableCount);
+#ifdef __cplusplus
+}
+#endif
+
+typedef struct _INTERFACE_HARDWARE_CROSSTIMESTAMP {
+  ULONG64 SystemTimestamp1;
+  ULONG64 HardwareClockTimestamp;
+  ULONG64 SystemTimestamp2;
+} INTERFACE_HARDWARE_CROSSTIMESTAMP, *PINTERFACE_HARDWARE_CROSSTIMESTAMP;
+
+typedef struct _INTERFACE_HARDWARE_TIMESTAMP_CAPABILITIES {
+  BOOLEAN PtpV2OverUdpIPv4EventMessageReceive;
+  BOOLEAN PtpV2OverUdpIPv4AllMessageReceive;
+  BOOLEAN PtpV2OverUdpIPv4EventMessageTransmit;
+  BOOLEAN PtpV2OverUdpIPv4AllMessageTransmit;
+  BOOLEAN PtpV2OverUdpIPv6EventMessageReceive;
+  BOOLEAN PtpV2OverUdpIPv6AllMessageReceive;
+  BOOLEAN PtpV2OverUdpIPv6EventMessageTransmit;
+  BOOLEAN PtpV2OverUdpIPv6AllMessageTransmit;
+  BOOLEAN AllReceive;
+  BOOLEAN AllTransmit;
+  BOOLEAN TaggedTransmit;
+} INTERFACE_HARDWARE_TIMESTAMP_CAPABILITIES, *PINTERFACE_HARDWARE_TIMESTAMP_CAPABILITIES;
+
+typedef struct _INTERFACE_SOFTWARE_TIMESTAMP_CAPABILITIES {
+  BOOLEAN AllReceive;
+  BOOLEAN AllTransmit;
+  BOOLEAN TaggedTransmit;
+} INTERFACE_SOFTWARE_TIMESTAMP_CAPABILITIES, *PINTERFACE_SOFTWARE_TIMESTAMP_CAPABILITIES;
+
+typedef struct _INTERFACE_TIMESTAMP_CAPABILITIES {
+  ULONG64 HardwareClockFrequencyHz;
+  BOOLEAN SupportsCrossTimestamp;
+  INTERFACE_HARDWARE_TIMESTAMP_CAPABILITIES HardwareCapabilities;
+  INTERFACE_SOFTWARE_TIMESTAMP_CAPABILITIES SoftwareCapabilities;
+} INTERFACE_TIMESTAMP_CAPABILITIES, *PINTERFACE_TIMESTAMP_CAPABILITIES;
+
+typedef struct HIFTIMESTAMPCHANGE__ {
+  int unused;
+} *HIFTIMESTAMPCHANGE;
+
+typedef void WINAPI INTERFACE_TIMESTAMP_CONFIG_CHANGE_CALLBACK(PVOID);
+
+typedef INTERFACE_TIMESTAMP_CONFIG_CHANGE_CALLBACK *PINTERFACE_TIMESTAMP_CONFIG_CHANGE_CALLBACK;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+DWORD WINAPI DisableMediaSense(HANDLE *pHandle, OVERLAPPED *pOverLapped);
+ULONG WINAPI GetTcpTable2(PMIB_TCPTABLE2 TcpTable, PULONG SizePointer, BOOL Order);
+
+/* TODO: LiberNT does not implement the functions below yet */
+IPHLPAPI_DLL_LINKAGE void WINAPI CancelIfTimestampConfigChange(HIFTIMESTAMPCHANGE NotificationHandle);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI CaptureInterfaceHardwareCrossTimestamp(const NET_LUID *InterfaceLuid, PINTERFACE_HARDWARE_CROSSTIMESTAMP CrossTimestamp);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI CreatePersistentTcpPortReservation(USHORT StartPort, USHORT NumberOfPorts, PULONG64 Token);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI CreatePersistentUdpPortReservation(USHORT StartPort, USHORT NumberOfPorts, PULONG64 Token);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI DeletePersistentTcpPortReservation(USHORT StartPort, USHORT NumberOfPorts);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI DeletePersistentUdpPortReservation(USHORT StartPort, USHORT NumberOfPorts);
+IPHLPAPI_DLL_LINKAGE PIP_ADAPTER_ORDER_MAP WINAPI GetAdapterOrderMap(void);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetInterfaceActiveTimestampCapabilities(const NET_LUID *InterfaceLuid, PINTERFACE_TIMESTAMP_CAPABILITIES TimestampCapabilites);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetInterfaceCurrentTimestampCapabilities(const NET_LUID *InterfaceLuid, PINTERFACE_TIMESTAMP_CAPABILITIES TimestampCapabilites);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetInterfaceHardwareTimestampCapabilities(const NET_LUID *InterfaceLuid, PINTERFACE_TIMESTAMP_CAPABILITIES TimestampCapabilites);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetInterfaceSupportedTimestampCapabilities(const NET_LUID *InterfaceLuid, PINTERFACE_TIMESTAMP_CAPABILITIES TimestampCapabilites);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetIpErrorString(IP_STATUS ErrorCode, PWSTR Buffer, PDWORD Size);
+DWORD GetOwnerModuleFromPidAndInfo(ULONG ulPid, ULONGLONG *pInfo, TCPIP_OWNER_MODULE_INFO_CLASS Class, PVOID pBuffer, PDWORD pdwSize);
+#if (NTDDI_VERSION >= NTDDI_WIN10_RS3)
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetTcpStatisticsEx2(PMIB_TCPSTATS2 Statistics, ULONG Family);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetUdpStatisticsEx2(PMIB_UDPSTATS2 Statistics, ULONG Family);
+#endif
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI LookupPersistentTcpPortReservation(USHORT StartPort, USHORT NumberOfPorts, PULONG64 Token);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI LookupPersistentUdpPortReservation(USHORT StartPort, USHORT NumberOfPorts, PULONG64 Token);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI NotifyIfTimestampConfigChange(PVOID CallerContext, PINTERFACE_TIMESTAMP_CONFIG_CHANGE_CALLBACK Callback, HIFTIMESTAMPCHANGE *NotificationHandle);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI RegisterInterfaceTimestampConfigChange(PINTERFACE_TIMESTAMP_CONFIG_CHANGE_CALLBACK Callback, PVOID CallerContext, HIFTIMESTAMPCHANGE *NotificationHandle);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI SetIpStatisticsEx(PMIB_IPSTATS Statistics, ULONG Family);
+IPHLPAPI_DLL_LINKAGE void WINAPI UnregisterInterfaceTimestampConfigChange(HIFTIMESTAMPCHANGE NotificationHandle);
 
 #ifdef __cplusplus
 }

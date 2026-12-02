@@ -11,6 +11,12 @@
 #define NDEBUG
 #include <debug.h>
 
+#ifdef KERNEL_UBSAN
+VOID
+NTAPI
+KubsanFlushPending(VOID);
+#endif
+
 /* PRIVATE FUNCTIONS **********************************************************/
 
 /*
@@ -169,8 +175,8 @@ KdpPublishVersion(
 
     if ((LoaderBlock != NULL) && !IsListEmpty(&LoaderBlock->LoadOrderListHead))
     {
-        PLDR_DATA_TABLE_ENTRY Kernel = CONTAINING_RECORD(LoaderBlock->LoadOrderListHead.Flink,
-                                                         LDR_DATA_TABLE_ENTRY,
+        PKLDR_DATA_TABLE_ENTRY Kernel = CONTAINING_RECORD(LoaderBlock->LoadOrderListHead.Flink,
+                                                         KLDR_DATA_TABLE_ENTRY,
                                                          InLoadOrderLinks);
 
         KernelBase = (ULONG_PTR)Kernel->DllBase;
@@ -280,6 +286,9 @@ KdInitSystem(
 
         /* The providers decide for themselves what each later phase means */
         Status = KdpInitializeProviders(BootPhase);
+#ifdef KERNEL_UBSAN
+        KubsanFlushPending();
+#endif
         return NT_SUCCESS(Status);
     }
 

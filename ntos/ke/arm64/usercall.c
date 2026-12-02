@@ -177,7 +177,7 @@ KiArm64ConvertServiceThreadToGui(
     return Status;
 }
 
-VOID
+BOOLEAN
 KiSystemService(
     _Inout_ PKTHREAD Thread,
     _Inout_ PKTRAP_FRAME TrapFrame,
@@ -218,84 +218,33 @@ KiSystemService(
     DescriptorTable = (PKSERVICE_TABLE_DESCRIPTOR)(ServiceTable + TableIndex);
 
     ServiceNumber = Instruction & SERVICE_NUMBER_MASK;
+    Thread->SystemCallNumber = Instruction;
+    Thread->FirstArgument = (PVOID)TrapFrame->X0;
 
     if ((TableIndex == SERVICE_TABLE_TEST) &&
         PsGetCurrentProcess()->MitigationFlagsValues.DisallowWin32kSystemCalls)
     {
         TrapFrame->X0 = STATUS_INVALID_SYSTEM_SERVICE;
-        return;
+        return FALSE;
     }
 
     if (ServiceNumber >= DescriptorTable->Limit)
     {
-        /*
-         * ARM64 FIX: GUI Thread Conversion for Win32K System Calls.
-         *
-         * When a user-mode thread makes its first win32k system call (table
-         * index 1), the thread's ServiceTable still points to
-         * KeServiceDescriptorTable, which only has the NT table (index 0)
-         * populated. The win32k table (index 1) has Limit=0 and Base=NULL,
-         * so every service number fails this check.
-         *
-         * On x86-64 this is handled by KiSystemCallEntry64/KiConvertToGuiThread
-         * in assembly. On ARM64 we must handle it here in C.
-         *
-         * Call PsConvertToGuiThread() to:
-         * 1. Allocate a large kernel stack if needed
-         * 2. Call the win32k process callout (W32pProcessCallout)
-         * 3. Switch ServiceTable to KeServiceDescriptorTableShadow
-         * 4. Call the win32k thread callout (W32pThreadCallout)
-         *
-         * Then retry the service lookup with the new shadow table.
-         */
+        /* A first win32k call converts the thread; the stack switch has to happen with no C frame live */
         if ((TableIndex == SERVICE_TABLE_TEST) &&
 #if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_LONGHORN)
-            !Thread->GuiThread
+            !Thread->GuiThread &&
 #else
-            (Thread->ServiceTable == KeServiceDescriptorTable)
+            (Thread->ServiceTable == KeServiceDescriptorTable) &&
 #endif
-            )
+            (PspW32ProcessCallout != NULL) && (PspW32ThreadCallout != NULL))
         {
-            /* Only convert if win32k callouts are registered */
-            if (PspW32ProcessCallout != NULL && PspW32ThreadCallout != NULL)
-            {
-                NTSTATUS ConvertStatus;
-
-                ConvertStatus = KiArm64ConvertServiceThreadToGui(Thread);
-                TrapFrame = Thread->TrapFrame;
-                if (NT_SUCCESS(ConvertStatus) ||
-                    ConvertStatus == STATUS_ALREADY_WIN32)
-                {
-                    /* Retry with the new service table */
-#if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_LONGHORN)
-                    ServiceTable = (ULONG_PTR)(Thread->GuiThread ?
-                                               (PVOID)KeServiceDescriptorTableShadow :
-                                               (PVOID)KeServiceDescriptorTable);
-#else
-                    ServiceTable = (ULONG_PTR)(PVOID)Thread->ServiceTable;
-#endif
-                    DescriptorTable =
-                        (PKSERVICE_TABLE_DESCRIPTOR)(ServiceTable + TableIndex);
-
-                    if (ServiceNumber < DescriptorTable->Limit)
-                    {
-                        /* Success - fall through to the service dispatch below */
-                        goto ServiceDispatch;
-                    }
-                }
-                else
-                {
-                    TrapFrame->X0 = KiGetGuiServiceFailureStatus(ServiceNumber);
-                    return;
-                }
-            }
+            return TRUE;
         }
 
         TrapFrame->X0 = STATUS_INVALID_SYSTEM_SERVICE;
-        return;
+        return FALSE;
     }
-
-ServiceDispatch:
 
     if ((KiGetPreviousMode(TrapFrame) == UserMode) &&
         (TableIndex == SERVICE_TABLE_TEST) &&
@@ -396,6 +345,39 @@ ServiceDispatch:
      * TrapFrame from Thread->TrapFrame which was adjusted by
      * KeSwitchKernelStack, and then restores the linked list.
      */
+
+    return FALSE;
+}
+
+VOID
+KiSystemServiceAfterGuiConversion(
+    _Inout_ PKTHREAD Thread,
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG Instruction,
+    _In_ NTSTATUS Status)
+{
+    ASSERT(Thread->TrapFrame == TrapFrame);
+
+    if (!NT_SUCCESS(Status) && (Status != STATUS_ALREADY_WIN32))
+    {
+        TrapFrame->X0 = KiGetGuiServiceFailureStatus(Instruction & SERVICE_NUMBER_MASK);
+        return;
+    }
+
+    ASSERT(Thread->GuiThread);
+    if (KiSystemService(Thread, TrapFrame, Instruction))
+        TrapFrame->X0 = STATUS_INVALID_SYSTEM_SERVICE;
+}
+
+VOID
+KiSystemServiceConvertInPlace(
+    _Inout_ PKTHREAD Thread,
+    _In_ ULONG Instruction)
+{
+    /* FIXME: this converts under live C frames, so a spilled pointer into the old stack goes stale */
+    NTSTATUS Status = KiArm64ConvertServiceThreadToGui(Thread);
+
+    KiSystemServiceAfterGuiConversion(Thread, Thread->TrapFrame, Instruction, Status);
 }
 
 DECLSPEC_NORETURN
@@ -632,7 +614,7 @@ KiUserModeCallout(
 VOID
 KiSetupUserCalloutFrame(
     _Out_ PUCALLOUT_FRAME UserCalloutFrame,
-    _In_ PKTRAP_FRAME TrapFrame,
+    _Inout_ PKTRAP_FRAME TrapFrame,
     _In_ ULONG ApiNumber,
     _In_ PVOID Buffer,
     _In_ ULONG BufferLength)
@@ -644,159 +626,47 @@ KiSetupUserCalloutFrame(
     UserCalloutFrame->Lr = TrapFrame->Lr;
     UserCalloutFrame->MachineFrame.Pc = TrapFrame->Pc;
     UserCalloutFrame->MachineFrame.Sp = TrapFrame->Sp;
+
+    /*
+     * ARM64 ntdll currently uses the generic C callback dispatcher, which
+     * receives its arguments in x0-x2. The stack UCALLOUT_FRAME is still
+     * kept for NtCallbackReturn and debugger/unwind state, but unlike
+     * amd64 there is no assembly dispatcher reading arguments from it.
+     */
+    TrapFrame->X0 = ApiNumber;
+    TrapFrame->X1 = (ULONG_PTR)Buffer;
+    TrapFrame->X2 = BufferLength;
+    TrapFrame->X18 = (ULONG_PTR)KeGetCurrentThread()->Teb;
 }
 
-NTSTATUS
-NTAPI
-KeUserModeCallback(
-    _In_ ULONG RoutineIndex,
-    _In_ PVOID Argument,
-    _In_ ULONG ArgumentLength,
-    _Out_ PVOID *Result,
-    _Out_ PULONG ResultLength)
-{
-    ULONG_PTR OldStack;
-    PUCHAR UserArguments;
-    PUCALLOUT_FRAME CalloutFrame;
-    PULONG_PTR UserStackPointer;
-    NTSTATUS CallbackStatus;
-    PTEB Teb;
-    ULONG GdiBatchCount = 0;
-    ULONG_PTR Page;
-
-    ASSERT(KeGetCurrentThread()->ApcState.KernelApcInProgress == FALSE);
-    ASSERT(KeGetPreviousMode() == UserMode);
-
-    if (KeGetCurrentThread()->CallbackNestingLevel >= KI_MAX_USER_CALLBACK_NESTING)
-        return STATUS_STACK_OVERFLOW;
-
-    UserStackPointer = KiGetUserModeStackAddress();
-    OldStack = *UserStackPointer;
-
-    _SEH2_TRY
-    {
-        CalloutFrame = (PUCALLOUT_FRAME)ALIGN_DOWN_POINTER_BY(OldStack -
-                                                              sizeof(UCALLOUT_FRAME) -
-                                                              ArgumentLength -
-                                                              16,
-                                                              16);
-        UserArguments = (PUCHAR)(CalloutFrame + 1);
-
-        for (Page = PAGE_ROUND_DOWN(OldStack); Page > (ULONG_PTR)CalloutFrame;)
-        {
-            Page -= PAGE_SIZE;
-            ProbeForWrite((PVOID)Page, sizeof(CHAR), sizeof(CHAR));
-        }
-
-        ProbeForWrite(CalloutFrame,
-                      sizeof(*CalloutFrame) + ArgumentLength,
-                      sizeof(PVOID));
-
-        RtlCopyMemory(UserArguments, Argument, ArgumentLength);
-
-        KiSetupUserCalloutFrame(CalloutFrame,
-                                KeGetCurrentThread()->TrapFrame,
-                                RoutineIndex,
-                                UserArguments,
-                                ArgumentLength);
-
-        Teb = KeGetCurrentThread()->Teb;
-
-        /*
-         * ARM64 ntdll currently uses the generic C callback dispatcher, which
-         * receives its arguments in x0-x2. The stack UCALLOUT_FRAME is still
-         * kept for NtCallbackReturn and debugger/unwind state, but unlike
-         * amd64 there is no assembly dispatcher reading arguments from it.
-         */
-        KeGetCurrentThread()->TrapFrame->X0 = RoutineIndex;
-        KeGetCurrentThread()->TrapFrame->X1 = (ULONG_PTR)UserArguments;
-        KeGetCurrentThread()->TrapFrame->X2 = ArgumentLength;
-        KeGetCurrentThread()->TrapFrame->X18 = (ULONG_PTR)Teb;
-
-        *UserStackPointer = (ULONG_PTR)CalloutFrame;
-        KeGetCurrentThread()->CallbackNestingLevel++;
-        CallbackStatus = KiCallUserModeWithStack(NULL, Result, ResultLength);
-        KeGetCurrentThread()->CallbackNestingLevel--;
-        if (CallbackStatus == STATUS_CALLBACK_POP_STACK)
-        {
-            OldStack = *UserStackPointer;
-        }
-
-        GdiBatchCount = Teb->GdiBatchCount;
-    }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        _SEH2_YIELD(return _SEH2_GetExceptionCode());
-    }
-    _SEH2_END;
-
-    if (GdiBatchCount)
-    {
-        *UserStackPointer -= 256;
-        KeGdiFlushUserBatch();
-    }
-
-    *UserStackPointer = OldStack;
-    return CallbackStatus;
-}
-
-NTSTATUS
-NTAPI
-NtCallbackReturn(
-    _In_ PVOID Result,
-    _In_ ULONG ResultLength,
+VOID
+KiLeaveCallout(
+    _Inout_ PKTHREAD Thread,
+    _In_ PKCALLOUT_FRAME CalloutFrame,
+    _Inout_ PKTRAP_FRAME CallerFrame,
     _In_ NTSTATUS CallbackStatus)
 {
-    PKTHREAD CurrentThread;
-    PKCALLOUT_FRAME CalloutFrame;
-    PKTRAP_FRAME CallbackTrapFrame, TrapFrame;
-    PKARM64_VFP_STATE CallbackVfpState, TrapVfpState;
-    PKIPCR Pcr;
+    PKTRAP_FRAME CallbackFrame = Thread->TrapFrame;
 
-    CurrentThread = KeGetCurrentThread();
-    CalloutFrame = CurrentThread->CallbackStack;
-    if (CalloutFrame == NULL)
-    {
-        return STATUS_NO_CALLBACK_ACTIVE;
-    }
-
-    *((PVOID*)CalloutFrame->OutputBuffer) = Result;
-    *((ULONG*)CalloutFrame->OutputLength) = ResultLength;
-
-    CallbackTrapFrame = CurrentThread->TrapFrame;
-
-    _disable();
-
-    Pcr = (PKIPCR)KeGetPcr();
-
-    TrapFrame = (PKTRAP_FRAME)CalloutFrame->TrapFrame;
-
+    /* A callback that faulted in user mode hands back its own frame, but each frame keeps its own VFP area and link */
     if (CallbackStatus == STATUS_CALLBACK_POP_STACK)
     {
-        ULONG64 TrapFrameLink = TrapFrame->TrapFrame;
+        ULONG64 TrapFrameLink = CallerFrame->TrapFrame;
+        PKARM64_VFP_STATE CallerVfpState = CallerFrame->VfpState;
+        PKARM64_VFP_STATE CallbackVfpState = CallbackFrame->VfpState;
 
-        TrapVfpState = TrapFrame->VfpState;
-        CallbackVfpState = CallbackTrapFrame->VfpState;
-        *TrapFrame = *CallbackTrapFrame;
-        if ((TrapVfpState != NULL) && (CallbackVfpState != NULL))
+        *CallerFrame = *CallbackFrame;
+        if ((CallerVfpState != NULL) && (CallbackVfpState != NULL))
         {
-            TrapVfpState->Fpcr = CallbackVfpState->Fpcr;
-            TrapVfpState->Fpsr = CallbackVfpState->Fpsr;
+            CallerVfpState->Fpcr = CallbackVfpState->Fpcr;
+            CallerVfpState->Fpsr = CallbackVfpState->Fpsr;
         }
-        TrapFrame->VfpState = TrapVfpState;
-        TrapFrame->TrapFrame = TrapFrameLink;
+        CallerFrame->VfpState = CallerVfpState;
+        CallerFrame->TrapFrame = TrapFrameLink;
     }
 
-    if (Pcr != NULL)
-    {
-        Pcr->Prcb.SpBase = (PVOID)CalloutFrame->CalloutInitialStack;
-    }
-
-    CurrentThread->InitialStack = (PVOID)CalloutFrame->CalloutInitialStack;
-    CurrentThread->TrapFrame = TrapFrame;
-    CurrentThread->CallbackStack = (PVOID)CalloutFrame->CalloutCallbackStack;
-
-    _enable();
-
-    KiCallbackReturn(CalloutFrame, CallbackStatus);
+    ((PKIPCR)KeGetPcr())->Prcb.SpBase = (PVOID)CalloutFrame->CalloutInitialStack;
+    Thread->InitialStack = (PVOID)CalloutFrame->CalloutInitialStack;
+    Thread->CallbackStack = (PVOID)CalloutFrame->CalloutCallbackStack;
 }
+

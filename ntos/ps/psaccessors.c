@@ -268,6 +268,15 @@ PsIsProtectedProcess(
     return (Process->Protection.Type != PsProtectedTypeNone);
 }
 
+PS_PROTECTION
+NTAPI
+PsGetProcessProtection(
+    _In_ PEPROCESS Process)
+{
+    ASSERT(Process != NULL);
+    return Process->Protection;
+}
+
 LOGICAL
 NTAPI
 PsIsProtectedProcessLight(
@@ -1289,6 +1298,7 @@ typedef struct _PSP_WS_WATCH
     KSPIN_LOCK SpinLock;
     ULONG Count;
     ULONG Lost;
+    BOOLEAN QueryInProgress;
     PSP_WS_WATCH_RECORD Records[PSP_WS_WATCH_RECORDS];
 } PSP_WS_WATCH, *PPSP_WS_WATCH;
 
@@ -1312,6 +1322,12 @@ PsWatchWorkingSet(
     if (Watch == NULL) return;
 
     KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
+
+    if (Watch->QueryInProgress)
+    {
+        KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
+        return;
+    }
 
     if (Watch->Count < PSP_WS_WATCH_RECORDS)
     {
@@ -1384,7 +1400,6 @@ PspQueryWorkingSetWatch(
     _In_ BOOLEAN Extended)
 {
     PPSP_WS_WATCH Watch = (PPSP_WS_WATCH)Process->WorkingSetWatch;
-    PPSP_WS_WATCH_RECORD Records;
     ULONG RecordSize;
     ULONG Count;
     ULONG Lost;
@@ -1399,35 +1414,37 @@ PspQueryWorkingSetWatch(
 
     RecordSize = Extended ? sizeof(PSP_WS_WATCH_INFORMATION_EX) : sizeof(PROCESS_WS_WATCH_INFORMATION);
 
-    Records = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(Watch->Records), TAG_PS_WS_WATCH);
-    if (Records == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-
     KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
+    if (Watch->QueryInProgress)
+    {
+        KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
+        return STATUS_NO_MORE_ENTRIES;
+    }
+
     Count = Watch->Count;
     Lost = Watch->Lost;
-    RtlCopyMemory(Records, Watch->Records, Count * sizeof(PSP_WS_WATCH_RECORD));
-    KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
-
+    ASSERT(Count <= PSP_WS_WATCH_RECORDS);
     *ReturnLength = (Count + 1) * RecordSize;
     if (Length < *ReturnLength)
     {
-        ExFreePoolWithTag(Records, TAG_PS_WS_WATCH);
+        KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    Status = PspCopyWorkingSetWatch(Buffer, Length, Records, Count, Lost, Extended);
-    ExFreePoolWithTag(Records, TAG_PS_WS_WATCH);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
-    RtlMoveMemory(Watch->Records,
-                  &Watch->Records[Count],
-                  (Watch->Count - Count) * sizeof(PSP_WS_WATCH_RECORD));
-    Watch->Count -= Count;
-    Watch->Lost -= Lost;
+    Watch->QueryInProgress = TRUE;
     KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
 
-    return STATUS_SUCCESS;
+    Status = PspCopyWorkingSetWatch(Buffer, Length, Watch->Records, Count, Lost, Extended);
+
+    KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
+    if (NT_SUCCESS(Status))
+    {
+        Watch->Count = 0;
+        Watch->Lost = 0;
+    }
+    Watch->QueryInProgress = FALSE;
+    KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
+    return Status;
 }
 
 /*
@@ -1471,5 +1488,164 @@ PspSetWorkingSetWatch(
     }
 
     Process->WriteWatch = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* SILO MONITORS **************************************************************/
+
+/*
+ * A driver registers a silo monitor to keep per-silo state (MSMQ's mqac.sys
+ * does). The host silo is the only silo here: a monitor that asks for the host
+ * gets its create callback for it when started and its terminate callback when
+ * unregistered, and keeps its context in a slot of the host silo.
+ */
+#define PSP_MAX_SILO_CONTEXT_SLOTS 64
+
+struct _SILO_MONITOR
+{
+    SILO_MONITOR_REGISTRATION Registration;
+    ULONG ContextSlot;
+    BOOLEAN Started;
+};
+
+static PVOID PspHostSiloContexts[PSP_MAX_SILO_CONTEXT_SLOTS];
+static LONG PspNextSiloContextSlot = -1;
+
+NTSTATUS
+NTAPI
+PsRegisterSiloMonitor(
+    _In_ PSILO_MONITOR_REGISTRATION Registration,
+    _Out_ PSILO_MONITOR *ReturnedMonitor)
+{
+    PSILO_MONITOR Monitor;
+    LONG Slot;
+
+    PAGED_CODE();
+
+    if (!Registration || !ReturnedMonitor ||
+        Registration->Version != SILO_MONITOR_REGISTRATION_VERSION)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Slot = InterlockedIncrement(&PspNextSiloContextSlot);
+    if (Slot >= PSP_MAX_SILO_CONTEXT_SLOTS)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Monitor = ExAllocatePoolZero(NonPagedPool, sizeof(*Monitor), 'oMiS');
+    if (!Monitor)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Monitor->Registration = *Registration;
+    Monitor->ContextSlot = (ULONG)Slot;
+    *ReturnedMonitor = Monitor;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
+PsStartSiloMonitor(
+    _In_ PSILO_MONITOR Monitor)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+
+    if (!Monitor || Monitor->Started)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* No server silos exist, so only the host can be reported */
+    if (Monitor->Registration.MonitorHost && Monitor->Registration.CreateCallback)
+    {
+        Status = Monitor->Registration.CreateCallback(PsGetHostSilo());
+    }
+    if (NT_SUCCESS(Status))
+    {
+        Monitor->Started = TRUE;
+    }
+    return Status;
+}
+
+VOID
+NTAPI
+PsUnregisterSiloMonitor(
+    _In_ PSILO_MONITOR Monitor)
+{
+    PAGED_CODE();
+
+    if (!Monitor)
+    {
+        return;
+    }
+
+    if (Monitor->Started && Monitor->Registration.MonitorHost &&
+        Monitor->Registration.TerminateCallback)
+    {
+        Monitor->Registration.TerminateCallback(PsGetHostSilo());
+    }
+    InterlockedExchangePointer(&PspHostSiloContexts[Monitor->ContextSlot], NULL);
+    ExFreePoolWithTag(Monitor, 'oMiS');
+}
+
+ULONG
+NTAPI
+PsGetSiloMonitorContextSlot(
+    _In_ PSILO_MONITOR Monitor)
+{
+    return Monitor->ContextSlot;
+}
+
+NTSTATUS
+NTAPI
+PsInsertPermanentSiloContext(
+    _In_ PESILO Silo,
+    _In_ ULONG ContextSlot,
+    _In_ PVOID SiloContext)
+{
+    if (!PsIsHostSilo(Silo))
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (ContextSlot >= PSP_MAX_SILO_CONTEXT_SLOTS || !SiloContext)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedCompareExchangePointer(&PspHostSiloContexts[ContextSlot], SiloContext, NULL) != NULL)
+    {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
+PsGetPermanentSiloContext(
+    _In_ PESILO Silo,
+    _In_ ULONG ContextSlot,
+    _Out_ PVOID *ReturnedSiloContext)
+{
+    PVOID Context;
+
+    *ReturnedSiloContext = NULL;
+    if (!PsIsHostSilo(Silo))
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (ContextSlot >= PSP_MAX_SILO_CONTEXT_SLOTS)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Context = PspHostSiloContexts[ContextSlot];
+    if (!Context)
+    {
+        return STATUS_NOT_FOUND;
+    }
+    *ReturnedSiloContext = Context;
     return STATUS_SUCCESS;
 }

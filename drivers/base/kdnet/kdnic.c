@@ -280,7 +280,7 @@ KdpFindExtension(
 {
     UNICODE_STRING Name;
     PLIST_ENTRY Entry;
-    PLDR_DATA_TABLE_ENTRY Module;
+    PKLDR_DATA_TABLE_ENTRY Module;
     PIMAGE_EXPORT_DIRECTORY Exports;
     PULONG Names, Functions;
     PUSHORT Ordinals;
@@ -292,7 +292,7 @@ KdpFindExtension(
          Entry != &LoaderBlock->LoadOrderListHead;
          Entry = Entry->Flink)
     {
-        Module = CONTAINING_RECORD(Entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        Module = CONTAINING_RECORD(Entry, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         if (!RtlEqualUnicodeString(&Module->BaseDllName, &Name, TRUE))
             continue;
 
@@ -339,6 +339,52 @@ KdpReleaseDevice(
         MmFreeContiguousMemorySpecifyCache(Device->Memory.VirtualAddress, Device->Memory.Length,
                                            Device->Memory.Cached ? MmCached : MmNonCached);
         Device->Memory.VirtualAddress = NULL;
+    }
+}
+
+/* A bridge forwards its secondary side's memory requests upstream only with Bus Master set; firmware may leave it clear */
+static
+VOID
+KdpEnableUpstreamBridges(
+    _In_ ULONG TargetBus)
+{
+    PCI_COMMON_HEADER Config;
+    PCI_SLOT_NUMBER Slot;
+    ULONG Bus, Device, Function, Length;
+    USHORT Command;
+
+    for (Bus = 0; Bus < TargetBus; Bus++)
+    {
+        for (Device = 0; Device < PCI_MAX_DEVICES; Device++)
+        {
+            for (Function = 0; Function < PCI_MAX_FUNCTION; Function++)
+            {
+                Slot.u.AsULONG = 0;
+                Slot.u.bits.DeviceNumber = Device;
+                Slot.u.bits.FunctionNumber = Function;
+                Length = KdpGetPciData(Bus, Slot.u.AsULONG, &Config, 0, PCI_COMMON_HDR_LENGTH);
+                if (Length < PCI_COMMON_HDR_LENGTH || Config.VendorID == PCI_INVALID_VENDORID ||
+                    Config.VendorID == 0)
+                {
+                    if (!Function)
+                        break;
+
+                    continue;
+                }
+
+                if (PCI_CONFIGURATION_TYPE(&Config) == PCI_BRIDGE_TYPE &&
+                    Config.u.type1.SecondaryBus <= TargetBus && TargetBus <= Config.u.type1.SubordinateBus &&
+                    !(Config.Command & PCI_ENABLE_BUS_MASTER))
+                {
+                    Command = Config.Command | PCI_ENABLE_BUS_MASTER;
+                    KdpSetPciData(Bus, Slot.u.AsULONG, &Command, FIELD_OFFSET(PCI_COMMON_HEADER, Command),
+                                  sizeof(Command));
+                }
+
+                if (!Function && !PCI_MULTIFUNCTION_DEVICE(&Config))
+                    break;
+            }
+        }
     }
 }
 
@@ -417,6 +463,7 @@ KdpMapDevice(
             i++;
     }
 
+    KdpEnableUpstreamBridges(Device->Bus);
     Command |= PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER;
     KdpSetPciData(Device->Bus, Device->Slot, &Command, FIELD_OFFSET(PCI_COMMON_HEADER, Command), sizeof(Command));
 }
@@ -617,48 +664,85 @@ KdpDropSavedDevice(VOID)
 }
 
 static
-BOOLEAN
-KdpStartPlatformDevice(
+NTSTATUS
+KdpStartPlatformController(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock,
-    _In_ PKDNET_PLATFORM_DEVICE Platform)
+    _In_ PKDNET_PLATFORM_DEVICE Platform,
+    _In_ BOOLEAN Usb)
 {
     PUCHAR Registers;
+    NTSTATUS Status;
 
     RtlZeroMemory(&KdNicDevice, sizeof(KdNicDevice));
     KdNicDevice.Bus = MAXULONG;
     KdNicDevice.Slot = MAXULONG;
     KdNicDevice.VendorID = PCI_INVALID_VENDORID;
     KdNicDevice.DeviceID = 0xFFFF;
-    KdNicDevice.BaseClass = PCI_CLASS_NETWORK_CTLR;
+    if (Usb)
+    {
+        KdNicDevice.BaseClass = PCI_CLASS_SERIAL_BUS_CTLR;
+        KdNicDevice.SubClass = PCI_SUBCLASS_SB_USB;
+        KdNicDevice.ProgIf = KDNET_PCI_PROGIF_XHCI;
+    }
+    else
+    {
+        KdNicDevice.BaseClass = PCI_CLASS_NETWORK_CTLR;
+    }
     KdNicDevice.NameSpace = Platform->NameSpace;
     KdNicDevice.PortType = Platform->PortType;
     KdNicDevice.PortSubtype = Platform->PortSubtype;
     KdNicDevice.OemData = Platform->OemData;
     KdNicDevice.OemDataLength = Platform->OemDataLength;
-    if (!NT_SUCCESS(KdpPrepareDevice(LoaderBlock, Platform->ModuleName)))
-        return FALSE;
+    Status = KdpPrepareDevice(LoaderBlock, Platform->ModuleName);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     Registers = MmMapIoSpace(Platform->Base, Platform->Length, MmNonCached);
     if (!Registers)
     {
         KdpReleaseDevice(&KdNicDevice);
-        return FALSE;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     KdNicDevice.BaseAddress[0].Type = CmResourceTypeMemory;
     KdNicDevice.BaseAddress[0].Valid = TRUE;
     KdNicDevice.BaseAddress[0].TranslatedAddress = Registers;
     KdNicDevice.BaseAddress[0].Length = Platform->Length;
-    if (!NT_SUCCESS(KdpStartController()))
+    return KdpStartController();
+}
+
+static
+VOID
+KdpSavePlatformDevice(
+    _In_ PKDNET_PLATFORM_DEVICE Platform)
+{
+    KdpSaveDevice();
+    RtlCopyMemory(KdpSavedPath, Platform->Path, sizeof(KdpSavedPath));
+    KdpSavedBase = Platform->Base;
+}
+
+static
+BOOLEAN
+KdpUsePlatformDevice(
+    _In_ PKDNET_PLATFORM_DEVICE Platform)
+{
+    KdpDropSavedDevice();
+    RtlCopyMemory(KdpNicPath, Platform->Path, sizeof(KdpNicPath));
+    KdpNicBase = Platform->Base;
+    return TRUE;
+}
+
+static
+BOOLEAN
+KdpStartPlatformDevice(
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock,
+    _In_ PKDNET_PLATFORM_DEVICE Platform)
+{
+    if (!NT_SUCCESS(KdpStartPlatformController(LoaderBlock, Platform, FALSE)))
         return FALSE;
 
     if (KdNicLinkState)
-    {
-        KdpDropSavedDevice();
-        RtlCopyMemory(KdpNicPath, Platform->Path, sizeof(KdpNicPath));
-        KdpNicBase = Platform->Base;
-        return TRUE;
-    }
+        return KdpUsePlatformDevice(Platform);
 
     if (KdpSavedValid)
     {
@@ -666,9 +750,41 @@ KdpStartPlatformDevice(
         return FALSE;
     }
 
-    KdpSaveDevice();
-    RtlCopyMemory(KdpSavedPath, Platform->Path, sizeof(KdpSavedPath));
-    KdpSavedBase = Platform->Base;
+    KdpSavePlatformDevice(Platform);
+    return FALSE;
+}
+
+static
+BOOLEAN
+KdpStartPlatformUsbDevice(
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock,
+    _In_ PKDNET_PLATFORM_DEVICE Platform)
+{
+    if (!KdpFindExtension(LoaderBlock, Platform->ModuleName))
+        return FALSE;
+
+    if (!NT_SUCCESS(KdpStartPlatformController(LoaderBlock, Platform, TRUE)))
+        return FALSE;
+
+    if (KdNicLinkState && KdpIsPhone())
+        return KdpUsePlatformDevice(Platform);
+
+    if (!KdpSavedValid)
+    {
+        KdpSavedLink = KdNicLinkState != 0;
+        KdpSavePlatformDevice(Platform);
+    }
+    else if (KdNicLinkState && !KdpSavedLink)
+    {
+        KdpDropSavedDevice();
+        KdpSavedLink = TRUE;
+        KdpSavePlatformDevice(Platform);
+    }
+    else
+    {
+        KdpStopDevice();
+    }
+
     return FALSE;
 }
 
@@ -705,8 +821,7 @@ KdpReserveDevice(VOID)
     ULONG Value, i;
     PKD_USB_SHARE Share = KdNicDevice.OemData;
 
-    if (KdNicDevice.NameSpace == KdNameSpacePCI && Share && KdNicDevice.OemDataLength == sizeof(*Share) &&
-        Share->Signature == KD_USB_SHARE_SIGNATURE)
+    if (Share && KdNicDevice.OemDataLength == sizeof(*Share) && Share->Signature == KD_USB_SHARE_SIGNATURE)
     {
         KdpPublishUsbShare(Share);
         return;
@@ -860,6 +975,13 @@ KdNicInitialize(
 
     if (KdpScanPci(LoaderBlock, TRUE, &Status))
         return STATUS_SUCCESS;
+
+    if (!KdNetOptions.HaveLocation && KdPlatformEnumerateUsbControllers(LoaderBlock, KdpStartPlatformUsbDevice))
+    {
+        KdpNicStarted = TRUE;
+        KdpReserveDevice();
+        return STATUS_SUCCESS;
+    }
 
     if (KdpSavedValid && KdpSavedLink)
     {

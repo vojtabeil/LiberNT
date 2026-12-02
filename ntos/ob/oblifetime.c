@@ -6,7 +6,7 @@
  */
 
 #include <ntoskrnl.h>
-#include <reactos/unaligned.h>
+#include <libernt/unaligned.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -16,20 +16,24 @@
 
 extern ULONG NtGlobalFlag;
 
-POBJECT_TYPE ObpTypeObjectType = NULL;
-KEVENT ObpDefaultObject;
-KGUARDED_MUTEX ObpDeviceMapLock;
-
-GENERAL_LOOKASIDE ObpNameBufferLookasideList, ObpCreateInfoLookasideList;
-
-WORK_QUEUE_ITEM ObpReaperWorkItem;
-volatile PVOID ObpReaperList;
-
-ULONG ObpObjectsCreated, ObpObjectsWithName, ObpObjectsWithPoolQuota;
-ULONG ObpObjectsWithHandleDB, ObpObjectsWithCreatorInfo;
 POBJECT_TYPE ObTypeIndexTable[256];
+POBJECT_TYPE ObpTypeObjectType;
 UCHAR ObHeaderCookie;
 UCHAR ObpInfoMaskToOffset[256];
+KEVENT ObpDefaultObject;
+
+GENERAL_LOOKASIDE ObpCreateInfoLookasideList;
+GENERAL_LOOKASIDE ObpNameBufferLookasideList;
+KGUARDED_MUTEX ObpDeviceMapLock;
+
+volatile PVOID ObpReaperList;
+WORK_QUEUE_ITEM ObpReaperWorkItem;
+
+ULONG ObpObjectsCreated;
+ULONG ObpObjectsWithName;
+ULONG ObpObjectsWithPoolQuota;
+ULONG ObpObjectsWithHandleDB;
+ULONG ObpObjectsWithCreatorInfo;
 
 /* The reaper takes the whole list at once and leaves this behind, so a pusher
  * can tell a draining reaper from an empty list. */
@@ -840,273 +844,248 @@ ObpInitializeObjectTypeSecurity(
 }
 
 
-NTSTATUS
-NTAPI
-ObCreateObjectTypeEx(IN PUNICODE_STRING TypeName,
-                     IN POBJECT_TYPE_INITIALIZER ObjectTypeInitializer,
-                     IN PSECURITY_DESCRIPTOR SecurityDescriptor OPTIONAL,
-                     IN LONG_PTR WaitObjectInfo OPTIONAL,
-                     OUT POBJECT_TYPE *ObjectType)
+static
+BOOLEAN
+ObpIsValidTypeInitializer(
+    _In_ PCUNICODE_STRING TypeName,
+    _In_ POBJECT_TYPE_INITIALIZER Initializer,
+    _In_ LONG_PTR WaitObjectInfo)
 {
-    POBJECT_HEADER Header;
-    POBJECT_TYPE LocalObjectType;
-    ULONG HeaderSize;
-    NTSTATUS Status;
-    OBP_LOOKUP_CONTEXT Context;
-    PWCHAR p;
-    ULONG i;
-    UNICODE_STRING ObjectName;
-    ANSI_STRING AnsiName;
+    BOOLEAN NonPaged;
+
+    if (TypeName == NULL || TypeName->Length == 0 || (TypeName->Length & (sizeof(WCHAR) - 1)) != 0)
+        return FALSE;
+
+    if (Initializer == NULL || Initializer->Length < sizeof(*Initializer))
+        return FALSE;
+
+    if ((Initializer->ObjectTypeFlags & 0xFC00) != 0 ||
+        (Initializer->InvalidAttributes & ~OBJ_VALID_KERNEL_ATTRIBUTES) != 0)
+    {
+        return FALSE;
+    }
+
+    if (Initializer->MaintainHandleCount && Initializer->OpenProcedure == NULL && Initializer->CloseProcedure == NULL)
+        return FALSE;
+
+    NonPaged = (BOOLEAN)(Initializer->PoolType == NonPagedPool || Initializer->PoolType == NonPagedPoolNx);
+    return (BOOLEAN)(Initializer->UseDefaultObject || NonPaged || (WaitObjectInfo & 1) != 0);
+}
+
+static
+BOOLEAN
+ObpTypeNameHasSeparator(
+    _In_ PCUNICODE_STRING TypeName)
+{
+    USHORT Index;
+
+    for (Index = 0; Index < TypeName->Length / sizeof(WCHAR); Index++)
+    {
+        if (TypeName->Buffer[Index] == OBJ_NAME_PATH_SEPARATOR)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static
+ULONG
+ObpTypeKeyFromName(
+    _In_ PCUNICODE_STRING TypeName)
+{
+    CHAR Key[sizeof(ULONG)];
+    ULONG Index, Count = TypeName->Length / sizeof(WCHAR);
+    WCHAR Char;
+
+    for (Index = 0; Index < sizeof(Key); Index++)
+    {
+        Char = (Index < Count) ? TypeName->Buffer[Index] : L' ';
+        Key[Index] = (Char < 0x80) ? (CHAR)Char : '?';
+    }
+
+    return ReadUnalignedU32((const unsigned long *)Key);
+}
+
+static
+VOID
+ObpCompleteTypeInfo(
+    _Inout_ POBJECT_TYPE Type,
+    _In_ POBJECT_TYPE_INITIALIZER Initializer,
+    _In_ LONG_PTR WaitObjectInfo)
+{
+    PUCHAR Tail = (PUCHAR)Initializer + sizeof(*Initializer);
+    ULONG HeaderCharge;
+
+    Type->TypeInfo = *Initializer;
+
+    if (NtGlobalFlag & FLG_MAINTAIN_OBJECT_TYPELIST)
+        Type->TypeInfo.MaintainTypeList = TRUE;
+
+    HeaderCharge = sizeof(OBJECT_HEADER) + sizeof(OBJECT_HEADER_NAME_INFO);
+    if (Initializer->MaintainHandleCount)
+        HeaderCharge += sizeof(OBJECT_HEADER_HANDLE_INFO);
+
+    if ((Initializer->PoolType & OBP_BASE_POOL_TYPE_MASK) == NonPagedPool)
+        Type->TypeInfo.DefaultNonPagedPoolCharge += HeaderCharge;
+    else
+        Type->TypeInfo.DefaultPagedPoolCharge += HeaderCharge;
+
+    if (Type->TypeInfo.SecurityProcedure == NULL)
+        Type->TypeInfo.SecurityProcedure = SeDefaultObjectMethod;
+
+    if (Type->TypeInfo.UseDefaultObject)
+    {
+        Type->TypeInfo.ValidAccessMask |= SYNCHRONIZE;
+        Type->DefaultObject = &ObpDefaultObject;
+    }
+    else
+    {
+        Type->DefaultObject = (PVOID)WaitObjectInfo;
+    }
+
+    ExInitializePushLock(&Type->TypeLock);
+    InitializeListHead(&Type->TypeList);
+    InitializeListHead(&Type->CallbackList);
+
+    Type->SeMandatoryLabelMask = 0;
+    Type->SeTrustConstraintMask = 0;
+    if (Initializer->Length >= sizeof(*Initializer) + 2 * sizeof(ULONG))
+    {
+        Type->SeMandatoryLabelMask = ReadUnalignedU32((const unsigned long *)Tail);
+        Type->SeTrustConstraintMask = ReadUnalignedU32((const unsigned long *)(Tail + sizeof(ULONG)));
+    }
+}
+
+static
+VOID
+ObpPublishObjectType(
+    _In_ POBJECT_TYPE Type,
+    _In_ POBJECT_HEADER Header)
+{
     POBJECT_HEADER_CREATOR_INFO CreatorInfo;
 
-    /* Verify parameters */
-    if (!(TypeName) ||
-        !(TypeName->Length) ||
-        (TypeName->Length % sizeof(WCHAR)) ||
-        !(ObjectTypeInitializer) ||
-        (ObjectTypeInitializer->Length < sizeof(*ObjectTypeInitializer)) ||
-        (ObjectTypeInitializer->ObjectTypeFlags & 0xFC00) ||
-        (ObjectTypeInitializer->InvalidAttributes & ~OBJ_VALID_KERNEL_ATTRIBUTES) ||
-        (ObjectTypeInitializer->MaintainHandleCount &&
-         (!(ObjectTypeInitializer->OpenProcedure) &&
-          !ObjectTypeInitializer->CloseProcedure)) ||
-        ((!ObjectTypeInitializer->UseDefaultObject) &&
-         ((ObjectTypeInitializer->PoolType != NonPagedPool) &&
-          (ObjectTypeInitializer->PoolType != NonPagedPoolNx)) &&
-         !(WaitObjectInfo & 1)))
+    ObpEnterObjectTypeMutex(ObpTypeObjectType);
+
+    /* The type's own handle must not insert it into the type list a second time */
+    CreatorInfo = OBJECT_HEADER_TO_CREATOR_INFO(Header);
+    if (CreatorInfo != NULL)
     {
-        /* Fail */
+        InsertTailList(&ObpTypeObjectType->TypeList, &CreatorInfo->TypeList);
+        Header->Flags &= ~OB_FLAG_CREATE_INFO;
+    }
+
+    ASSERT(ObpTypeObjectType->TotalNumberOfObjects < RTL_NUMBER_OF(ObTypeIndexTable));
+    Type->Index = (UCHAR)ObpTypeObjectType->TotalNumberOfObjects;
+    ASSERT(Type->Index != 0);
+    ASSERT(ObTypeIndexTable[Type->Index] == NULL);
+    ObTypeIndexTable[Type->Index] = Type;
+
+    if (Type == ObpTypeObjectType)
+        ObpEncodeObjectTypeIndex(Header, ObpTypeObjectType);
+
+    ObpLeaveObjectTypeMutex(ObpTypeObjectType);
+}
+
+NTSTATUS
+NTAPI
+ObCreateObjectTypeEx(
+    _In_ PUNICODE_STRING TypeName,
+    _In_ POBJECT_TYPE_INITIALIZER ObjectTypeInitializer,
+    _In_opt_ PSECURITY_DESCRIPTOR SecurityDescriptor,
+    _In_opt_ LONG_PTR WaitObjectInfo,
+    _Out_ POBJECT_TYPE *ObjectType)
+{
+    OBP_LOOKUP_CONTEXT Context;
+    UNICODE_STRING Name;
+    POBJECT_HEADER Header;
+    POBJECT_TYPE Type;
+    NTSTATUS Status;
+
+    if (!ObpIsValidTypeInitializer(TypeName, ObjectTypeInitializer, WaitObjectInfo))
         return STATUS_INVALID_PARAMETER;
-    }
 
-    /* Make sure the name doesn't have a separator */
-    p = TypeName->Buffer;
-    i = TypeName->Length / sizeof(WCHAR);
-    while (i--)
-    {
-        /* Check for one and fail */
-        if (*p++ == OBJ_NAME_PATH_SEPARATOR) return STATUS_OBJECT_NAME_INVALID;
-    }
+    if (ObpTypeNameHasSeparator(TypeName))
+        return STATUS_OBJECT_NAME_INVALID;
 
-    /* Setup a lookup context */
     ObpInitializeLookupContext(&Context);
 
-    /* Check if we've already created the directory of types */
-    if (ObpTypeDirectoryObject)
+    if (ObpTypeDirectoryObject != NULL)
     {
-        /* Lock the lookup context */
         ObpAcquireLookupContextLock(&Context, ObpTypeDirectoryObject);
-
-        /* Do the lookup */
-        if (ObpLookupEntryDirectory(ObpTypeDirectoryObject,
-                                    TypeName,
-                                    OBJ_CASE_INSENSITIVE,
-                                    FALSE,
-                                    &Context))
+        if (ObpLookupEntryDirectory(ObpTypeDirectoryObject, TypeName, OBJ_CASE_INSENSITIVE, FALSE, &Context))
         {
-            /* We have already created it, so fail */
             ObpReleaseLookupContext(&Context);
             return STATUS_OBJECT_NAME_COLLISION;
         }
     }
 
-    /* Now make a copy of the object name */
-    ObjectName.Buffer = ExAllocatePoolWithTag(PagedPool,
-                                              TypeName->MaximumLength,
-                                              OB_NAME_TAG);
-    if (!ObjectName.Buffer)
+    Name.Length = 0;
+    Name.MaximumLength = TypeName->Length + sizeof(UNICODE_NULL);
+    Name.Buffer = ExAllocatePoolWithTag(PagedPool, Name.MaximumLength, OB_NAME_TAG);
+    if (Name.Buffer == NULL)
     {
-        /* Out of memory, fail */
         ObpReleaseLookupContext(&Context);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Set the length and copy the name */
-    ObjectName.MaximumLength = TypeName->MaximumLength;
-    RtlCopyUnicodeString(&ObjectName, TypeName);
+    RtlCopyUnicodeString(&Name, TypeName);
 
-    /* Allocate the Object */
-    Status = ObpAllocateObject(NULL,
-                               &ObjectName,
-                               ObpTypeObjectType,
-                               sizeof(OBJECT_TYPE),
-                               KernelMode,
-                               &Header);
+    Status = ObpAllocateObject(NULL, &Name, ObpTypeObjectType, sizeof(OBJECT_TYPE), KernelMode, &Header);
     if (!NT_SUCCESS(Status))
     {
-        /* Free the name and fail */
         ObpReleaseLookupContext(&Context);
-        ExFreePool(ObjectName.Buffer);
+        ExFreePoolWithTag(Name.Buffer, OB_NAME_TAG);
         return Status;
     }
 
-    /* Setup the flags and name */
-    LocalObjectType = (POBJECT_TYPE)&Header->Body;
-    LocalObjectType->Name = ObjectName;
+    Type = (POBJECT_TYPE)&Header->Body;
+    Type->Name = Name;
+    Type->TotalNumberOfObjects = 0;
+    Type->TotalNumberOfHandles = 0;
+    Type->HighWaterNumberOfObjects = 0;
+    Type->HighWaterNumberOfHandles = 0;
     Header->Flags |= OB_FLAG_KERNEL_MODE | OB_FLAG_PERMANENT;
 
-    /* Clear accounting data */
-    LocalObjectType->TotalNumberOfObjects =
-    LocalObjectType->TotalNumberOfHandles =
-    LocalObjectType->HighWaterNumberOfObjects =
-    LocalObjectType->HighWaterNumberOfHandles = 0;
-
-    /* Check if this is the first Object Type */
-    if (!ObpTypeObjectType)
+    if (ObpTypeObjectType == NULL)
     {
-        /* It is, so set this as the type object */
-        ObpTypeObjectType = LocalObjectType;
-
-        /* Set the hard-coded key and object count */
-        LocalObjectType->TotalNumberOfObjects = 1;
-        LocalObjectType->Key = TAG_OBJECT_TYPE;
+        ObpTypeObjectType = Type;
+        Type->TotalNumberOfObjects = 1;
+        Type->Key = TAG_OBJECT_TYPE;
     }
     else
     {
-        /* Convert the tag to ASCII */
-        Status = RtlUnicodeStringToAnsiString(&AnsiName, TypeName, TRUE);
-        if (NT_SUCCESS(Status))
-        {
-            /* For every missing character, use a space */
-            for (i = 3; i >= AnsiName.Length; i--) AnsiName.Buffer[i] = ' ';
-
-            /* Set the key and free the converted name */
-            LocalObjectType->Key = *(PULONG)AnsiName.Buffer;
-            RtlFreeAnsiString(&AnsiName);
-        }
-        else
-        {
-            /* Just copy the characters */
-            LocalObjectType->Key = *(PULONG)TypeName->Buffer;
-        }
+        Type->Key = ObpTypeKeyFromName(TypeName);
     }
 
-    /* Set up the type information */
-    LocalObjectType->TypeInfo = *ObjectTypeInitializer;
-    LocalObjectType->TypeInfo.PoolType = ObjectTypeInitializer->PoolType;
+    ObpCompleteTypeInfo(Type, ObjectTypeInitializer, WaitObjectInfo);
 
-    /* Check if we have to maintain a type list */
-    if (NtGlobalFlag & FLG_MAINTAIN_OBJECT_TYPELIST)
-    {
-        /* Enable support */
-        LocalObjectType->TypeInfo.MaintainTypeList = TRUE;
-    }
-
-    /* Calculate how much space our header'll take up */
-    HeaderSize = sizeof(OBJECT_HEADER) +
-                 sizeof(OBJECT_HEADER_NAME_INFO) +
-                 (ObjectTypeInitializer->MaintainHandleCount ?
-                  sizeof(OBJECT_HEADER_HANDLE_INFO) : 0);
-
-    /* Check the pool type */
-    if ((ObjectTypeInitializer->PoolType & OBP_BASE_POOL_TYPE_MASK) == NonPagedPool)
-    {
-        /* Update the NonPaged Pool charge */
-        LocalObjectType->TypeInfo.DefaultNonPagedPoolCharge += HeaderSize;
-    }
-    else
-    {
-        /* Update the Paged Pool charge */
-        LocalObjectType->TypeInfo.DefaultPagedPoolCharge += HeaderSize;
-    }
-
-    /* All objects types need a security procedure */
-    if (!ObjectTypeInitializer->SecurityProcedure)
-    {
-        LocalObjectType->TypeInfo.SecurityProcedure = SeDefaultObjectMethod;
-    }
-
-    /* Select the Wait Object */
-    if (LocalObjectType->TypeInfo.UseDefaultObject)
-    {
-        /* Add the SYNCHRONIZE access mask since it's waitable */
-        LocalObjectType->TypeInfo.ValidAccessMask |= SYNCHRONIZE;
-
-        /* Use the "Default Object", a simple event */
-        LocalObjectType->DefaultObject = &ObpDefaultObject;
-    }
-    else
-    {
-        /* Use the caller-supplied wait object encoding, if present */
-        LocalObjectType->DefaultObject = (PVOID)WaitObjectInfo;
-    }
-
-    /* Initialize Object Type components */
-    ExInitializePushLock(&LocalObjectType->TypeLock);
-    InitializeListHead(&LocalObjectType->TypeList);
-    InitializeListHead(&LocalObjectType->CallbackList);
-    LocalObjectType->SeMandatoryLabelMask = 0;
-    LocalObjectType->SeTrustConstraintMask = 0;
-    if (ObjectTypeInitializer->Length >= sizeof(*ObjectTypeInitializer) + (2 * sizeof(ULONG)))
-    {
-        LocalObjectType->SeMandatoryLabelMask = ReadUnalignedU32((const unsigned long*)((PUCHAR)ObjectTypeInitializer + sizeof(*ObjectTypeInitializer)));
-        LocalObjectType->SeTrustConstraintMask = ReadUnalignedU32((const unsigned long*)((PUCHAR)ObjectTypeInitializer + sizeof(*ObjectTypeInitializer) + sizeof(ULONG)));
-    }
-
-    /* Initialize the type object's security descriptor when policy enables it */
     if (ObpObjectSecurityMode)
     {
-        Status = ObpInitializeObjectTypeSecurity(LocalObjectType, SecurityDescriptor);
+        Status = ObpInitializeObjectTypeSecurity(Type, SecurityDescriptor);
         if (!NT_SUCCESS(Status))
         {
             ObpReleaseLookupContext(&Context);
-            ObDereferenceObject(LocalObjectType);
+            ObDereferenceObject(Type);
             return Status;
         }
     }
 
-    /* Lock the object type */
-    ObpEnterObjectTypeMutex(ObpTypeObjectType);
+    ObpPublishObjectType(Type, Header);
 
-    /* Get creator info and insert it into the type list */
-    CreatorInfo = OBJECT_HEADER_TO_CREATOR_INFO(Header);
-    if (CreatorInfo)
+    if (ObpTypeDirectoryObject != NULL)
     {
-        InsertTailList(&ObpTypeObjectType->TypeList,
-                       &CreatorInfo->TypeList);
-
-        /* CORE-8423: Avoid inserting this a second time if someone creates a
-         * handle to the object type (bug in Windows 2003) */
-        Header->Flags &= ~OB_FLAG_CREATE_INFO;
-    }
-
-    /* Set the index and the entry into the object type array */
-    ASSERT(ObpTypeObjectType->TotalNumberOfObjects < RTL_NUMBER_OF(ObTypeIndexTable));
-    LocalObjectType->Index = (UCHAR)ObpTypeObjectType->TotalNumberOfObjects;
-
-    ASSERT(LocalObjectType->Index != 0);
-
-    /* Publish this type at its native one-based index */
-    ObTypeIndexTable[LocalObjectType->Index] = LocalObjectType;
-
-    /* The first type header could only be encoded after index publication */
-    if (LocalObjectType == ObpTypeObjectType) ObpEncodeObjectTypeIndex(Header, ObpTypeObjectType);
-
-    /* Release the object type */
-    ObpLeaveObjectTypeMutex(ObpTypeObjectType);
-
-    /* Check if we're actually creating the directory object itself */
-    if (!(ObpTypeDirectoryObject) ||
-        (ObpInsertEntryDirectory(ObpTypeDirectoryObject, &Context, Header)))
-    {
-        /* Check if the type directory exists */
-        if (ObpTypeDirectoryObject)
+        if (!ObpInsertEntryDirectory(ObpTypeDirectoryObject, &Context, Header))
         {
-            /* Reference it */
-            ObReferenceObject(ObpTypeDirectoryObject);
+            ObpReleaseLookupContext(&Context);
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        /* Cleanup the lookup context */
-        ObpReleaseLookupContext(&Context);
-
-        /* Return the object type and success */
-        *ObjectType = LocalObjectType;
-        return STATUS_SUCCESS;
+        ObReferenceObject(ObpTypeDirectoryObject);
     }
 
-    /* If we got here, then we failed */
     ObpReleaseLookupContext(&Context);
-    return STATUS_INSUFFICIENT_RESOURCES;
+    *ObjectType = Type;
+    return STATUS_SUCCESS;
 }
 
 /* QUERYING *******************************************************************/
@@ -1162,6 +1141,11 @@ ObpQueryNameInfoSize(
     return Bytes + sizeof(OBJECT_NAME_INFORMATION) + sizeof(UNICODE_NULL);
 }
 
+/* Windows 11 x64 returns the type index at offset 0x5A, right after MaintainHandleCount (measured) */
+C_ASSERT(FIELD_OFFSET(OBJECT_TYPE_INFORMATION, TypeIndex) ==
+         FIELD_OFFSET(OBJECT_TYPE_INFORMATION, MaintainHandleCount) + sizeof(BOOLEAN));
+C_ASSERT(FIELD_OFFSET(OBJECT_TYPE_INFORMATION, TypeIndex) == sizeof(UNICODE_STRING) + 0x4A);
+
 NTSTATUS
 NTAPI
 ObQueryTypeInfo(
@@ -1203,6 +1187,7 @@ ObQueryTypeInfo(
     ObjectTypeInfo->SecurityRequired = ObjectType->TypeInfo.SecurityRequired;
     ObjectTypeInfo->MaintainHandleCount =
         ObjectType->TypeInfo.MaintainHandleCount;
+    ObjectTypeInfo->TypeIndex = ObjectType->Index;
     ObjectTypeInfo->PoolType = ObjectType->TypeInfo.PoolType;
     ObjectTypeInfo->DefaultPagedPoolCharge =
         ObjectType->TypeInfo.DefaultPagedPoolCharge;

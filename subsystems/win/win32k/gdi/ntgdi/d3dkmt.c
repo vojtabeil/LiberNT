@@ -7,11 +7,12 @@
 
 #include <win32k.h>
 #include "drivers/wddm/wddm_bridge.h"
-#include <reactos/rddm/rxgkinterface.h>
-#include <reactos/rddm/rxgkioctl.h>
-#include <reactos/rddm/rxgkntgdi.h>
+#include <libernt/rddm/rxgkinterface.h>
+#include <libernt/rddm/rxgkioctl.h>
+#include <libernt/rddm/rxgkntgdi.h>
 #include <debug.h>
 
+#define IOCTL_RXGK_OPENADAPTERFROMGDIDISPLAYNAME CTL_CODE(DXGKRNL_DEVICE_TYPE, 0x111, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RXGK_OPENADAPTERFROMDEVICENAME CTL_CODE(DXGKRNL_DEVICE_TYPE, 0x112, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RXGK_CLOSEADAPTER CTL_CODE(DXGKRNL_DEVICE_TYPE, 0x103, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_D3DKMT_CHECKOCCLUSION CTL_CODE(DXGKRNL_DEVICE_TYPE, 0x169, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -133,14 +134,6 @@ C_ASSERT(FIELD_OFFSET(RXGK_RESOLVESHAREDRESOURCENTHANDLE_PACKET, GlobalShareHand
         return DxgAdapterCallbacks.CallbackField(HandleArgument);         \
     } while (0)
 
-#define D3DKMT_REQUIRE_HANDLE(Handle)                                    \
-    do                                                                   \
-    {                                                                    \
-        NTSTATUS Status = D3dkmtValidateHandle(Handle);                  \
-        if (!NT_SUCCESS(Status))                                         \
-            return Status;                                               \
-    } while (0)
-
 #define D3DKMT_PRESENT_MAX_SUBRECTS 64U
 #define TAG_D3DKMT_PRESENT_SUBRECTS 'rPmD'
 #define TAG_D3DKMT_CAPTURE 'aCmD'
@@ -162,6 +155,41 @@ D3dkmtCloseCapturedAdapter(
         return;
     CloseAdapter.hAdapter = AdapterHandle;
     (VOID)WddmBridgeSendIoctl(IOCTL_RXGK_CLOSEADAPTER, &CloseAdapter, sizeof(CloseAdapter), NULL, 0);
+}
+
+/* The adapter and source a display device scans out, named by its device object */
+static NTSTATUS
+D3dkmtOpenAdapterByDisplayDevice(
+    _In_ PCWSTR DeviceName,
+    _Out_ D3DKMT_HANDLE *AdapterHandle,
+    _Out_ LUID *AdapterLuid,
+    _Out_ D3DDDI_VIDEO_PRESENT_SOURCE_ID *VidPnSourceId)
+{
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME OpenByDisplay;
+    ULONG_PTR Information = 0;
+    NTSTATUS Status;
+
+    *AdapterHandle = 0;
+    RtlZeroMemory(AdapterLuid, sizeof(*AdapterLuid));
+    *VidPnSourceId = D3DDDI_ID_UNINITIALIZED;
+    RtlZeroMemory(&OpenByDisplay, sizeof(OpenByDisplay));
+    Status = RtlStringCchCopyW(OpenByDisplay.DeviceName, RTL_NUMBER_OF(OpenByDisplay.DeviceName), DeviceName);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = WddmBridgeSendIoctlWithInformation(IOCTL_RXGK_OPENADAPTERFROMGDIDISPLAYNAME, &OpenByDisplay,
+                                                sizeof(OpenByDisplay), &OpenByDisplay, sizeof(OpenByDisplay),
+                                                &Information);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Information != sizeof(OpenByDisplay) || OpenByDisplay.hAdapter == 0)
+    {
+        D3dkmtCloseCapturedAdapter(OpenByDisplay.hAdapter);
+        return Information != sizeof(OpenByDisplay) ? STATUS_INFO_LENGTH_MISMATCH : STATUS_INVALID_HANDLE;
+    }
+    *AdapterHandle = OpenByDisplay.hAdapter;
+    *AdapterLuid = OpenByDisplay.AdapterLuid;
+    *VidPnSourceId = OpenByDisplay.VidPnSourceId;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -196,6 +224,32 @@ D3dkmtOpenAdapterByCapturedNtDeviceName(
     }
     *AdapterHandle = OpenByName.hAdapter;
     *AdapterLuid = OpenByName.AdapterLuid;
+    return STATUS_SUCCESS;
+}
+
+/* The adapter and source a display device scans out; a device that is not a video present source of an adapter
+ * scans out the adapter's first source */
+NTSTATUS
+D3dkmtQueryDisplayDeviceSource(
+    _In_ PCWSTR DeviceName,
+    _Out_ LUID *AdapterLuid,
+    _Out_ ULONG *VidPnSourceId)
+{
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID Source;
+    D3DKMT_HANDLE Adapter;
+    NTSTATUS Status;
+
+    Status = D3dkmtOpenAdapterByDisplayDevice(DeviceName, &Adapter, AdapterLuid, &Source);
+    if (!NT_SUCCESS(Status))
+    {
+        Status = D3dkmtOpenAdapterByCapturedNtDeviceName(DeviceName, &Adapter, AdapterLuid);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Source = 0;
+    }
+    ASSERT(Adapter != 0);
+    D3dkmtCloseCapturedAdapter(Adapter);
+    *VidPnSourceId = Source;
     return STATUS_SUCCESS;
 }
 
@@ -417,6 +471,7 @@ D3dkmtCallCaptured(
 {
     UCHAR StackBuffer[2 * 512];
     PUCHAR Captured = StackBuffer;
+    WDDM_BRIDGE_TRUSTED_BUFFER Trusted;
     NTSTATUS Status;
 
     if (ExGetPreviousMode() == KernelMode)
@@ -430,11 +485,22 @@ D3dkmtCallCaptured(
     if (Argument == NULL || !NT_SUCCESS(D3dkmtCaptureUserStructure(Argument, Size, Captured)))
     {
         RtlZeroMemory(Captured, Size);
-        Status = ZeroOnBadArgument ? Callback(Captured) : STATUS_INVALID_PARAMETER;
+        if (ZeroOnBadArgument)
+        {
+            WddmBridgeTrustKernelBuffer(&Trusted, Captured, Size);
+            Status = Callback(Captured);
+            WddmBridgeDistrustKernelBuffer(&Trusted);
+        }
+        else
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
         goto Done;
     }
     RtlCopyMemory(Captured + Size, Captured, Size);
+    WddmBridgeTrustKernelBuffer(&Trusted, Captured, Size);
     Status = Callback(Captured);
+    WddmBridgeDistrustKernelBuffer(&Trusted);
     if (RtlCompareMemory(Captured, Captured + Size, Size) != Size)
     {
         _SEH2_TRY
@@ -462,13 +528,6 @@ D3dkmtValidateWddmHandleThunk(
         return STATUS_INVALID_PARAMETER;
 
     return WddmBridgeRequireReady();
-}
-
-static NTSTATUS
-D3dkmtValidateHandle(
-    _In_ D3DKMT_HANDLE Handle)
-{
-    return (Handle != 0) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 
 static NTSTATUS
@@ -558,104 +617,84 @@ NtGdiDdDDISetProcessSchedulingPriorityClass(_In_ HANDLE unnamedParam1,
     return D3DKMTSetProcessSchedulingPriorityClass(unnamedParam1, unnamedParam2);
 }
 
+static KSPIN_LOCK D3dkmtSharedPrimaryLocksLock;
+
+static BOOLEAN
+D3dkmtFindSharedPrimaryLock(
+    _In_ PPROCESSINFO Process,
+    _In_ LUID AdapterLuid,
+    _In_ UINT VidPnSourceId,
+    _In_ BOOLEAN Record)
+{
+    BOOLEAN Found = FALSE;
+    KIRQL OldIrql;
+    UINT Index;
+
+    KeAcquireSpinLock(&D3dkmtSharedPrimaryLocksLock, &OldIrql);
+    ASSERT(Process->cSharedPrimaryLocks <= RTL_NUMBER_OF(Process->SharedPrimaryLocks));
+    for (Index = 0; Index < Process->cSharedPrimaryLocks && !Found; ++Index)
+    {
+        Found = Process->SharedPrimaryLocks[Index].AdapterLuid.LowPart == AdapterLuid.LowPart &&
+                Process->SharedPrimaryLocks[Index].AdapterLuid.HighPart == AdapterLuid.HighPart &&
+                Process->SharedPrimaryLocks[Index].VidPnSourceId == VidPnSourceId;
+    }
+    if (!Found && Record && Process->cSharedPrimaryLocks < RTL_NUMBER_OF(Process->SharedPrimaryLocks))
+    {
+        Process->SharedPrimaryLocks[Process->cSharedPrimaryLocks].AdapterLuid = AdapterLuid;
+        Process->SharedPrimaryLocks[Process->cSharedPrimaryLocks].VidPnSourceId = VidPnSourceId;
+        Process->cSharedPrimaryLocks++;
+        Found = TRUE;
+    }
+    /* FIXME: past 8 sources a process keeps no record, so the unlocks Windows 11 would accept are refused */
+    KeReleaseSpinLock(&D3dkmtSharedPrimaryLocksLock, OldIrql);
+    return Found;
+}
+
 NTSTATUS
 APIENTRY
 NtGdiDdDDISharedPrimaryLockNotification(_In_ const D3DKMT_SHAREDPRIMARYLOCKNOTIFICATION* unnamedParam1)
 {
     D3DKMT_SHAREDPRIMARYLOCKNOTIFICATION Captured;
+    PPROCESSINFO Process;
+    NTSTATUS Status;
 
     RETURN_STATUS_IF_NULL(unnamedParam1);
     /* Windows 11 accepts the notification for any adapter LUID, source and rectangle. */
-    return D3dkmtCaptureUserStructure((PVOID)unnamedParam1, sizeof(Captured), &Captured);
+    Status = D3dkmtCaptureUserStructure((PVOID)unnamedParam1, sizeof(Captured), &Captured);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Process = PsGetCurrentProcessWin32Process();
+    if (Process != NULL)
+        D3dkmtFindSharedPrimaryLock(Process, Captured.AdapterLuid, Captured.VidPnSourceId, TRUE);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
 APIENTRY
 NtGdiDdDDISharedPrimaryUnLockNotification(_In_ const D3DKMT_SHAREDPRIMARYUNLOCKNOTIFICATION* unnamedParam1)
 {
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    return D3DKMTSharedPrimaryUnLockNotification(unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDIOpenAdapterFromGdiDisplayName(_Inout_ D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME* unnamedParam1)
-{
-    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME Captured;
-    WCHAR NtDeviceName[CCHDEVICENAME / 2];
-    UNICODE_STRING DisplayName;
-    PPDEVOBJ Pdev;
-    ULONG Index;
+    D3DKMT_SHAREDPRIMARYUNLOCKNOTIFICATION Captured;
+    PPROCESSINFO Process;
     NTSTATUS Status;
 
-    if (unnamedParam1 == NULL)
-        return STATUS_UNSUCCESSFUL;
-    Status = D3dkmtValidateWddmThunk(unnamedParam1);
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    Status = D3dkmtCaptureUserStructure((PVOID)unnamedParam1, sizeof(Captured), &Captured);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    /* Once a process has notified a lock of a source, Windows 11 accepts every later unlock of that source from it */
+    Process = PsGetCurrentProcessWin32Process();
+    if (Process != NULL && D3dkmtFindSharedPrimaryLock(Process, Captured.AdapterLuid, Captured.VidPnSourceId, FALSE))
+        return STATUS_SUCCESS;
+    if (WddmHandOverIsActive())
+    {
+        BOOLEAN IsSource;
 
-    if (!NT_SUCCESS(Status))
-        return Status;
-    _SEH2_TRY
-    {
-        if (ExGetPreviousMode() != KernelMode)
-            ProbeForRead(unnamedParam1, sizeof(Captured), 1);
-        Captured = *unnamedParam1;
+        Status = WddmHandOverIsPresentSource(Captured.AdapterLuid, Captured.VidPnSourceId, &IsSource);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        return IsSource ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        _SEH2_YIELD(return _SEH2_GetExceptionCode());
-    }
-    _SEH2_END;
-    for (Index = 0; Index < RTL_NUMBER_OF(Captured.DeviceName) && Captured.DeviceName[Index] != L'\0'; ++Index)
-        NOTHING;
-    if (Index == 0)
-        return STATUS_UNSUCCESSFUL;
-    if (Index == RTL_NUMBER_OF(Captured.DeviceName))
-        return STATUS_INVALID_PARAMETER;
-    RtlInitUnicodeString(&DisplayName, Captured.DeviceName);
-    Pdev = EngpGetPDEV(&DisplayName);
-    if (Pdev == NULL)
-    {
-        /*
-         * The name is well formed; there is simply no such display.  That is a
-         * lookup that found nothing, not a malformed argument, and the two are
-         * worth telling apart: a caller enumerating displays walks names until
-         * one fails, and INVALID_PARAMETER reads as "you asked wrongly" while
-         * UNSUCCESSFUL reads as "you have run off the end".  Measured on Win11:
-         * STATUS_UNSUCCESSFUL.
-         */
-        return STATUS_UNSUCCESSFUL;
-    }
-    if (Pdev->pGraphicsDevice == NULL || Pdev->pGraphicsDevice->szNtDeviceName[0] == L'\0')
-        Status = STATUS_UNSUCCESSFUL;
-    else
-    {
-        RtlCopyMemory(NtDeviceName, Pdev->pGraphicsDevice->szNtDeviceName, sizeof(NtDeviceName));
-        NtDeviceName[RTL_NUMBER_OF(NtDeviceName) - 1] = L'\0';
-    }
-    PDEVOBJ_vRelease(Pdev);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    Status = D3dkmtOpenAdapterByCapturedNtDeviceName(
-                 NtDeviceName,
-                 &Captured.hAdapter,
-                 &Captured.AdapterLuid);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    Captured.VidPnSourceId = 0;
-    _SEH2_TRY
-    {
-        if (ExGetPreviousMode() != KernelMode)
-            ProbeForWrite(unnamedParam1, sizeof(Captured), 1);
-        *unnamedParam1 = Captured;
-    }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        Status = _SEH2_GetExceptionCode();
-    }
-    _SEH2_END;
-    if (!NT_SUCCESS(Status))
-        D3dkmtCloseCapturedAdapter(Captured.hAdapter);
-    return Status;
+    return D3DKMTSharedPrimaryUnLockNotification(unnamedParam1);
 }
 
 NTSTATUS
@@ -664,6 +703,7 @@ NtGdiDdDDIOpenAdapterFromHdc(_Inout_ D3DKMT_OPENADAPTERFROMHDC* unnamedParam1)
 {
     D3DKMT_OPENADAPTERFROMHDC Captured;
     WCHAR DeviceName[CCHDEVICENAME / 2];
+    BOOLEAN Desktop = FALSE;
     PDC Dc;
     NTSTATUS Status = D3dkmtValidateWddmThunk(unnamedParam1);
 
@@ -687,7 +727,11 @@ NtGdiDdDDIOpenAdapterFromHdc(_Inout_ D3DKMT_OPENADAPTERFROMHDC* unnamedParam1)
     Dc = DC_LockDc(Captured.hDc);
     if (Dc == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (Dc->dctype != DCTYPE_DIRECT || Dc->ppdev == NULL || (Dc->ppdev->flFlags & PDEV_DISPLAY) == 0 || Dc->ppdev->pGraphicsDevice == NULL || Dc->ppdev->pGraphicsDevice->szNtDeviceName[0] == L'\0')
+    if (Dc->dctype != DCTYPE_DIRECT || Dc->ppdev == NULL || (Dc->ppdev->flFlags & PDEV_DISPLAY) == 0)
+        Status = STATUS_INVALID_HANDLE;
+    else if (Dc->ppdev->pGraphicsDevice == NULL)
+        Desktop = TRUE;
+    else if (Dc->ppdev->pGraphicsDevice->szNtDeviceName[0] == L'\0')
         Status = STATUS_INVALID_HANDLE;
     else
     {
@@ -697,14 +741,22 @@ NtGdiDdDDIOpenAdapterFromHdc(_Inout_ D3DKMT_OPENADAPTERFROMHDC* unnamedParam1)
     DC_UnlockDc(Dc);
     if (!NT_SUCCESS(Status))
         return Status;
+    /* TODO: INFO_NEEDED: the display Windows 11 picks for a window DC on another display of the extended desktop; this uses the primary */
+    if (Desktop && !NT_SUCCESS(EngpGetPrimaryDisplayNtName(DeviceName, RTL_NUMBER_OF(DeviceName))))
+        return STATUS_INVALID_HANDLE;
 
-    Status = D3dkmtOpenAdapterByCapturedNtDeviceName(
-                 DeviceName,
-                 &Captured.hAdapter,
-                 &Captured.AdapterLuid);
+    Status = D3dkmtOpenAdapterByDisplayDevice(DeviceName, &Captured.hAdapter, &Captured.AdapterLuid,
+                                              &Captured.VidPnSourceId);
     if (!NT_SUCCESS(Status))
-        return Status;
-    Captured.VidPnSourceId = 0;
+    {
+        Status = D3dkmtOpenAdapterByCapturedNtDeviceName(
+                     DeviceName,
+                     &Captured.hAdapter,
+                     &Captured.AdapterLuid);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Captured.VidPnSourceId = 0;
+    }
     _SEH2_TRY
     {
         if (ExGetPreviousMode() != KernelMode)
@@ -721,6 +773,76 @@ NtGdiDdDDIOpenAdapterFromHdc(_Inout_ D3DKMT_OPENADAPTERFROMHDC* unnamedParam1)
     return Status;
 }
 
+
+/* A graphics kernel without the bridge asks win32k to open the adapter of a DC's display */
+LONG
+__cdecl
+D3dkmtHandOverOpenAdapterFromHdc(
+    _Inout_ D3DKMT_OPENADAPTERFROMHDC *Open)
+{
+    D3DKMT_OPENADAPTERFROMHDC Captured;
+    PDEVICE_OBJECT DisplayDevice = NULL;
+    NTSTATUS CloseStatus;
+    NTSTATUS Status;
+    PDC Dc;
+
+    PAGED_CODE();
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (Open == NULL)
+        return STATUS_INVALID_PARAMETER;
+    _SEH2_TRY
+    {
+        if (ExGetPreviousMode() != KernelMode)
+            ProbeForRead(Open, sizeof(*Open), 1);
+        Captured = *Open;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
+    }
+    _SEH2_END;
+    if (Captured.hDc == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    Dc = DC_LockDc(Captured.hDc);
+    if (Dc == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Dc->ppdev != NULL && Dc->ppdev->pGraphicsDevice != NULL)
+        DisplayDevice = Dc->ppdev->pGraphicsDevice->DeviceObject;
+    if (DisplayDevice != NULL)
+        ObReferenceObject(DisplayDevice);
+    DC_UnlockDc(Dc);
+    if (DisplayDevice == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    Status = WddmHandOverOpenAdapter(DisplayDevice, &Captured.hAdapter, &Captured.AdapterLuid, &Captured.VidPnSourceId);
+    ObDereferenceObject(DisplayDevice);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    ASSERT(Captured.hAdapter != 0);
+
+    _SEH2_TRY
+    {
+        if (ExGetPreviousMode() != KernelMode)
+            ProbeForWrite(Open, sizeof(*Open), 1);
+        Open->hAdapter = Captured.hAdapter;
+        Open->AdapterLuid = Captured.AdapterLuid;
+        Open->VidPnSourceId = Captured.VidPnSourceId;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = STATUS_INVALID_PARAMETER;
+    }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status))
+    {
+        CloseStatus = WddmHandOverCloseAdapter(Captured.hAdapter);
+        if (!NT_SUCCESS(CloseStatus))
+            DPRINT1("D3DKMT: closing adapter 0x%x failed: 0x%08lx\n", Captured.hAdapter, CloseStatus);
+    }
+    return Status;
+}
 
 NTSTATUS
 APIENTRY
@@ -750,7 +872,7 @@ APIENTRY
 NtGdiDdDDICreateAllocation(_Inout_ D3DKMT_CREATEALLOCATION* unnamedParam1)
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnCreateAllocation, unnamedParam1);
+    D3DKMT_CALL_CALLBACK(RxgkIntPfnCreateAllocation2, unnamedParam1);
 }
 
 NTSTATUS
@@ -830,10 +952,10 @@ NtGdiDdDDICreateOverlay(_Inout_ D3DKMT_CREATEOVERLAY* unnamedParam1)
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDICreateSynchronizationObject(_Inout_ D3DKMT_CREATESYNCHRONIZATIONOBJECT* unnamedParam1)
+NtGdiDdDDICreateSynchronizationObject(_Inout_ D3DKMT_CREATESYNCHRONIZATIONOBJECT2* unnamedParam1)
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnCreateSynchronizationObject, unnamedParam1);
+    D3DKMT_CALL_CALLBACK(RxgkIntPfnCreateSynchronizationObject2, unnamedParam1);
 }
 
 NTSTATUS
@@ -979,12 +1101,26 @@ NtGdiDdDDILock(_Inout_ D3DKMT_LOCK* unnamedParam1)
     D3DKMT_CALL_CALLBACK(RxgkIntPfnLock, unnamedParam1);
 }
 
+static NTSTATUS
+APIENTRY
+D3dkmtOpenResourceEntries2(
+    _Inout_ PVOID Argument)
+{
+    return D3dkmtBridgeOpenResourceEntries2((D3DKMT_OPENRESOURCE *)Argument);
+}
+
 NTSTATUS
 APIENTRY
 NtGdiDdDDIOpenResource(_Inout_ D3DKMT_OPENRESOURCE* unnamedParam1)
 {
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnOpenResource, unnamedParam1);
+    NTSTATUS Status;
+
+    Status = D3dkmtValidateWddmThunk(unnamedParam1);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (DxgAdapterCallbacks.RxgkIntPfnOpenResource == NULL)
+        return STATUS_PROCEDURE_NOT_FOUND;
+    return D3dkmtCallCaptured(unnamedParam1, sizeof(*unnamedParam1), D3dkmtOpenResourceEntries2, FALSE);
 }
 
 NTSTATUS
@@ -1003,7 +1139,9 @@ NtGdiDdDDIPresent(_In_ D3DKMT_PRESENT* unnamedParam1)
     const SIZE_T PresentSize = RXGK_D3DKMT_PRESENT_WIRE_SIZE;
     CONST RECT *UserSubRects;
     RECT *CapturedSubRects = NULL;
-    SIZE_T SubRectBytes;
+    SIZE_T SubRectBytes = 0;
+    WDDM_BRIDGE_TRUSTED_BUFFER TrustedPresent;
+    WDDM_BRIDGE_TRUSTED_BUFFER TrustedSubRects;
     NTSTATUS Status;
 
     RtlZeroMemory(&Captured, sizeof(Captured));
@@ -1067,13 +1205,15 @@ NtGdiDdDDIPresent(_In_ D3DKMT_PRESENT* unnamedParam1)
     }
 
     /* Mesa reports a normal windowed blit for every WGL swap. The attached
-     * compositor registers exactly one screen-sized output HWND; promote only
-     * that trusted, complete surface to a flip. dxgkrnl then retires the V3D
-     * fence before programming the allocation for scanout. */
+     * compositor registers one monitor-sized output HWND per monitor; promote
+     * only such a trusted, complete surface to a flip on that monitor's
+     * source. dxgkrnl then retires the V3D fence before programming the
+     * allocation for scanout. */
     {
+        ULONG OutputSource = 0;
         BOOL GpuOutput = IntCompositionIsGpuOutputPresent(
                              Captured.hWindow, &Captured.SrcRect,
-                             &Captured.DstRect);
+                             &Captured.DstRect, &OutputSource);
 
         if (Captured.Flags.Blt && !Captured.Flags.Flip &&
             Captured.hSource != 0 && Captured.hDestination == 0 &&
@@ -1083,11 +1223,18 @@ NtGdiDdDDIPresent(_In_ D3DKMT_PRESENT* unnamedParam1)
             Captured.Flags.Blt = 0;
             Captured.Flags.Flip = 1;
             Captured.Flags.RestrictVidPnSource = 1;
-            Captured.VidPnSourceId = 0;
+            Captured.VidPnSourceId = OutputSource;
+            Captured.DstRect = Captured.SrcRect;
         }
     }
 
+    WddmBridgeTrustKernelBuffer(&TrustedPresent, &Captured, sizeof(Captured));
+    if (CapturedSubRects != NULL)
+        WddmBridgeTrustKernelBuffer(&TrustedSubRects, CapturedSubRects, SubRectBytes);
     Status = DxgAdapterCallbacks.RxgkIntPfnPresent(&Captured);
+    if (CapturedSubRects != NULL)
+        WddmBridgeDistrustKernelBuffer(&TrustedSubRects);
+    WddmBridgeDistrustKernelBuffer(&TrustedPresent);
     if (NT_SUCCESS(Status))
     {
         Captured.pSrcSubRects = UserSubRects;
@@ -1208,10 +1355,16 @@ NtGdiDdDDISetQueuedLimit(_Inout_ const D3DKMT_SETQUEUEDLIMIT* unnamedParam1)
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDISetVidPnSourceOwner(_In_ const D3DKMT_SETVIDPNSOURCEOWNER* unnamedParam1)
+NtGdiDdDDISetVidPnSourceOwner(_In_ const D3DKMT_SETVIDPNSOURCEOWNER2* unnamedParam1)
 {
+    NTSTATUS Status;
+
     RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnSetVidPnSourceOwner, unnamedParam1);
+    Status = D3dkmtValidateWddmThunk(unnamedParam1);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return D3dkmtCallCaptured((PVOID)unnamedParam1, sizeof(*unnamedParam1),
+                              (PD3DKMT_ARGUMENT_CALLBACK)D3DKMTSetVidPnSourceOwner2, FALSE);
 }
 
 NTSTATUS
@@ -1241,54 +1394,10 @@ NtGdiDdDDICheckVidPnExclusiveOwnership(_In_ const D3DKMT_CHECKVIDPNEXCLUSIVEOWNE
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDICreateAllocation2(_Inout_ D3DKMT_CREATEALLOCATION* unnamedParam1)
-{
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    /* The bridge captures the complete top-level structure before validating
-     * any field and preserves INFO2 identity before accessing the array. */
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnCreateAllocation2, unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDIOpenResource2(_Inout_ D3DKMT_OPENRESOURCE* unnamedParam1)
-{
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnOpenResource, unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDICreateSynchronizationObject2(_Inout_ D3DKMT_CREATESYNCHRONIZATIONOBJECT2* unnamedParam1)
-{
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnCreateSynchronizationObject2, unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
 NtGdiDdDDIOpenSynchronizationObject(_Inout_ D3DKMT_OPENSYNCHRONIZATIONOBJECT* unnamedParam1)
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
     D3DKMT_CALL_CALLBACK(RxgkIntPfnOpenSynchronizationObject, unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDIWaitForSynchronizationObject2(_In_ const D3DKMT_WAITFORSYNCHRONIZATIONOBJECT2* unnamedParam1)
-{
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    /* The bridge owns top-level capture and all field validation. */
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnWaitForSynchronizationObject2, unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDISignalSynchronizationObject2(_In_ const D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2* unnamedParam1)
-{
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    /* The bridge owns top-level capture and all field validation. */
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnSignalSynchronizationObject2, unnamedParam1);
 }
 
 NTSTATUS
@@ -1374,11 +1483,9 @@ APIENTRY
 NtGdiDdDDIGetPresentQueueEvent(_In_ D3DKMT_HANDLE hAdapter,
                                _Inout_ HANDLE* unnamedParam2)
 {
-    if (!unnamedParam2)
-        return STATUS_INVALID_PARAMETER;
-    D3DKMT_REQUIRE_HANDLE(hAdapter);
-    /* Win11 refuses this to callers that do not own the present queue; not
-     * implementing it is honest, answering NOT_IMPLEMENTED is not. */
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(unnamedParam2);
+    /* TODO: hand the present queue event to the process that owns the present queue */
     return STATUS_ACCESS_DENIED;
 }
 
@@ -1400,10 +1507,11 @@ NtGdiDdDDIWaitForIdle(_In_ const D3DKMT_WAITFORIDLE* unnamedParam1)
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIWaitForSynchronizationObject(_In_ const D3DKMT_WAITFORSYNCHRONIZATIONOBJECT* unnamedParam1)
+NtGdiDdDDIWaitForSynchronizationObject(_In_ const D3DKMT_WAITFORSYNCHRONIZATIONOBJECT2* unnamedParam1)
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnWaitForSynchronizationObject, unnamedParam1);
+    /* The bridge owns top-level capture and all field validation. */
+    D3DKMT_CALL_CALLBACK(RxgkIntPfnWaitForSynchronizationObject2, unnamedParam1);
 }
 
 NTSTATUS
@@ -1416,10 +1524,11 @@ NtGdiDdDDIWaitForVerticalBlankEvent(_In_ const D3DKMT_WAITFORVERTICALBLANKEVENT*
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDISignalSynchronizationObject(_In_ const D3DKMT_SIGNALSYNCHRONIZATIONOBJECT* unnamedParam1)
+NtGdiDdDDISignalSynchronizationObject(_In_ const D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2* unnamedParam1)
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnSignalSynchronizationObject, unnamedParam1);
+    /* The bridge owns top-level capture and all field validation. */
+    D3DKMT_CALL_CALLBACK(RxgkIntPfnSignalSynchronizationObject2, unnamedParam1);
 }
 
 /* ---- WDDM 1.2 additions ------------------------------------------------ */
@@ -1492,15 +1601,6 @@ NtGdiDdDDIReclaimAllocations2(
 #else
     return STATUS_NOT_SUPPORTED;
 #endif
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDISetVidPnSourceOwner1(_In_ const D3DKMT_SETVIDPNSOURCEOWNER1* unnamedParam1)
-{
-    RETURN_STATUS_IF_NULL(unnamedParam1);
-    /* The bridge owns top-level capture and all field validation. */
-    D3DKMT_CALL_CALLBACK(RxgkIntPfnSetVidPnSourceOwner1, unnamedParam1);
 }
 
 NTSTATUS
@@ -1707,7 +1807,7 @@ NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDISubmitPresentBltToHwQueue(
+NtDxgkSubmitPresentBltToHwQueue(
     _In_ const struct _D3DKMT_SUBMITPRESENTBLTTOHWQUEUE* unnamedParam1)
 {
     NTSTATUS Status = D3dkmtValidateWddmThunk(unnamedParam1);
@@ -1719,7 +1819,7 @@ NtGdiDdDDISubmitPresentBltToHwQueue(
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDISubmitPresentToHwQueue(
+NtDxgkSubmitPresentToHwQueue(
     _Inout_ struct _D3DKMT_SUBMITPRESENTTOHWQUEUE* unnamedParam1)
 {
     NTSTATUS Status = D3dkmtValidateWddmThunk(unnamedParam1);
@@ -1907,6 +2007,7 @@ NtGdiDdDDIOpenResourceFromNtHandle(_Inout_ struct _D3DKMT_OPENRESOURCEFROMNTHAND
     D3DKMT_OPENRESOURCEFROMNTHANDLE Captured;
     D3DKMT_OPENRESOURCE OpenResource;
     D3DKMT_HANDLE GlobalShareHandle;
+    WDDM_BRIDGE_TRUSTED_BUFFER Trusted;
     NTSTATUS Status;
 
     Status = D3dkmtValidateWddmThunk(unnamedParam1);
@@ -1957,8 +2058,10 @@ NtGdiDdDDIOpenResourceFromNtHandle(_Inout_ struct _D3DKMT_OPENRESOURCEFROMNTHAND
     OpenResource.TotalPrivateDriverDataBufferSize =
         Captured.TotalPrivateDriverDataBufferSize;
 
-    Status = D3DKMTOpenResource(&OpenResource);
-    if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_TOO_SMALL)
+    WddmBridgeTrustKernelBuffer(&Trusted, &OpenResource, sizeof(OpenResource));
+    Status = D3dkmtBridgeOpenResourceEntries2(&OpenResource);
+    WddmBridgeDistrustKernelBuffer(&Trusted);
+    if (!NT_SUCCESS(Status))
         return Status;
 
     Captured.NumAllocations = OpenResource.NumAllocations;
@@ -1991,6 +2094,7 @@ NtGdiDdDDIQueryResourceInfoFromNtHandle(_Inout_ struct _D3DKMT_QUERYRESOURCEINFO
     D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE Captured;
     D3DKMT_QUERYRESOURCEINFO QueryResourceInfo;
     D3DKMT_HANDLE GlobalShareHandle;
+    WDDM_BRIDGE_TRUSTED_BUFFER Trusted;
     NTSTATUS Status;
 
     Status = D3dkmtValidateWddmThunk(unnamedParam1);
@@ -2015,7 +2119,9 @@ NtGdiDdDDIQueryResourceInfoFromNtHandle(_Inout_ struct _D3DKMT_QUERYRESOURCEINFO
     QueryResourceInfo.PrivateRuntimeDataSize =
         Captured.PrivateRuntimeDataSize;
 
+    WddmBridgeTrustKernelBuffer(&Trusted, &QueryResourceInfo, sizeof(QueryResourceInfo));
     Status = D3DKMTQueryResourceInfo(&QueryResourceInfo);
+    WddmBridgeDistrustKernelBuffer(&Trusted);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -2064,6 +2170,102 @@ NtGdiDdDDIOpenSyncObjectNtHandleFromName(_Inout_ struct _D3DKMT_OPENSYNCOBJECTNT
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
     return D3DKMTOpenSyncObjectNtHandleFromName(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDICreateSwapChain(_Inout_ struct _D3DKMT_CREATESWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTCreateSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIOpenSwapChain(_Inout_ struct _D3DKMT_OPENSWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTOpenSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIAddSurfaceToSwapChain(_Inout_ struct _D3DKMT_ADDSURFACETOSWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTAddSurfaceToSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIRemoveSurfaceFromSwapChain(_In_ struct _D3DKMT_REMOVESURFACEFROMSWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTRemoveSurfaceFromSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIAbandonSwapChain(_In_ struct _D3DKMT_ABANDONSWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTAbandonSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIUnOrderedPresentSwapChain(_In_ struct _D3DKMT_UNORDEREDPRESENTSWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTUnOrderedPresentSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIAcquireSwapChain(_Inout_ struct _D3DKMT_ACQUIRESWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTAcquireSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIReleaseSwapChain(_Inout_ struct _D3DKMT_RELEASESWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTReleaseSwapChain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIGetSetSwapChainMetadata(_In_ struct _D3DKMT_GETSETSWAPCHAINMETADATA* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTGetSetSwapChainMetadata(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDISetDodIndirectSwapchain(_In_ struct _D3DKMT_SETDODINDIRECTSWAPCHAIN* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTSetDodIndirectSwapchain(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDICreateBundleObject(_Inout_ struct _D3DKMT_CREATEBUNDLEOBJECT* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTCreateBundleObject(unnamedParam1);
+}
+
+NTSTATUS
+APIENTRY
+NtGdiDdDDIExtractBundleObject(_Inout_ struct _D3DKMT_EXTRACTBUNDLEOBJECT* unnamedParam1)
+{
+    RETURN_STATUS_IF_NULL(unnamedParam1);
+    return D3DKMTExtractBundleObject(unnamedParam1);
 }
 
 NTSTATUS
@@ -2312,7 +2514,7 @@ D3dkmtMpoSubmit(
     if (!Request->HaveBase || Request->Overlays.OverlayCount == 0 || Window == NULL ||
         Request->VidPnSourceId != 0 ||
         Request->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT ||
-        !IntCompositionIsGpuOutputPresent(Window, &Request->BaseSrcRect, &Request->BaseDstRect))
+        !IntCompositionIsGpuOutputPresent(Window, &Request->BaseSrcRect, &Request->BaseDstRect, NULL))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2463,7 +2665,7 @@ Cleanup:
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIEnumAdapters3(_Inout_ struct _D3DKMT_ENUMADAPTERS3* unnamedParam1)
+NtDxgkEnumAdapters3(_Inout_ struct _D3DKMT_ENUMADAPTERS3* unnamedParam1)
 {
     NTSTATUS Status = D3dkmtValidateWddmThunk(unnamedParam1);
     if (!NT_SUCCESS(Status))
@@ -2518,7 +2720,7 @@ NtGdiDdDDIReleaseKeyedMutex2(_Inout_ struct _D3DKMT_RELEASEKEYEDMUTEX2* unnamedP
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDICancelPresents(_In_ const struct _D3DKMT_CANCEL_PRESENTS* unnamedParam1)
+NtDxgkCancelPresents(_In_ const struct _D3DKMT_CANCEL_PRESENTS* unnamedParam1)
 {
     RETURN_STATUS_IF_NULL(unnamedParam1);
     return D3DKMTCancelPresents((D3DKMT_CANCEL_PRESENTS *)unnamedParam1);
@@ -2766,16 +2968,6 @@ NtGdiDdDDISetSyncRefreshCountWaitTarget(_In_ const struct _D3DKMT_SETSYNCREFRESH
 {
     D3DKMT_CALL_CALLBACK(RxgkIntPfnSetSyncRefreshCountWaitTarget,
                          unnamedParam1);
-}
-
-NTSTATUS
-APIENTRY
-NtGdiDdDDISetVidPnSourceOwner2(_In_ const struct _D3DKMT_SETVIDPNSOURCEOWNER2* unnamedParam1)
-{
-    NTSTATUS Status = D3dkmtValidateWddmThunk(unnamedParam1);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    return D3DKMTSetVidPnSourceOwner2(unnamedParam1);
 }
 
 NTSTATUS
@@ -3194,7 +3386,7 @@ NtGdiDdDDIPresentMultiPlaneOverlay3(_In_ const struct _D3DKMT_PRESENT_MULTIPLANE
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIIsFeatureEnabled(
+NtDxgkIsFeatureEnabled(
     _Inout_ struct _D3DKMT_ISFEATUREENABLED* unnamedParam1)
 {
     NTSTATUS Status = D3dkmtValidateWddmThunk(unnamedParam1);
@@ -3360,63 +3552,63 @@ NtGdiDdDDITrimProcessCommitment(_Inout_ D3DKMT_TRIMPROCESSCOMMITMENT *unnamedPar
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIConnectDoorbell(_In_ D3DKMT_CONNECT_DOORBELL *unnamedParam1)
+NtDxgkConnectDoorbell(_In_ D3DKMT_CONNECT_DOORBELL *unnamedParam1)
 {
     return D3DKMTConnectDoorbell(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDICreateDoorbell(_In_ D3DKMT_CREATE_DOORBELL *unnamedParam1)
+NtDxgkCreateDoorbell(_In_ D3DKMT_CREATE_DOORBELL *unnamedParam1)
 {
     return D3DKMTCreateDoorbell(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDICreateNativeFence(_Inout_ D3DKMT_CREATENATIVEFENCE *unnamedParam1)
+NtDxgkCreateNativeFence(_Inout_ D3DKMT_CREATENATIVEFENCE *unnamedParam1)
 {
     return D3DKMTCreateNativeFence(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIDestroyDoorbell(_In_ D3DKMT_DESTROY_DOORBELL *unnamedParam1)
+NtDxgkDestroyDoorbell(_In_ D3DKMT_DESTROY_DOORBELL *unnamedParam1)
 {
     return D3DKMTDestroyDoorbell(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIGetNativeFenceLogDetail(_Inout_ D3DKMT_GETNATIVEFENCELOGDETAIL *unnamedParam1)
+NtDxgkGetNativeFenceLogDetail(_Inout_ D3DKMT_GETNATIVEFENCELOGDETAIL *unnamedParam1)
 {
     return D3DKMTGetNativeFenceLogDetail(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDINotifyWorkSubmission(_In_ D3DKMT_NOTIFY_WORK_SUBMISSION *unnamedParam1)
+NtDxgkNotifyWorkSubmission(_In_ D3DKMT_NOTIFY_WORK_SUBMISSION *unnamedParam1)
 {
     return D3DKMTNotifyWorkSubmission(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIOpenNativeFenceFromNtHandle(_Inout_ D3DKMT_OPENNATIVEFENCEFROMNTHANDLE *unnamedParam1)
+NtDxgkOpenNativeFenceFromNtHandle(_Inout_ D3DKMT_OPENNATIVEFENCEFROMNTHANDLE *unnamedParam1)
 {
     return D3DKMTOpenNativeFenceFromNtHandle(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIOutputDuplPresentToHwQueue(_In_ const D3DKMT_OUTPUTDUPLPRESENTTOHWQUEUE *unnamedParam1)
+NtDxgkOutputDuplPresentToHwQueue(_In_ const D3DKMT_OUTPUTDUPLPRESENTTOHWQUEUE *unnamedParam1)
 {
     return D3DKMTOutputDuplPresentToHwQueue(unnamedParam1);
 }
 
 NTSTATUS
 APIENTRY
-NtGdiDdDDIRegisterVailProcess(_In_ GUID *unnamedParam1)
+NtDxgkRegisterVailProcess(_In_ GUID *unnamedParam1)
 {
     return D3DKMTRegisterVailProcess(unnamedParam1);
 }

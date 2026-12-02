@@ -65,7 +65,7 @@
 @ stdcall InitDestinationPaths(ptr wstr ptr)
 @ stdcall InitializeSetup(ptr ptr ptr ptr)
 @ stdcall InitSystemPartition(ptr ptr ptr ptr ptr)
-@ stdcall UpdateRegistry(ptr long ptr long wstr ptr ptr)
+@ stdcall UpdateRegistry(ptr long ptr long wstr ptr)
 @ stdcall MountTargetRegistry(ptr)
 @ stdcall UnmountTargetRegistry()
 
@@ -76,6 +76,7 @@
 ;; install
 @ stdcall PrepareFileCopy(ptr ptr)
 @ stdcall PrepareUpgradeFileCopy(ptr ptr)
+@ stdcall EnumerateUpgradeTargets(ptr ptr ptr)
 @ stdcall DoFileCopy(ptr ptr ptr)
 
 ;; bootsup

@@ -48,7 +48,6 @@ typedef enum _KI_RISCV_STARTUP_PHASE
 
 volatile ULONG KiRiscvStartupPhase;
 volatile ULONG KiRiscvStartupFailure;
-ULONG ProcessCount;
 
 C_ASSERT(sizeof(KPROCESS) <= PAGE_SIZE);
 C_ASSERT(sizeof(KTHREAD) <= PAGE_SIZE);
@@ -405,10 +404,9 @@ KiRiscvSystemStartup(
      * no ASID is allocated during boot-process adoption. */
     DirectoryTableBase[0] = RiscvBlock->PageTableRoot;
     DirectoryTableBase[1] = 0;
-    InitializeListHead(&KiProcessListHead);
     KeInitializeProcess(InitialProcess,
                         0,
-                        MAXULONG_PTR,
+                        NULL,
                         DirectoryTableBase,
                         FALSE);
     InitialProcess->QuantumReset = MAXCHAR;
@@ -456,7 +454,7 @@ KiRiscvSystemStartup(
     KeSetPriorityThread(InitialThread, 0);
     KiAcquirePrcbLock(Prcb);
     if (Prcb->NextThread == NULL)
-        InterlockedOr64((PLONG64)&KiIdleSummary, Prcb->SetMember);
+        InterlockedOr64((PLONG64)&KiIdleSummary[0], Prcb->SetMember);
     KiReleasePrcbLock(Prcb);
 
     KfRaiseIrql(HIGH_LEVEL);

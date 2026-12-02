@@ -52,6 +52,10 @@ GetAccountDomainSid(IN PUNICODE_STRING ServerName,
 NTSTATUS
 GetBuiltinDomainSid(OUT PSID *BuiltinDomainSid);
 
+BOOL
+IsAccountDomainName(IN PUNICODE_STRING ServerName,
+                    IN PCUNICODE_STRING DomainName);
+
 NTSTATUS
 OpenAccountDomain(IN SAM_HANDLE ServerHandle,
                   IN PUNICODE_STRING ServerName,
@@ -79,25 +83,10 @@ WINAPI
 NetpAllocAnsiStrFromWStr(
     _In_ PWSTR InString);
 
-PSTR
-WINAPI
-NetpAllocStrFromWStr(
-    _In_ PWSTR InString);
-
 PWSTR
 WINAPI
 NetpAllocWStrFromAnsiStr(
     _In_ PSTR InString);
-
-PWSTR
-WINAPI
-NetpAllocWStrFromStr(
-    _In_ PSTR InString);
-
-PWSTR
-WINAPI
-NetpAllocWStrFromWStr(
-    _In_ PWSTR InString);
 
 NET_API_STATUS
 WINAPI

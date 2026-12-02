@@ -39,7 +39,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(wow);
 #else
 #define ERR(...) do { } while (0)
 
-static inline HANDLE get_user_handle( UINT **args ) { return Handle32ToHandle( *(*args)++ ); }
+static inline HANDLE get_user_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
 static inline HANDLE get_kernel_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
 #define get_handle get_user_handle
 
@@ -94,6 +94,41 @@ typedef struct
     UINT32 hDevice;
     UINT32 wParam;
 } RAWINPUTHEADER32;
+
+typedef struct
+{
+    POINTER_INPUT_TYPE pointerType;
+    UINT32 pointerId;
+    UINT32 frameId;
+    POINTER_FLAGS pointerFlags;
+    UINT32 sourceDevice;
+    UINT32 hwndTarget;
+    POINT ptPixelLocation;
+    POINT ptHimetricLocation;
+    POINT ptPixelLocationRaw;
+    POINT ptHimetricLocationRaw;
+    DWORD dwTime;
+    UINT32 historyCount;
+    INT32 InputData;
+    DWORD dwKeyStates;
+    UINT64 PerformanceCount;
+    POINTER_BUTTON_CHANGE_TYPE ButtonChangeType;
+} POINTER_INFO32;
+
+typedef struct
+{
+    POINTER_INFO32 pointerInfo;
+    TOUCH_FLAGS touchFlags;
+    UINT32 touchMask;
+    RECT rcContact;
+    RECT rcContactRaw;
+    UINT32 orientation;
+    UINT32 pressure;
+} POINTER_TOUCH_INFO32;
+
+C_ASSERT(FIELD_OFFSET(POINTER_INFO32, PerformanceCount) == 72);
+C_ASSERT(sizeof(POINTER_INFO32) == 88);
+C_ASSERT(sizeof(POINTER_TOUCH_INFO32) == 136);
 
 typedef struct
 {
@@ -663,10 +698,6 @@ static size_t packed_message_64to32( UINT message, WPARAM wparam,
             const CREATESTRUCTW *cs64 = params64;
 
             createstruct_64to32( cs64, cs32 );
-#ifdef __REACTOS__
-            cs32->lpszName -= sizeof(*cs64) - sizeof(*cs32);
-            cs32->lpszClass -= sizeof(*cs64) - sizeof(*cs32);
-#endif
             size -= sizeof(*cs64);
             if (size) memmove( cs32 + 1, cs64 + 1, size );
             return sizeof(*cs32) + size;
@@ -821,6 +852,12 @@ static size_t packed_message_64to32( UINT message, WPARAM wparam,
             mcs32.cy      = mcs64->cy;
             mcs32.style   = mcs64->style;
             mcs32.lParam  = mcs64->lParam;
+#ifdef __REACTOS__
+            if (mcs32.szClass == sizeof(*mcs64))
+                mcs32.szClass = sizeof(mcs32);
+            if (mcs32.szTitle)
+                mcs32.szTitle -= sizeof(*mcs64) - sizeof(mcs32);
+#endif
             size -= sizeof(*mcs64);
             if (size) memmove( (char *)params32 + sizeof(mcs32), mcs64 + 1, size );
             memcpy( params32, &mcs32, sizeof(mcs32) );
@@ -3466,6 +3503,14 @@ NTSTATUS WINAPI wow64_NtUserGetWindowDisplayAffinity( UINT *args )
     return NtUserGetWindowDisplayAffinity( hwnd, affinity );
 }
 
+NTSTATUS WINAPI wow64_NtUserSetWindowDisplayAffinity( UINT *args )
+{
+    HWND hwnd = get_handle( &args );
+    DWORD affinity = get_ulong( &args );
+
+    return NtUserSetWindowDisplayAffinity( hwnd, affinity );
+}
+
 NTSTATUS WINAPI wow64_NtUserRealChildWindowFromPoint( UINT *args )
 {
     HWND parent = get_handle( &args );
@@ -3744,6 +3789,48 @@ NTSTATUS WINAPI wow64_NtUserInitializeTouchInjection( UINT *args )
     UINT mode = get_ulong( &args );
 
     return NtUserInitializeTouchInjection( max_count, mode );
+}
+
+NTSTATUS WINAPI wow64_NtUserInjectTouchInput( UINT *args )
+{
+    UINT count = get_ulong( &args );
+    const POINTER_TOUCH_INFO32 *contacts32 = get_ptr( &args );
+    POINTER_TOUCH_INFO *contacts = NULL;
+    UINT i;
+
+    if (count && count <= MAX_TOUCH_COUNT && contacts32 && (contacts = Wow64AllocateTemp( count * sizeof(*contacts) )))
+    {
+        for (i = 0; i < count; i++)
+        {
+            const POINTER_INFO32 *info32 = &contacts32[i].pointerInfo;
+            POINTER_INFO *info = &contacts[i].pointerInfo;
+
+            info->pointerType = info32->pointerType;
+            info->pointerId = info32->pointerId;
+            info->frameId = info32->frameId;
+            info->pointerFlags = info32->pointerFlags;
+            info->sourceDevice = LongToHandle( info32->sourceDevice );
+            info->hwndTarget = LongToHandle( info32->hwndTarget );
+            info->ptPixelLocation = info32->ptPixelLocation;
+            info->ptHimetricLocation = info32->ptHimetricLocation;
+            info->ptPixelLocationRaw = info32->ptPixelLocationRaw;
+            info->ptHimetricLocationRaw = info32->ptHimetricLocationRaw;
+            info->dwTime = info32->dwTime;
+            info->historyCount = info32->historyCount;
+            info->InputData = info32->InputData;
+            info->dwKeyStates = info32->dwKeyStates;
+            info->PerformanceCount = info32->PerformanceCount;
+            info->ButtonChangeType = info32->ButtonChangeType;
+            contacts[i].touchFlags = contacts32[i].touchFlags;
+            contacts[i].touchMask = contacts32[i].touchMask;
+            contacts[i].rcContact = contacts32[i].rcContact;
+            contacts[i].rcContactRaw = contacts32[i].rcContactRaw;
+            contacts[i].orientation = contacts32[i].orientation;
+            contacts[i].pressure = contacts32[i].pressure;
+        }
+    }
+
+    return NtUserInjectTouchInput( count, contacts );
 }
 
 NTSTATUS WINAPI wow64_NtUserInternalGetWindowIcon( UINT *args )
@@ -5139,6 +5226,17 @@ NTSTATUS WINAPI wow64_NtUserSetCursorPos( UINT *args )
     INT y = get_ulong( &args );
 
     return NtUserSetCursorPos( x, y );
+}
+
+NTSTATUS WINAPI wow64_NtUserSetDisplayConfig( UINT *args )
+{
+    UINT32 path_count = get_ulong( &args );
+    DISPLAYCONFIG_PATH_INFO *paths = get_ptr( &args );
+    UINT32 mode_count = get_ulong( &args );
+    DISPLAYCONFIG_MODE_INFO *modes = get_ptr( &args );
+    UINT32 flags = get_ulong( &args );
+
+    return NtUserSetDisplayConfig( path_count, paths, mode_count, modes, flags );
 }
 
 NTSTATUS WINAPI wow64_NtUserSetFocus( UINT *args )

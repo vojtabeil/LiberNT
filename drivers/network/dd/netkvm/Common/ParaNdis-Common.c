@@ -459,7 +459,7 @@ static BOOLEAN GetAdapterResources(NDIS_HANDLE MiniportHandle, PNDIS_RESOURCE_LI
     UINT i;
     int read, bar = -1;
     PCI_COMMON_HEADER pci_config;
-    BOOLEAN InterruptFound = FALSE;
+    BOOLEAN InterruptFound = FALSE, BarFound = FALSE;
     NdisZeroMemory(pResources, sizeof(*pResources));
 
     // read the PCI config space header
@@ -491,23 +491,26 @@ static BOOLEAN GetAdapterResources(NDIS_HANDLE MiniportHandle, PNDIS_RESOURCE_LI
             ULONG len = RList->PartialDescriptors[i].u.Port.Length;
             bar = virtio_get_bar_index(&pci_config, Start);
             if (bar < 0) {
-               break;
+               continue;
             }
             pResources->PciBars[bar].BasePA = Start;
             pResources->PciBars[bar].uLength = len;
             pResources->PciBars[bar].bPortSpace = TRUE;
+            BarFound = TRUE;
         }
         else if (type == CmResourceTypeMemory)
         {
             PHYSICAL_ADDRESS Start = RList->PartialDescriptors[i].u.Memory.Start;
             ULONG len = RList->PartialDescriptors[i].u.Memory.Length;
             bar = virtio_get_bar_index(&pci_config, Start);
+            /* An I/O BAR the HAL moved into memory space (arm64) no longer matches its bus address */
             if (bar < 0) {
-               break;
+               continue;
             }
             pResources->PciBars[bar].BasePA = Start;
             pResources->PciBars[bar].uLength = len;
             pResources->PciBars[bar].bPortSpace = FALSE;
+            BarFound = TRUE;
         }
         else if (type == CmResourceTypeInterrupt)
         {
@@ -518,7 +521,7 @@ static BOOLEAN GetAdapterResources(NDIS_HANDLE MiniportHandle, PNDIS_RESOURCE_LI
             InterruptFound = TRUE;
         }
     }
-    return bar >= 0 && InterruptFound;
+    return BarFound && InterruptFound;
 }
 
 static void DumpVirtIOFeatures(PARANDIS_ADAPTER *pContext)
@@ -1477,6 +1480,50 @@ BOOLEAN ParaNdis_OnLegacyInterrupt(
     PARANDIS_STORE_LAST_INTERRUPT_TIMESTAMP(pContext);
     ParaNdis_VirtIODisableIrqSynchronized(pContext, isAny);
     InterlockedOr(&pContext->InterruptStatus, (LONG) ((status & isControl) | isReceive | isTransmit));
+    *pRunDpc = TRUE;
+    return TRUE;
+}
+
+BOOLEAN ParaNdis_OnMessageInterrupt(
+    PARANDIS_ADAPTER *pContext,
+    ULONG MessageId,
+    OUT BOOLEAN *pRunDpc)
+{
+    ULONG sources;
+    ULONG status;
+
+    ASSERT(pContext->bUsingMSIX);
+    ASSERT(pContext->ulRxMessage == pContext->ulTxMessage);
+    ASSERT(MessageId < pContext->ulMessageCount);
+
+    *pRunDpc = FALSE;
+
+    if (MessageId == pContext->ulRxMessage)
+    {
+        sources = isBothTransmitReceive;
+        if (MessageId == pContext->ulControlMessage)
+        {
+            status = virtio_read_isr_status(&pContext->IODevice);
+            if (status != VIRTIO_NET_INVALID_INTERRUPT_STATUS)
+                sources |= status & isControl;
+        }
+    }
+    else if (MessageId == pContext->ulControlMessage)
+    {
+        sources = isControl;
+    }
+    else
+    {
+        return FALSE;
+    }
+
+    if (pContext->powerState != NdisDeviceStateD0)
+        return TRUE;
+
+    PARANDIS_STORE_LAST_INTERRUPT_TIMESTAMP(pContext);
+    if (sources & isBothTransmitReceive)
+        ParaNdis_VirtIODisableIrqSynchronized(pContext, isBothTransmitReceive);
+    InterlockedOr(&pContext->InterruptStatus, (LONG)sources);
     *pRunDpc = TRUE;
     return TRUE;
 }

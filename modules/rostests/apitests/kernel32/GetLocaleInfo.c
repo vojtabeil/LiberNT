@@ -106,13 +106,8 @@ static void Test_GetLocaleInfoEx(void)
     pGetLocaleInfoEx = (FN_GetLocaleInfoEx*)GetProcAddress(hmodKernel32, "GetLocaleInfoEx");
     if (pGetLocaleInfoEx == NULL)
     {
-        hmodKernel32 = LoadLibraryW(L"kernel32_vista.dll");
-        pGetLocaleInfoEx = (FN_GetLocaleInfoEx*)GetProcAddress(hmodKernel32, "GetLocaleInfoEx");
-        if (pGetLocaleInfoEx == NULL)
-        {
-            skip("GetLocaleInfoEx not found in kernel32.dll\n");
-            return;
-        }
+        skip("GetLocaleInfoEx not found in kernel32.dll\n");
+        return;
     }
 
     // Test normal usage
@@ -187,8 +182,6 @@ static void Test_ConsoleFallbackName(void)
     WCHAR buffer[86];
     char bufferA[86];
     unsigned int i;
-    HMODULE hmodVista;
-    FN_GetLocaleInfoEx *pVistaGetLocaleInfoEx;
     int ret;
 
     for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
@@ -241,22 +234,6 @@ static void Test_ConsoleFallbackName(void)
     ok(ret == 6 && !lstrcmpW(buffer, L"en-US"), "GetLocaleInfoW 0409 console fallback returned %d %S\n",
        ret, ret ? buffer : L"(none)");
 
-    hmodVista = LoadLibraryW(L"kernel32_vista.dll");
-    if (!hmodVista)
-    {
-        skip("kernel32_vista.dll not present\n");
-        return;
-    }
-    pVistaGetLocaleInfoEx = (FN_GetLocaleInfoEx*)GetProcAddress(hmodVista, "GetLocaleInfoEx");
-    ok(pVistaGetLocaleInfoEx != NULL, "kernel32_vista.dll has no GetLocaleInfoEx\n");
-    if (pVistaGetLocaleInfoEx)
-    {
-        memset(buffer, 0xcc, sizeof(buffer));
-        ret = pVistaGetLocaleInfoEx(L"ar-SA", LOCALE_SCONSOLEFALLBACKNAME, buffer, sizeof(buffer) / sizeof(buffer[0]));
-        ok(ret == 3 && !lstrcmpW(buffer, L"en"), "kernel32_vista GetLocaleInfoEx console fallback returned %d %S\n",
-           ret, ret ? buffer : L"(none)");
-    }
-    FreeLibrary(hmodVista);
 }
 
 static void Test_PersianCalendarType(void)
@@ -415,4 +392,62 @@ START_TEST(GetLocaleInfo)
     Test_InvalidLCType();
     Test_DefaultLocaleNames();
     Test_SetLocaleInfoVisible();
+}
+
+static void Test_GetLocaleKeyboardProfiles(FN_GetLocaleInfoEx *get_locale_info_ex)
+{
+    static const struct
+    {
+        const WCHAR *name;
+        LCID lcid;
+        const WCHAR *profiles;
+    } cases[] =
+    {
+        {L"en-US", 0x0409, L"0409:00000409"},
+        {L"fr-FR", 0x040c, L"040c:0000040c"},
+        {L"fr-CA", 0x0c0c, L"0c0c:00001009;1009:00001009"},
+        {L"fr-CH", 0x100c, L"100c:0000100c;0807:00000807"},
+        {L"fr-CM", 0x2c0c, L"2c0c:0000040c"},
+    };
+    const char *api = get_locale_info_ex ? "GetLocaleInfoEx" : "GetLocaleInfoW";
+    unsigned int i;
+
+    for (i = 0; i < ARRAYSIZE(cases); ++i)
+    {
+        WCHAR buffer[32];
+        int expected = lstrlenW(cases[i].profiles) + 1;
+        int ret;
+        DWORD error;
+
+        ret = get_locale_info_ex ? get_locale_info_ex(cases[i].name, LOCALE_SKEYBOARDSTOINSTALL, NULL, 0)
+                                 : GetLocaleInfoW(cases[i].lcid, LOCALE_SKEYBOARDSTOINSTALL, NULL, 0);
+        ok(ret == expected, "%s %S size query returned %d, expected %d\n", api, cases[i].name, ret, expected);
+
+        memset(buffer, 0xcc, sizeof(buffer));
+        ret = get_locale_info_ex ? get_locale_info_ex(cases[i].name, LOCALE_SKEYBOARDSTOINSTALL, buffer, expected)
+                                 : GetLocaleInfoW(cases[i].lcid, LOCALE_SKEYBOARDSTOINSTALL, buffer, expected);
+        ok(ret == expected, "%s %S exact buffer returned %d, expected %d\n", api, cases[i].name, ret, expected);
+        ok(ret != expected || !memcmp(buffer, cases[i].profiles, expected * sizeof(WCHAR)),
+           "%s %S returned the wrong keyboard profiles\n", api, cases[i].name);
+        ok(buffer[expected] == 0xcccc, "%s %S wrote beyond capacity\n", api, cases[i].name);
+
+        SetLastError(0xdeadbeef);
+        ret = get_locale_info_ex ? get_locale_info_ex(cases[i].name, LOCALE_SKEYBOARDSTOINSTALL, buffer, expected - 1)
+                                 : GetLocaleInfoW(cases[i].lcid, LOCALE_SKEYBOARDSTOINSTALL, buffer, expected - 1);
+        error = GetLastError();
+        ok(ret == 0 && error == ERROR_INSUFFICIENT_BUFFER, "%s %S short buffer returned %d, error %lu\n",
+           api, cases[i].name, ret, error);
+    }
+}
+
+START_TEST(GetLocaleKeyboardProfiles)
+{
+    FN_GetLocaleInfoEx *get_locale_info_ex;
+
+    Test_GetLocaleKeyboardProfiles(NULL);
+    get_locale_info_ex = (FN_GetLocaleInfoEx *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetLocaleInfoEx");
+    if (get_locale_info_ex)
+        Test_GetLocaleKeyboardProfiles(get_locale_info_ex);
+    else
+        skip("GetLocaleInfoEx not found in kernel32.dll\n");
 }

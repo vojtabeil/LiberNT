@@ -9,11 +9,20 @@
 #define NDEBUG
 #include <debug.h>
 
+typedef struct _PROCESS_VALUES
+{
+    LARGE_INTEGER TotalKernelTime;
+    LARGE_INTEGER TotalUserTime;
+    IO_COUNTERS IoInfo;
+} PROCESS_VALUES, *PPROCESS_VALUES;
+
 /* GLOBALS ********************************************************************/
 
 /* Every process in the system, so that the balance manager and the swapper
    have somewhere to start from. */
 LIST_ENTRY KiProcessListHead;
+
+static KSPIN_LOCK KiProcessListLock;
 
 /* Processes and stacks the swapper has been asked to bring in or push out. */
 LIST_ENTRY KiProcessInSwapListHead;
@@ -161,15 +170,38 @@ KiLinkProcess(
     KIRQL OldIrql = KeGetCurrentIrql();
 
     if (OldIrql < SYNCH_LEVEL) KeRaiseIrql(SYNCH_LEVEL, &OldIrql);
-    KiAcquireDispatcherLockAtSynchLevel();
+    KiAcquireFlagLock(&KiProcessListLock);
 
     if (Link)
         InsertTailList(&KiProcessListHead, &Process->ProcessListEntry);
     else
         RemoveEntryList(&Process->ProcessListEntry);
 
-    KiReleaseDispatcherLockFromSynchLevel();
+    KiReleaseFlagLock(&KiProcessListLock);
     if (OldIrql < SYNCH_LEVEL) KeLowerIrql(OldIrql);
+}
+
+static KI_PROCESS_AFFINITY KiInitialProcessAffinity;
+static volatile LONG KiPrimaryGroupSeed;
+
+/* The primary group only says which group a mask given without one names; it does not decide where threads run */
+static
+USHORT
+KiSelectPrimaryGroup(
+    _In_ const KAFFINITY *Affinity)
+{
+    USHORT Groups = KeQueryActiveGroupCount();
+    USHORT First = (USHORT)((ULONG)InterlockedIncrement(&KiPrimaryGroupSeed) % Groups);
+    USHORT Offset, Group;
+
+    for (Offset = 0; Offset < Groups; Offset++)
+    {
+        Group = (USHORT)((First + Offset) % Groups);
+        if ((KiQueryGroupOfProcessorSet(Affinity, Group) & KeQueryGroupAffinity(Group)) != 0)
+            return Group;
+    }
+
+    return 0;
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -184,10 +216,15 @@ NTAPI
 KeInitializeProcess(
     _Out_ struct _KPROCESS *Process,
     _In_ KPRIORITY Priority,
-    _In_ KAFFINITY Affinity,
+    _In_opt_ const KAFFINITY *Affinity,
     _In_ PULONG_PTR DirectoryTableBase,
     _In_ BOOLEAN Enable)
 {
+    ULONG Word;
+
+    if (Process == &KiInitialProcess.Pcb)
+        KiAttachProcessAffinity(Process, &KiInitialProcessAffinity);
+
     Process->Header.Type = ProcessObject;
     Process->Header.Signalling = FALSE;
     Process->Header.Size = sizeof(KPROCESS) / sizeof(LONG);
@@ -203,12 +240,17 @@ KeInitializeProcess(
 
     KeInitializeSpinLock(&Process->ProcessLock);
 
-    Process->Affinity = Affinity;
-    Process->ActiveProcessors = 0;
+    /* No set means every processor, those not started yet included */
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        KiProcessAffinity(Process)[Word] = (Affinity != NULL) ? Affinity[Word] : (KAFFINITY)-1;
+        KiProcessActiveProcessors(Process)[Word] = 0;
+    }
+    KiSetProcessPrimaryGroup(Process, KiSelectPrimaryGroup(KiProcessAffinity(Process)));
     Process->BasePriority = (SCHAR)Priority;
     Process->QuantumReset = 6;
-    Process->ThreadSeed = 0;
-    Process->IdealNode = 0;
+    KiProcessThreadSeed(Process) = 0;
+    KiProcessIdealNode(Process) = 0;
     Process->State = ProcessInMemory;
     Process->StackCount = 0;
     Process->ProcessFlags = 0;
@@ -260,7 +302,8 @@ KeSetProcess(
     ASSERT_PROCESS(Process);
     ASSERT_IRQL_LESS_OR_EQUAL(DISPATCH_LEVEL);
 
-    OldIrql = KiAcquireDispatcherLock();
+    OldIrql = KiEnterDispatcher();
+    KiAcquireDispatcherObject(&Process->Header);
 
     PreviousState = Process->Header.SignalState;
     Process->Header.SignalState = 1;
@@ -268,9 +311,11 @@ KeSetProcess(
     if ((PreviousState == 0) && !IsListEmpty(&Process->Header.WaitListHead))
         KiWaitTest(Process, Increment);
 
+    KiReleaseDispatcherObject(&Process->Header);
+
     if (!InWait)
     {
-        KiReleaseDispatcherLock(OldIrql);
+        KiExitDispatcher(OldIrql);
     }
     else
     {
@@ -323,7 +368,6 @@ KeSetPriorityAndQuantumProcess(
 
     Process->BasePriority = (SCHAR)Priority;
 
-    KiAcquireDispatcherLockAtSynchLevel();
 
     for (Entry = Process->ThreadListHead.Flink;
          Entry != &Process->ThreadListHead;
@@ -337,7 +381,6 @@ KeSetPriorityAndQuantumProcess(
         KiAdjustThreadToProcessPriority(Thread, OldBase, Priority);
     }
 
-    KiReleaseDispatcherLockFromSynchLevel();
     KiReleaseProcessLockFromSynchLevel(&ProcessLock);
     KiExitDispatcher(ProcessLock.OldIrql);
 
@@ -376,6 +419,23 @@ KeSetQuantumProcess(
     KiReleaseProcessLock(&ProcessLock);
 }
 
+USHORT
+NTAPI
+KeQueryPrimaryGroupProcess(
+    _In_ PKPROCESS Process)
+{
+    return KiProcessPrimaryGroup(Process);
+}
+
+KAFFINITY
+NTAPI
+KeQueryGroupAffinityProcess(
+    _In_ PKPROCESS Process,
+    _In_ USHORT Group)
+{
+    return KiQueryGroupOfProcessorSet(KiProcessAffinity(Process), Group);
+}
+
 /*
  * Confines a process, and every thread it owns, to a set of processors.
  * Answers the previous set.
@@ -387,19 +447,24 @@ KeSetAffinityProcess(
     _In_ KAFFINITY Affinity)
 {
     KLOCK_QUEUE_HANDLE ProcessLock;
+    KI_PROCESSOR_SET NewAffinity;
     KAFFINITY OldAffinity;
     PKTHREAD Thread;
     PLIST_ENTRY Entry;
+    USHORT Group;
 
     ASSERT_PROCESS(Process);
-    ASSERT((Affinity & KeActiveProcessors) != 0);
 
     KiAcquireProcessLockRaiseToSynch(Process, &ProcessLock);
 
-    OldAffinity = Process->Affinity;
-    Process->Affinity = Affinity;
+    /* Windows documents a mask without a group as naming processors of the process's primary group */
+    Group = KiProcessPrimaryGroup(Process);
+    KiClearProcessorSet(NewAffinity);
+    KiAssignGroupOfProcessorSet(NewAffinity, Group, Affinity);
+    ASSERT(KiDoProcessorSetsIntersect(NewAffinity, KeActiveProcessors.Bitmap));
 
-    KiAcquireDispatcherLockAtSynchLevel();
+    OldAffinity = KiQueryGroupOfProcessorSet(KiProcessAffinity(Process), Group);
+    KiCopyProcessorSet(KiProcessAffinity(Process), NewAffinity);
 
     for (Entry = Process->ThreadListHead.Flink;
          Entry != &Process->ThreadListHead;
@@ -408,13 +473,11 @@ KeSetAffinityProcess(
         Thread = CONTAINING_RECORD(Entry, KTHREAD, ThreadListEntry);
 
         KiAcquireThreadLock(Thread);
-        KiThreadUserAffinityMask(Thread) = Affinity;
-        if (!Thread->SystemAffinityActive)
-            KiSetAffinityThread(Thread, KiThreadCpuSetAffinity(Thread, Affinity));
+        KiSetThreadPrimaryGroup(Thread, Group);
+        KiSetUserAffinityThread(Thread, NewAffinity);
         KiReleaseThreadLock(Thread);
     }
 
-    KiReleaseDispatcherLockFromSynchLevel();
     KiReleaseProcessLockFromSynchLevel(&ProcessLock);
     KiExitDispatcher(ProcessLock.OldIrql);
 
@@ -881,17 +944,119 @@ KiExpandInitialProcessAffinities(VOID)
     PLIST_ENTRY Entry;
     KIRQL OldIrql;
 
-    OldIrql = KiAcquireDispatcherLock();
+    OldIrql = KiEnterDispatcher();
+    KiAcquireFlagLock(&KiProcessListLock);
 
     for (Entry = KiProcessListHead.Flink;
          Entry != &KiProcessListHead;
          Entry = Entry->Flink)
     {
         Process = CONTAINING_RECORD(Entry, KPROCESS, ProcessListEntry);
-        Process->Affinity = KeActiveProcessors;
+        KiCopyProcessorSet(KiProcessAffinity(Process), KeActiveProcessors.Bitmap);
     }
 
-    KiReleaseDispatcherLock(OldIrql);
+    KiReleaseFlagLock(&KiProcessListLock);
+    KiExitDispatcher(OldIrql);
+}
+
+typedef struct _KI_FLUSH_WRITE_BUFFERS
+{
+    volatile LONG Pending;
+    KDPC Dpc[ANYSIZE_ARRAY];
+} KI_FLUSH_WRITE_BUFFERS, *PKI_FLUSH_WRITE_BUFFERS;
+
+static
+VOID
+NTAPI
+KiFlushWriteBuffersDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    PKI_FLUSH_WRITE_BUFFERS Flush = DeferredContext;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    ASSERT(Flush->Pending > 0);
+
+    KeFlushWriteBuffer();
+    InterlockedDecrement(&Flush->Pending);
+}
+
+static
+ULONG_PTR
+NTAPI
+KiFlushWriteBuffersIpi(
+    _In_ ULONG_PTR Argument)
+{
+    UNREFERENCED_PARAMETER(Argument);
+    KeFlushWriteBuffer();
+    return 0;
+}
+
+VOID
+NTAPI
+KeFlushProcessWriteBuffers(VOID)
+{
+    PKPROCESS Process = KeGetCurrentThread()->ApcState.Process;
+    PKI_FLUSH_WRITE_BUFFERS Flush;
+    PROCESSOR_NUMBER Target;
+    ULONG Capacity = KeProcessorCount;
+    ULONG Current, Index, First = 0, Queued = 0;
+    KIRQL OldIrql;
+
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    ASSERT(Capacity != 0);
+
+    Flush = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  FIELD_OFFSET(KI_FLUSH_WRITE_BUFFERS, Dpc[Capacity]),
+                                  'bwFK');
+    if (Flush == NULL)
+    {
+        KeIpiGenericCall(KiFlushWriteBuffersIpi, 0);
+        return;
+    }
+    Flush->Pending = 0;
+
+    KeFlushWriteBuffer();
+    OldIrql = KeRaiseIrqlToDpcLevel();
+    Current = KeGetCurrentPrcb()->Number;
+    while (KiFindProcessorInSet(KiProcessActiveProcessors(Process), First, &Index))
+    {
+        First = Index + 1;
+        if (Index == Current)
+            continue;
+        ASSERT(Index < Capacity);
+        if ((Index >= Capacity) || !NT_SUCCESS(KeGetProcessorNumberFromIndex(Index, &Target)))
+            continue;
+
+        KeInitializeDpc(&Flush->Dpc[Queued], KiFlushWriteBuffersDpc, Flush);
+        KeSetImportanceDpc(&Flush->Dpc[Queued], HighImportance);
+        if (!NT_SUCCESS(KeSetTargetProcessorDpcEx(&Flush->Dpc[Queued], &Target)))
+        {
+            ASSERT(FALSE);
+            continue;
+        }
+        InterlockedIncrement(&Flush->Pending);
+        if (!KeInsertQueueDpc(&Flush->Dpc[Queued], NULL, NULL))
+        {
+            ASSERT(FALSE);
+            InterlockedDecrement(&Flush->Pending);
+            continue;
+        }
+        Queued++;
+    }
+    KeLowerIrql(OldIrql);
+
+    while (ReadNoFence(&Flush->Pending) != 0)
+        YieldProcessor();
+    KeFlushWriteBuffer();
+
+    ASSERT(Queued <= Capacity);
+    ExFreePoolWithTag(Flush, 'bwFK');
 }
 
 /* EOF */

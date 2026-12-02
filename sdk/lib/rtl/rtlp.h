@@ -14,6 +14,8 @@
 #include "arm64/raise.h"
 #elif defined(_M_RISCV64)
 #include "riscv64/raise.h"
+#elif defined(_M_ARM)
+#include "arm/raise.h"
 #elif defined(_M_PPC)
 #include "ppc/raise.h"
 #endif
@@ -211,6 +213,10 @@ BOOLEAN
 NTAPI
 RtlpCheckForActiveDebugger(VOID);
 
+BOOLEAN
+NTAPI
+RtlpKernelDebuggerEnabled(VOID);
+
 typedef BOOLEAN (NTAPI *PRTLP_DISPATCH_EXCEPTION_HOOK)(PEXCEPTION_RECORD ExceptionRecord,
                                                         PCONTEXT ContextRecord,
                                                         PBOOLEAN Handled);
@@ -400,6 +406,18 @@ RtlpUpcaseUnicodeChar(IN WCHAR Source);
 WCHAR
 NTAPI
 RtlpDowncaseUnicodeChar(IN WCHAR Source);
+
+/* <arch>/: processor.c */
+BOOLEAN
+NTAPI
+RtlpGetCurrentProcessorNumberFast(
+    _Out_ PPROCESSOR_NUMBER ProcessorNumber);
+
+BOOLEAN
+NTAPI
+RtlpIsProcessorFeaturePresentArch(
+    _In_ ULONG ProcessorFeature,
+    _Out_ PBOOLEAN Present);
 
 #ifndef _BLDR_
 

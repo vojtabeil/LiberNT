@@ -49,7 +49,7 @@ ARM64_CPU_FEATURES
 KiArm64ReadCpuFeatures(VOID)
 {
     ARM64_CPU_FEATURES Features = {0};
-    ULONG64 Pfr0, Pfr1, Isar0, Isar1, Mmfr0, Mmfr1, Ctr;
+    ULONG64 Pfr0, Pfr1, Isar0, Isar1, Mmfr0, Mmfr1, Mmfr2, Ctr;
     ULONG AsidField;
 
     Pfr0 = ARM64_READ_SYSREG(ID_AA64PFR0_EL1);
@@ -58,6 +58,7 @@ KiArm64ReadCpuFeatures(VOID)
     Isar1 = ARM64_READ_SYSREG(ID_AA64ISAR1_EL1);
     Mmfr0 = ARM64_READ_SYSREG(ID_AA64MMFR0_EL1);
     Mmfr1 = ARM64_READ_SYSREG(ID_AA64MMFR1_EL1);
+    Mmfr2 = ARM64_READ_SYSREG(ID_AA64MMFR2_EL1);
     Ctr = ARM64_READ_SYSREG(CTR_EL0);
 
     Features.HafdbsSupported = (ULONG)(Mmfr1 & 0xFULL);
@@ -76,6 +77,7 @@ KiArm64ReadCpuFeatures(VOID)
     Features.DotProdSupported = (ULONG)((Isar0 >> 44) & 0xFULL);
     Features.JscvtSupported = (ULONG)((Isar1 >> 12) & 0xFULL);
     Features.LrcpcSupported = (ULONG)((Isar1 >> 20) & 0xFULL);
+    Features.Lse2Supported = (ULONG)((Mmfr2 >> 32) & 0xFULL);
     AsidField = (ULONG)((Mmfr0 >> 4) & 0xFULL);
     Features.AsidBits = (AsidField >= 2) ? 16 : 8;
     Features.DcacheLineSize = 4u << ((Ctr >> 16) & 0xFULL);
@@ -265,7 +267,6 @@ extern PVOID KiArm64P0BootStackLimit;
 KINTERRUPT KxUnexpectedInterrupt;
 ULONG KeNumberProcessIds;
 ULONG KeNumberTbEntries;
-ULONG ProcessCount;
 PKIPCR KeArm64CurrentPcr;
 PKTHREAD KeArm64CurrentThread;
 KIRQL KeArm64CurrentIrql;
@@ -537,12 +538,26 @@ KiInitializeKernel(_Inout_ PKPROCESS InitProcess,
 
             CurrentTcr = ARM64_READ_SYSREG(TCR_EL1);
             FixedTcr = CurrentTcr | (1ULL << 22);
+            if (Arm64CpuFeatures.AsidBits == 16)
+                FixedTcr |= (1ULL << 36);
+            else
+                FixedTcr &= ~(1ULL << 36);
             if (FixedTcr != CurrentTcr)
             {
                 ARM64_DSB(ISH);
                 ARM64_WRITE_SYSREG(TCR_EL1, FixedTcr);
                 ARM64_ISB();
+                ARM64_TLBI_ALL(VMALLE1IS);
+                ARM64_DSB(ISH);
+                ARM64_ISB();
             }
+            if ((LoaderBlock && LoaderBlock->LoadOptions && strstr(LoaderBlock->LoadOptions, "KVASHADOW")) ||
+                KiArm64CpuNeedsKvaShadow())
+            {
+                KiArm64KvaShadow = TRUE;
+                MiArm64ForceKernelNonGlobal();
+            }
+            KiArm64InitializeAsidSpace(Arm64CpuFeatures.AsidBits);
         }
 
         KxUnexpectedInterrupt.DispatchAddress = KiUnexpectedInterrupt;
@@ -585,6 +600,12 @@ KiInitializeKernel(_Inout_ PKPROCESS InitProcess,
             (Arm64CpuFeatures.JscvtSupported != 0);
         MmWriteableSharedUserData->ProcessorFeatures[PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE] =
             (Arm64CpuFeatures.LrcpcSupported != 0);
+        MmWriteableSharedUserData->ProcessorFeatures[PF_ARM_LSE2_AVAILABLE] =
+            (Arm64CpuFeatures.Lse2Supported != 0);
+        MmWriteableSharedUserData->ProcessorFeatures[PF_COMPARE_EXCHANGE_DOUBLE] = TRUE;
+        MmWriteableSharedUserData->ProcessorFeatures[PF_NX_ENABLED] = TRUE;
+        MmWriteableSharedUserData->ProcessorFeatures[PF_FASTFAIL_AVAILABLE] = TRUE;
+        /* TODO: report PF_ARM_SVE_* and PF_ARM_SME_* once CPACR_EL1.ZEN/SMEN state is enabled and switched per thread */
 
         /* Report firmware virtualization support when EL2 is implemented */
         if (Arm64CpuFeatures.El2Implemented)
@@ -605,11 +626,9 @@ KiInitializeKernel(_Inout_ PKPROCESS InitProcess,
         KiReportCpuFeatures(Prcb);
 #endif
 
-        InitializeListHead(&KiProcessListHead);
-
         KeInitializeProcess(InitProcess,
                             0,
-                            MAXULONG_PTR,
+                            NULL,
                             DirectoryTableBase,
                             FALSE);
         InitProcess->QuantumReset = MAXCHAR;
@@ -629,14 +648,13 @@ KiInitializeKernel(_Inout_ PKPROCESS InitProcess,
         KiArm64WriteUserTtbr(UserRoot, KernelRoot, 0, TRUE);
     }
     /* quiet */
-    KeInitializeThread(InitProcess,
-                       InitThread,
-                       KiArm64SystemStartupWrapper,
-                       KiArm64IdleStartRoutine,
-                       NULL,
-                       NULL,
-                       NULL,
-                       IdleStack);
+    ASSERT(Prcb->Number == (UCHAR)Number);
+    KiInitializeStartupThread(Prcb,
+                              InitThread,
+                              InitProcess,
+                              IdleStack,
+                              KiArm64SystemStartupWrapper,
+                              KiArm64IdleStartRoutine);
 
     if ((IdleStack == KiArm64P0BootStack) && (KiArm64P0BootStackLimit != NULL))
     {
@@ -648,19 +666,6 @@ KiInitializeKernel(_Inout_ PKPROCESS InitProcess,
         StackControl->StackBase = (ULONG_PTR)KiArm64P0BootStack;
         StackControl->ActualLimit = (ULONG_PTR)KiArm64P0BootStackLimit;
     }
-
-    InitThread->NextProcessor = Number;
-    InitThread->Priority = HIGH_PRIORITY;
-    InitThread->State = Running;
-    InitThread->Running = TRUE;
-    InitThread->Affinity = ((KAFFINITY)1 << Number);
-    InitThread->WaitIrql = DISPATCH_LEVEL;
-    InitProcess->ActiveProcessors |= ((KAFFINITY)1 << Number);
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
-    ((PETHREAD)InitThread)->Tcb.Process = InitProcess;
-#else
-    ((PETHREAD)InitThread)->ThreadsProcess = (PEPROCESS)InitProcess;
-#endif
     /* quiet */
 
     Prcb->CurrentThread = InitThread;
@@ -712,22 +717,14 @@ KiInitializeKernel(_Inout_ PKPROCESS InitProcess,
         Thread = InitThread;
     }
 
-    KfRaiseIrql(DISPATCH_LEVEL);
-    KeSetPriorityThread(Thread, 0);
-
-    KiAcquirePrcbLock(Prcb);
-    if (Prcb->NextThread == NULL)
-    {
-        InterlockedOr64((PLONG64)&KiIdleSummary, (LONG64)((KAFFINITY)1 << Number));
-    }
-    KiReleasePrcbLock(Prcb);
+    KiYieldStartupProcessor(Prcb, Thread);
 
     if (Number != 0)
     {
         _disable();
         KeStartArm64ProcessorTimer();
-        InterlockedOr64((PLONG64)&KeActiveProcessors, (LONG64)((KAFFINITY)1 << Number));
-        KeNumberProcessors = (CCHAR)InterlockedIncrement((PLONG)&KiArm64OnlineProcessorCount);
+        InterlockedOr64((PLONG64)&KeActiveProcessors.Bitmap[0], (LONG64)((KAFFINITY)1 << Number));
+        KiSetProcessorCount((ULONG)InterlockedIncrement((PLONG)&KiArm64OnlineProcessorCount));
     }
 
     KfRaiseIrql(HIGH_LEVEL);
@@ -783,6 +780,8 @@ KiArm64MeasureCpuClockHz(_In_ ULONG64 CounterFrequency)
 }
 
 ULONG64 KiArm64CpuClockHz[MAXIMUM_PROCESSORS];
+DECLSPEC_ALIGN(PAGE_SIZE) static ULONG64 KiArm64EmptyUserRoot[PAGE_SIZE / sizeof(ULONG64)];
+ULONGLONG KiArm64EmptyUserRootPhysical;
 
 VOID
 NTAPI
@@ -811,7 +810,7 @@ KiArm64SaveProcessorClock(_In_ ULONG ProcessorNumber)
             KiProcessorBlock[ProcessorNumber]->MHz =
                 (ULONG)((CpuClock + 500000ULL) / 1000000ULL);
         }
-        DPRINT1("[arm64] CPU%u clock %u MHz\n",
+        DPRINT("[arm64] CPU%u clock %u MHz\n",
                 ProcessorNumber,
                 (ULONG)((CpuClock + 500000ULL) / 1000000ULL));
     }
@@ -942,6 +941,7 @@ KiInitializePcr(_In_ ULONG ProcessorNumber,
          * currently running CPU.
          */
         ARM64_WRITE_SYSREG(TPIDR_EL1, Pcr);
+        ARM64_WRITE_SYSREG(TPIDRRO_EL0, (ULONG64)ProcessorNumber);
 #if defined(_MSC_VER) && !defined(__clang__)
         KiArm64SetPcrRegister(Pcr);
 #else
@@ -1311,9 +1311,20 @@ KiInitializeSystem(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
     if (ProcessorNumber == 0)
     {
         ULONG64 Cpacr;
+        ULONG64 EmptyRootPar;
 
         /* Read and publish the BSP hardware capability policy once. */
         Arm64CpuFeatures = KiArm64ReadCpuFeatures();
+
+        ASSERT(((ULONG_PTR)KiArm64EmptyUserRoot & (PAGE_SIZE - 1)) == 0);
+        RtlZeroMemory(KiArm64EmptyUserRoot, sizeof(KiArm64EmptyUserRoot));
+        ARM64_DSB(ISHST);
+        ARM64_AT(S1E1R, (ULONG_PTR)KiArm64EmptyUserRoot);
+        ARM64_ISB();
+        EmptyRootPar = ARM64_READ_SYSREG(PAR_EL1);
+        ASSERT((EmptyRootPar & 1) == 0);
+        if ((EmptyRootPar & 1) == 0)
+            KiArm64EmptyUserRootPhysical = EmptyRootPar & KI_ARM64_TTBR_ADDR_MASK;
 
         /*
          * PAN (Privileged Access Never):
@@ -1423,6 +1434,8 @@ KiInitializeSystem(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 
         LocalFeatures = KiArm64ReadCpuFeatures();
         KiArm64ValidateProcessorFeatures(ProcessorNumber, LocalFeatures);
+        KiArm64InitializeBranchPredictorHardening();
+        KiArm64NoteKvaShadowNeed();
 
         /*
          * Match BSP alignment policy. Ordinary unaligned data accesses are
@@ -1457,6 +1470,8 @@ KiInitializeSystem(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
             NewTcr = CurrentTcr & ~((1ULL << 39) | (1ULL << 40));
             NewTcr |= (1ULL << 22); /* A1: TTBR1 ASID selector */
             NewTcr &= ~(1ULL << 36);
+            if (Arm64CpuFeatures.AsidBits == 16)
+                NewTcr |= (1ULL << 36);
             if (Arm64CpuFeatures.HaEnabled)
                 NewTcr |= (1ULL << 39);
             if (Arm64CpuFeatures.HdEnabled)
@@ -1505,8 +1520,8 @@ KiInitializeSystem(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     if (ProcessorNumber == 0)
     {
-        KeActiveProcessors |= ProcessorMask;
-        KeNumberProcessors++;
+        KeActiveProcessors.Bitmap[0] |= ProcessorMask;
+        KiSetProcessorCount(KeProcessorCount + 1);
         KiArm64OnlineProcessorCount = 1;
     }
 
@@ -1517,8 +1532,8 @@ KiInitializeSystem(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
         /* Pre-seed core modules for KD banner parity (mirror amd64 minimal) */
         {
             PLIST_ENTRY Entry;
-            PLDR_DATA_TABLE_ENTRY LdrEntry;
-            static LDR_DATA_TABLE_ENTRY LdrCoreCopy[3];
+            PKLDR_DATA_TABLE_ENTRY LdrEntry;
+            static KLDR_DATA_TABLE_ENTRY LdrCoreCopy[3];
             ULONG i = 0;
 
             InitializeListHead(&PsLoadedModuleList);
@@ -1526,7 +1541,7 @@ KiInitializeSystem(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
                  Entry != &LoaderBlock->LoadOrderListHead && i < 3;
                  Entry = Entry->Flink, ++i)
             {
-                LdrEntry = CONTAINING_RECORD(Entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+                LdrEntry = CONTAINING_RECORD(Entry, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
                 LdrCoreCopy[i] = *LdrEntry;
                 InsertTailList(&PsLoadedModuleList, &LdrCoreCopy[i].InLoadOrderLinks);
             }

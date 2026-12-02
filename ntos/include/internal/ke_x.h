@@ -1,40 +1,33 @@
 /*
-* PROJECT:         ReactOS Kernel
-* LICENSE:         GPL - See COPYING in the top level directory
-* FILE:            ntoskrnl/include/internal/ke_x.h
-* PURPOSE:         Internal Inlined Functions for the Kernel
-* PROGRAMMERS:     Alex Ionescu (alex.ionescu@reactos.org)
-*/
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     Dispatcher, scheduler, timer and lock inline helpers
+ * COPYRIGHT:   Copyright Alex Ionescu <alex.ionescu@reactos.org>
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
+ */
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif
-
-/* The switch backend declares how it publishes the outgoing stack. This
- * scheduler contract is independent of pointer width. */
 #ifndef KI_ARCH_THREAD_HANDOFF_USES_RUNNING
 #define KI_ARCH_THREAD_HANDOFF_USES_RUNNING 0
 #endif
+
 #define KI_THREAD_HANDOFF_USES_RUNNING \
     ((NTDDI_VERSION >= NTDDI_WIN7) && KI_ARCH_THREAD_HANDOFF_USES_RUNNING)
 
-#if !defined(_M_ARM) && !defined(_M_ARM64)
+#ifndef _KeGetPreviousMode
 FORCEINLINE
 KPROCESSOR_MODE
 KeGetPreviousMode(VOID)
 {
-    /* Return the current mode */
+
     return KeGetCurrentThread()->PreviousMode;
 }
 #endif
 
-/* Kernel setup targets a processor that KeNumberProcessors may not count yet */
 FORCEINLINE
 VOID
 KiSetTargetProcessorDpc(
     _Inout_ PKDPC Dpc,
-    _In_ CCHAR Number)
+    _In_ ULONG Number)
 {
     Dpc->Number = (USHORT)(KI_DPC_TARGET_PROCESSOR_OFFSET + Number);
 }
@@ -44,15 +37,60 @@ VOID
 KiRequestDispatchInterrupt(
     _In_ PKPRCB Prcb)
 {
-#ifdef _M_AMD64
-    if (Prcb->CurrentThread == Prcb->IdleThread)
+    if (KiArchIdleLoopPollsForWork() && (Prcb->CurrentThread == Prcb->IdleThread))
         return;
-#else
-    UNREFERENCED_PARAMETER(Prcb);
-#endif
+
     HalRequestSoftwareInterrupt(DISPATCH_LEVEL);
 }
 
+#define KI_SET_WORD_BITS ((ULONG)(sizeof(KAFFINITY) * 8))
+#define KI_SET_WORD(Number) ((Number) / KI_SET_WORD_BITS)
+#define KI_SET_BIT(Number) AFFINITY_MASK((Number) % KI_SET_WORD_BITS)
+
+typedef KAFFINITY KI_PROCESSOR_SET[KE_MAXIMUM_GROUPS];
+
+typedef struct _KI_THREAD_AFFINITY
+{
+    KAFFINITY_EX Affinity;
+    KAFFINITY_EX UserAffinity;
+} KI_THREAD_AFFINITY, *PKI_THREAD_AFFINITY;
+
+typedef struct _KI_PROCESS_AFFINITY
+{
+    KAFFINITY_EX Affinity;
+    KAFFINITY_EX ActiveProcessors;
+} KI_PROCESS_AFFINITY, *PKI_PROCESS_AFFINITY;
+
+FORCEINLINE
+VOID
+KiInitializeAffinityStorage(
+    _Out_ PKAFFINITY_EX Affinity)
+{
+    RtlZeroMemory(Affinity, sizeof(*Affinity));
+    Affinity->Count = KAFFINITY_EX_STATIC_GROUPS;
+    Affinity->Size = KAFFINITY_EX_STATIC_GROUPS;
+}
+
+#ifdef KTHREAD_AFFINITY_EX
+#define KI_THREAD_AFFINITY_EXTENSION sizeof(KI_THREAD_AFFINITY)
+#define KiThreadAffinity(Thread) ((Thread)->Affinity->Bitmap)
+#define KiThreadUserAffinity(Thread) ((Thread)->UserAffinity->Bitmap)
+#define KiThreadPrimaryGroup(Thread) ((Thread)->UserAffinityPrimaryGroup)
+#define KiSetThreadPrimaryGroup(Thread, Group) \
+    ((Thread)->UserAffinityPrimaryGroup = (Thread)->AffinityPrimaryGroup = (Group))
+
+FORCEINLINE
+VOID
+KiAttachThreadAffinity(
+    _Inout_ PKTHREAD Thread,
+    _Out_ PKI_THREAD_AFFINITY Storage)
+{
+    KiInitializeAffinityStorage(&Storage->Affinity);
+    KiInitializeAffinityStorage(&Storage->UserAffinity);
+    Thread->Affinity = &Storage->Affinity;
+    Thread->UserAffinity = &Storage->UserAffinity;
+}
+#else
 #ifdef KTHREAD_GROUP_AFFINITY
 #define KiThreadAffinityMask(Thread) ((Thread)->Affinity.Mask)
 #define KiThreadUserAffinityMask(Thread) ((Thread)->UserAffinity.Mask)
@@ -60,8 +98,310 @@ KiRequestDispatchInterrupt(
 #define KiThreadAffinityMask(Thread) ((Thread)->Affinity)
 #define KiThreadUserAffinityMask(Thread) ((Thread)->UserAffinity)
 #endif
+#define KI_THREAD_AFFINITY_EXTENSION 0
+#define KiThreadAffinity(Thread) (&KiThreadAffinityMask(Thread))
+#define KiThreadUserAffinity(Thread) (&KiThreadUserAffinityMask(Thread))
+#define KiThreadPrimaryGroup(Thread) ((VOID)(Thread), (USHORT)0)
+#define KiSetThreadPrimaryGroup(Thread, Group) ((VOID)(Thread), (VOID)(Group))
+#define KiAttachThreadAffinity(Thread, Storage) ((VOID)(Thread), (VOID)(Storage))
+#endif
 
-/* Convert legacy quantum units to execution-time deadlines. */
+#ifdef KPROCESS_AFFINITY_EX
+#define KI_PROCESS_AFFINITY_EXTENSION sizeof(KI_PROCESS_AFFINITY)
+#define KiProcessAffinity(Process) ((Process)->Affinity->Bitmap)
+#define KiProcessActiveProcessors(Process) ((volatile KAFFINITY *)(Process)->ActiveProcessors->Bitmap)
+#define KiProcessPrimaryGroup(Process) ((Process)->PrimaryGroup)
+#define KiSetProcessPrimaryGroup(Process, Group) ((Process)->PrimaryGroup = (Group))
+
+FORCEINLINE
+VOID
+KiAttachProcessAffinity(
+    _Inout_ PKPROCESS Process,
+    _Out_ PKI_PROCESS_AFFINITY Storage)
+{
+    KiInitializeAffinityStorage(&Storage->Affinity);
+    KiInitializeAffinityStorage(&Storage->ActiveProcessors);
+    Process->Affinity = &Storage->Affinity;
+    Process->ActiveProcessors = &Storage->ActiveProcessors;
+}
+#elif defined(KPROCESS_AFFINITY_EX_EMBEDDED)
+C_ASSERT(KiArchMaximumProcessors() <= KAFFINITY_EX_STATIC_GROUPS * KI_SET_WORD_BITS);
+#define KI_PROCESS_AFFINITY_EXTENSION 0
+#define KiProcessAffinity(Process) ((Process)->Affinity.Bitmap)
+#define KiProcessActiveProcessors(Process) ((volatile KAFFINITY *)(Process)->ActiveProcessors.Bitmap)
+#define KiProcessPrimaryGroup(Process) ((VOID)(Process), (USHORT)0)
+#define KiSetProcessPrimaryGroup(Process, Group) ((VOID)(Process), (VOID)(Group))
+
+FORCEINLINE
+VOID
+KiAttachProcessAffinity(
+    _Inout_ PKPROCESS Process,
+    _In_opt_ PVOID Storage)
+{
+    UNREFERENCED_PARAMETER(Storage);
+    KiInitializeAffinityStorage(&Process->Affinity);
+    KiInitializeAffinityStorage((PKAFFINITY_EX)&Process->ActiveProcessors);
+}
+#else
+#define KI_PROCESS_AFFINITY_EXTENSION 0
+#define KiProcessAffinity(Process) (&(Process)->Affinity)
+#define KiProcessActiveProcessors(Process) ((volatile KAFFINITY *)&(Process)->ActiveProcessors)
+#define KiProcessPrimaryGroup(Process) ((VOID)(Process), (USHORT)0)
+#define KiSetProcessPrimaryGroup(Process, Group) ((VOID)(Process), (VOID)(Group))
+#define KiAttachProcessAffinity(Process, Storage) ((VOID)(Process), (VOID)(Storage))
+#endif
+
+#ifdef KPROCESS_SEED_ARRAYS
+#define KiProcessThreadSeed(Process) ((Process)->ThreadSeed[0])
+#define KiProcessIdealNode(Process) ((Process)->IdealNode[0])
+#else
+#define KiProcessThreadSeed(Process) ((Process)->ThreadSeed)
+#define KiProcessIdealNode(Process) ((Process)->IdealNode)
+#endif
+
+FORCEINLINE
+VOID
+KiClearProcessorSet(
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Set)
+{
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+        Set[Word] = 0;
+}
+
+FORCEINLINE
+VOID
+KiCopyProcessorSet(
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Target,
+    _In_ const volatile KAFFINITY *Source)
+{
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+        Target[Word] = Source[Word];
+}
+
+FORCEINLINE
+BOOLEAN
+KiIsProcessorSetEmpty(
+    _In_ const volatile KAFFINITY *Set)
+{
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        if (Set[Word] != 0)
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+FORCEINLINE
+BOOLEAN
+KiDoProcessorSetsIntersect(
+    _In_ const volatile KAFFINITY *First,
+    _In_ const volatile KAFFINITY *Second)
+{
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        if ((First[Word] & Second[Word]) != 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+FORCEINLINE
+BOOLEAN
+KiAreProcessorSetsEqual(
+    _In_ const volatile KAFFINITY *First,
+    _In_ const volatile KAFFINITY *Second)
+{
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        if (First[Word] != Second[Word])
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+FORCEINLINE
+BOOLEAN
+KiIsProcessorSubset(
+    _In_ const volatile KAFFINITY *Subset,
+    _In_ const volatile KAFFINITY *Set)
+{
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        if ((Subset[Word] & ~Set[Word]) != 0)
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* The three below return whether the result has a processor in it, and the target may be one of the sources */
+FORCEINLINE
+BOOLEAN
+KiAndProcessorSets(
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Target,
+    _In_ const volatile KAFFINITY *First,
+    _In_ const volatile KAFFINITY *Second)
+{
+    KAFFINITY Any = 0;
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        Target[Word] = First[Word] & Second[Word];
+        Any |= Target[Word];
+    }
+
+    return Any != 0;
+}
+
+FORCEINLINE
+BOOLEAN
+KiSubtractProcessorSets(
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Target,
+    _In_ const volatile KAFFINITY *First,
+    _In_ const volatile KAFFINITY *Second)
+{
+    KAFFINITY Any = 0;
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        Target[Word] = First[Word] & ~Second[Word];
+        Any |= Target[Word];
+    }
+
+    return Any != 0;
+}
+
+FORCEINLINE
+BOOLEAN
+KiOrProcessorSets(
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Target,
+    _In_ const volatile KAFFINITY *First,
+    _In_ const volatile KAFFINITY *Second)
+{
+    KAFFINITY Any = 0;
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+    {
+        Target[Word] = First[Word] | Second[Word];
+        Any |= Target[Word];
+    }
+
+    return Any != 0;
+}
+
+FORCEINLINE
+BOOLEAN
+KiIsProcessorInSet(
+    _In_ const volatile KAFFINITY *Set,
+    _In_ ULONG Number)
+{
+    ASSERT(Number < KE_MAXIMUM_PROCESSORS);
+    return (Set[KI_SET_WORD(Number)] & KI_SET_BIT(Number)) != 0;
+}
+
+FORCEINLINE
+VOID
+KiAddProcessorToSet(
+    _Inout_ KAFFINITY *Set,
+    _In_ ULONG Number)
+{
+    ASSERT(Number < KE_MAXIMUM_PROCESSORS);
+    Set[KI_SET_WORD(Number)] |= KI_SET_BIT(Number);
+}
+
+FORCEINLINE
+VOID
+KiRemoveProcessorFromSet(
+    _Inout_ KAFFINITY *Set,
+    _In_ ULONG Number)
+{
+    ASSERT(Number < KE_MAXIMUM_PROCESSORS);
+    Set[KI_SET_WORD(Number)] &= ~KI_SET_BIT(Number);
+}
+
+FORCEINLINE
+BOOLEAN
+KiInterlockedAddProcessorToSet(
+    _Inout_ volatile KAFFINITY *Set,
+    _In_ ULONG Number)
+{
+    ASSERT(Number < KE_MAXIMUM_PROCESSORS);
+    return InterlockedBitTestAndSetAffinity(&Set[KI_SET_WORD(Number)], Number % KI_SET_WORD_BITS) != 0;
+}
+
+FORCEINLINE
+BOOLEAN
+KiInterlockedRemoveProcessorFromSet(
+    _Inout_ volatile KAFFINITY *Set,
+    _In_ ULONG Number)
+{
+    ASSERT(Number < KE_MAXIMUM_PROCESSORS);
+    return InterlockedBitTestAndResetAffinity(&Set[KI_SET_WORD(Number)], Number % KI_SET_WORD_BITS) != 0;
+}
+
+/* Finds the lowest processor of a set that is numbered First or above */
+FORCEINLINE
+BOOLEAN
+KiFindProcessorInSet(
+    _In_ const volatile KAFFINITY *Set,
+    _In_ ULONG First,
+    _Out_ PULONG Number)
+{
+    ULONG Word = KI_SET_WORD(First);
+    KAFFINITY Bits;
+    ULONG Bit;
+
+    if (Word >= KiProcessorSetWords)
+        return FALSE;
+
+    Bits = Set[Word] & ~(KI_SET_BIT(First) - 1);
+    for (;;)
+    {
+        if (BitScanForwardAffinity(&Bit, Bits))
+        {
+            *Number = Word * KI_SET_WORD_BITS + Bit;
+            return TRUE;
+        }
+
+        if (++Word >= KiProcessorSetWords)
+            return FALSE;
+
+        Bits = Set[Word];
+    }
+}
+
+FORCEINLINE
+ULONG
+KiCountProcessorSet(
+    _In_ const volatile KAFFINITY *Set)
+{
+    ULONG Count = 0;
+    ULONG Word;
+
+    for (Word = 0; Word < KiProcessorSetWords; Word++)
+        Count += RtlNumberOfSetBitsUlongPtr(Set[Word]);
+
+    return Count;
+}
+
 #ifdef KI_CYCLE_QUANTUM
 extern ULONG KiCyclesPerClockQuantum;
 
@@ -73,7 +413,6 @@ KiQuantumUnitsToCycles(
     return (ULONGLONG)Quantum * KiCyclesPerClockQuantum;
 }
 
-/* Counter cycles per clock quantum unit. */
 #define KiGetQuantumUnitCycles() ((ULONG)KiCyclesPerClockQuantum)
 
 FORCEINLINE
@@ -175,362 +514,101 @@ KiDecrementThreadQuantum(
     return Quantum <= 0;
 }
 
-/* Quantum is counted in clock units, not counter cycles. */
 #define KiGetQuantumUnitCycles() 0UL
 #endif
 
-//
-// Enters a Guarded Region
-// Compiler barriers keep protected memory accesses inside the APC-disabled
-// interval. This is same-thread APC exclusion, not inter-CPU synchronization.
-//
-#define KeEnterGuardedRegionThread(_Thread)                                 \
-{                                                                           \
-    /* Sanity checks */                                                     \
-    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);                                \
-    ASSERT((_Thread) == KeGetCurrentThread());                              \
-    ASSERT(((_Thread)->SpecialApcDisable <= 0) &&                           \
-           ((_Thread)->SpecialApcDisable != -32768));                       \
-                                                                            \
-    /* Disable Special APCs */                                              \
-    (_Thread)->SpecialApcDisable--;                                         \
-    _ReadWriteBarrier();                                                    \
-}
-
-#define KeEnterGuardedRegion()                                              \
-{                                                                           \
-    PKTHREAD _Thread = KeGetCurrentThread();                                \
-    KeEnterGuardedRegionThread(_Thread);                                    \
-}
-
-//
-// Leaves a Guarded Region
-//
-#define KeLeaveGuardedRegionThread(_Thread)                                 \
-{                                                                           \
-    /* Sanity checks */                                                     \
-    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);                                \
-    ASSERT((_Thread) == KeGetCurrentThread());                              \
-    ASSERT((_Thread)->SpecialApcDisable < 0);                               \
-                                                                            \
-    /* Keep protected accesses before reenabling APC delivery. */           \
-    _ReadWriteBarrier();                                                    \
-    /* Leave region and check if APCs are OK now */                         \
-    if (!(++(_Thread)->SpecialApcDisable))                                  \
-    {                                                                       \
-        /* Check for Kernel APCs on the list */                             \
-        if (!IsListEmpty(&(_Thread)->ApcState.                              \
-                         ApcListHead[KernelMode]))                          \
-        {                                                                   \
-            /* Check for APC Delivery */                                    \
-            KiCheckForKernelApcDelivery();                                  \
-        }                                                                   \
-    }                                                                       \
-}
-
-#define KeLeaveGuardedRegion()                                              \
-{                                                                           \
-    PKTHREAD _Thread = KeGetCurrentThread();                                \
-    KeLeaveGuardedRegionThread(_Thread);                                    \
-}
-
-//
-// Enters a Critical Region
-//
-#define KeEnterCriticalRegionThread(_Thread)                                \
-{                                                                           \
-    /* Sanity checks */                                                     \
-    ASSERT((_Thread) == KeGetCurrentThread());                              \
-    ASSERT(((_Thread)->KernelApcDisable <= 0) &&                            \
-           ((_Thread)->KernelApcDisable != -32768));                        \
-                                                                            \
-    /* Disable Kernel APCs */                                               \
-    (_Thread)->KernelApcDisable--;                                          \
-    _ReadWriteBarrier();                                                    \
-}
-
-#define KeEnterCriticalRegion()                                             \
-{                                                                           \
-    PKTHREAD _Thread = KeGetCurrentThread();                                \
-    KeEnterCriticalRegionThread(_Thread);                                   \
-}
-
-//
-// Leaves a Critical Region
-//
-#define KeLeaveCriticalRegionThread(_Thread)                                \
-{                                                                           \
-    /* Sanity checks */                                                     \
-    ASSERT((_Thread) == KeGetCurrentThread());                              \
-    ASSERT((_Thread)->KernelApcDisable < 0);                                \
-                                                                            \
-    /* Keep protected accesses before reenabling APC delivery. */           \
-    _ReadWriteBarrier();                                                    \
-    /* Enable Kernel APCs */                                                \
-    (_Thread)->KernelApcDisable++;                                          \
-                                                                            \
-    /* Check if Kernel APCs are now enabled */                              \
-    if (!((_Thread)->KernelApcDisable))                                     \
-    {                                                                       \
-        /* Check if we need to request an APC Delivery */                   \
-        if (!(IsListEmpty(&(_Thread)->ApcState.ApcListHead[KernelMode])) && \
-            !((_Thread)->SpecialApcDisable))                                \
-        {                                                                   \
-            /* Check for the right environment */                           \
-            KiCheckForKernelApcDelivery();                                  \
-        }                                                                   \
-    }                                                                       \
-}
-
-#define KeLeaveCriticalRegion()                                             \
-{                                                                           \
-    PKTHREAD _Thread = KeGetCurrentThread();                                \
-    KeLeaveCriticalRegionThread(_Thread);                                   \
-}
-
-#ifndef CONFIG_SMP
-
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
 FORCEINLINE
 VOID
-KiAcquireDispatcherObject(IN DISPATCHER_HEADER* Object)
+KiEnterGuardedRegionThread(
+    _In_ PKTHREAD Thread)
 {
-    UNREFERENCED_PARAMETER(Object);
-}
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    ASSERT(Thread == KeGetCurrentThread());
+    ASSERT(Thread->SpecialApcDisable <= 0 && Thread->SpecialApcDisable != (SHORT)MINSHORT);
 
-FORCEINLINE
-BOOLEAN
-KiTryAcquireDispatcherObject(IN DISPATCHER_HEADER* Object)
-{
-    UNREFERENCED_PARAMETER(Object);
-    return TRUE;
-}
-
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-VOID
-KiReleaseDispatcherObject(IN DISPATCHER_HEADER* Object)
-{
-    UNREFERENCED_PARAMETER(Object);
+    Thread->SpecialApcDisable--;
+    _ReadWriteBarrier();
 }
 
 FORCEINLINE
 VOID
-KiAcquireWaitLock(IN PKPRCB Prcb)
+KiLeaveGuardedRegionThread(
+    _In_ PKTHREAD Thread)
 {
-    UNREFERENCED_PARAMETER(Prcb);
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    ASSERT(Thread == KeGetCurrentThread());
+    ASSERT(Thread->SpecialApcDisable < 0);
+
+    _ReadWriteBarrier();
+    if (++Thread->SpecialApcDisable == 0 && !IsListEmpty(&Thread->ApcState.ApcListHead[KernelMode]))
+        KiCheckForKernelApcDelivery();
 }
 
 FORCEINLINE
 VOID
-KiReleaseWaitLock(IN PKPRCB Prcb)
+KiEnterCriticalRegionThread(
+    _In_ PKTHREAD Thread)
 {
-    UNREFERENCED_PARAMETER(Prcb);
-}
+    ASSERT(Thread == KeGetCurrentThread());
+    ASSERT(Thread->KernelApcDisable <= 0 && Thread->KernelApcDisable != (SHORT)MINSHORT);
 
-FORCEINLINE
-KIRQL
-KiAcquireDispatcherLock(VOID)
-{
-    /* Raise to synch level */
-    return KfRaiseIrql(SYNCH_LEVEL);
-}
-
-FORCEINLINE
-VOID
-KiReleaseDispatcherLock(IN KIRQL OldIrql)
-{
-    /* Just exit the dispatcher */
-    KiExitDispatcher(OldIrql);
+    Thread->KernelApcDisable--;
+    _ReadWriteBarrier();
 }
 
 FORCEINLINE
 VOID
-KiAcquireDispatcherLockAtSynchLevel(VOID)
+KiLeaveCriticalRegionThread(
+    _In_ PKTHREAD Thread)
 {
-    /* This is a no-op at SYNCH_LEVEL for UP systems */
-    ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
-    return;
+    ASSERT(Thread == KeGetCurrentThread());
+    ASSERT(Thread->KernelApcDisable < 0);
+
+    _ReadWriteBarrier();
+    if (++Thread->KernelApcDisable == 0 && Thread->SpecialApcDisable == 0 &&
+        !IsListEmpty(&Thread->ApcState.ApcListHead[KernelMode]))
+    {
+        KiCheckForKernelApcDelivery();
+    }
 }
 
-FORCEINLINE
-VOID
-KiReleaseDispatcherLockFromSynchLevel(VOID)
-{
-    /* This is a no-op at SYNCH_LEVEL for UP systems */
-    return;
-}
+#define KeEnterGuardedRegionThread(Thread) KiEnterGuardedRegionThread(Thread)
 
-//
-// This routine makes the thread deferred ready on the boot CPU.
-//
-FORCEINLINE
-VOID
-KiInsertDeferredReadyList(IN PKTHREAD Thread)
-{
-    /* Set the thread to deferred state */
-    Thread->State = DeferredReady;
+#define KeLeaveGuardedRegionThread(Thread) KiLeaveGuardedRegionThread(Thread)
 
-    /* Make the thread ready immediately */
-    KiDeferredReadyThread(Thread);
-}
+#define KeEnterGuardedRegion() KiEnterGuardedRegionThread(KeGetCurrentThread())
 
-FORCEINLINE
-VOID
-KiRescheduleThread(IN BOOLEAN NewThread,
-                   IN ULONG Cpu)
-{
-    /* This is meaningless on UP systems */
-    UNREFERENCED_PARAMETER(NewThread);
-    UNREFERENCED_PARAMETER(Cpu);
-}
+#define KeLeaveGuardedRegion() KiLeaveGuardedRegionThread(KeGetCurrentThread())
 
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-VOID
-KiSetThreadSwapBusy(IN PKTHREAD Thread)
-{
-    UNREFERENCED_PARAMETER(Thread);
-}
+#define KeEnterCriticalRegion() KiEnterCriticalRegionThread(KeGetCurrentThread())
 
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-VOID
-KiAcquirePrcbLock(IN PKPRCB Prcb)
-{
-    UNREFERENCED_PARAMETER(Prcb);
-}
-
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-VOID
-KiReleasePrcbLock(IN PKPRCB Prcb)
-{
-    UNREFERENCED_PARAMETER(Prcb);
-}
-
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-VOID
-KiAcquireThreadLock(IN PKTHREAD Thread)
-{
-    UNREFERENCED_PARAMETER(Thread);
-}
-
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-VOID
-KiReleaseThreadLock(IN PKTHREAD Thread)
-{
-    UNREFERENCED_PARAMETER(Thread);
-}
-
-//
-// This routine protects against multiple CPU acquires, it's meaningless on UP.
-//
-FORCEINLINE
-BOOLEAN
-KiTryThreadLock(IN PKTHREAD Thread)
-{
-    UNREFERENCED_PARAMETER(Thread);
-    return FALSE;
-}
-
-FORCEINLINE
-VOID
-KiCheckDeferredReadyList(IN PKPRCB Prcb)
-{
-    /* There are no deferred ready lists on UP systems */
-    UNREFERENCED_PARAMETER(Prcb);
-}
-
-FORCEINLINE
-VOID
-KiRequestApcInterrupt(IN BOOLEAN NeedApc,
-                      IN UCHAR Processor)
-{
-    /* We deliver instantly on UP */
-    UNREFERENCED_PARAMETER(NeedApc);
-    UNREFERENCED_PARAMETER(Processor);
-}
-
-FORCEINLINE
-PKSPIN_LOCK_QUEUE
-KiAcquireTimerLock(IN ULONG Hand)
-{
-#ifndef _M_ARM64
-    ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
-#endif
-
-    /* Nothing to do on UP */
-    UNREFERENCED_PARAMETER(Hand);
-    return NULL;
-}
-
-FORCEINLINE
-VOID
-KiReleaseTimerLock(IN PKSPIN_LOCK_QUEUE LockQueue)
-{
-#ifndef _M_ARM64
-    ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
-#endif
-
-    /* Nothing to do on UP */
-    UNREFERENCED_PARAMETER(LockQueue);
-}
-
-#else
+#define KeLeaveCriticalRegion() KiLeaveCriticalRegionThread(KeGetCurrentThread())
 
 FORCEINLINE
 VOID
 KiAcquireDispatcherObject(IN DISPATCHER_HEADER* Object)
 {
-    /* Make sure we're at a safe level to touch the lock */
+
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
 
-    /* Start acquire loop */
     while (InterlockedOr(&Object->Lock, KOBJECT_LOCK_BIT) & KOBJECT_LOCK_BIT)
     {
-        /* Loop until the other CPU releases it */
+
         do
         {
-            /* Let the CPU know that this is a loop */
+
             YieldProcessor();
         } while (Object->Lock & KOBJECT_LOCK_BIT);
     }
 }
 
 FORCEINLINE
-BOOLEAN
-KiTryAcquireDispatcherObject(IN DISPATCHER_HEADER* Object)
-{
-    ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
-
-    return !(InterlockedOr(&Object->Lock, KOBJECT_LOCK_BIT) & KOBJECT_LOCK_BIT);
-}
-
-FORCEINLINE
 VOID
 KiReleaseDispatcherObject(IN DISPATCHER_HEADER* Object)
 {
-    /* Make sure we're at a safe level to touch the lock */
+
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
 
-    /* Release it */
     InterlockedAnd(&Object->Lock, ~KOBJECT_LOCK_BIT);
 }
 
@@ -541,8 +619,7 @@ KiAcquireWaitLock(IN PKPRCB Prcb)
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
 
 #if defined(_M_IX86)
-    /* The x86 KPRCB has no dedicated WaitLock, so serialize its wait list
-     * with the existing PRCB lock without changing the public layout. */
+
     while (InterlockedExchange((PLONG)&Prcb->PrcbLock, 1) != 0)
     {
         while (*(volatile LONG*)&Prcb->PrcbLock != 0) YieldProcessor();
@@ -568,57 +645,37 @@ KiReleaseWaitLock(IN PKPRCB Prcb)
 }
 
 FORCEINLINE
+BOOLEAN
+KiTryAcquireDispatcherObject(IN DISPATCHER_HEADER* Object)
+{
+    ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
+
+    return (BOOLEAN)((InterlockedOr(&Object->Lock, KOBJECT_LOCK_BIT) & KOBJECT_LOCK_BIT) == 0);
+}
+
+FORCEINLINE
+BOOLEAN
+KiIsDispatcherObjectLocked(IN DISPATCHER_HEADER* Object)
+{
+    return (BOOLEAN)((Object->Lock & KOBJECT_LOCK_BIT) != 0);
+}
+
+/* Nothing is taken on the way in: each object, thread, processor and timer bucket has its own lock, and SYNCH_LEVEL keeps the caller on its processor */
+FORCEINLINE
 KIRQL
-KiAcquireDispatcherLock(VOID)
+KiEnterDispatcher(VOID)
 {
-    /* Raise to synchronization level and acquire the dispatcher lock */
-    return KeAcquireQueuedSpinLockRaiseToSynch(LockQueueDispatcherLock);
+    return KeRaiseIrqlToSynchLevel();
 }
 
-FORCEINLINE
-VOID
-KiReleaseDispatcherLock(IN KIRQL OldIrql)
-{
-    /* First release the lock */
-    KeReleaseQueuedSpinLockFromDpcLevel(&KeGetCurrentPrcb()->
-                                        LockQueue[LockQueueDispatcherLock]);
-
-    /* Then exit the dispatcher */
-    KiExitDispatcher(OldIrql);
-}
-
-FORCEINLINE
-VOID
-KiAcquireDispatcherLockAtSynchLevel(VOID)
-{
-    /* Acquire the dispatcher lock */
-    ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
-    KeAcquireQueuedSpinLockAtDpcLevel(&KeGetCurrentPrcb()->
-                                      LockQueue[LockQueueDispatcherLock]);
-}
-
-FORCEINLINE
-VOID
-KiReleaseDispatcherLockFromSynchLevel(VOID)
-{
-    /* Release the dispatcher lock */
-    KeReleaseQueuedSpinLockFromDpcLevel(&KeGetCurrentPrcb()->
-                                        LockQueue[LockQueueDispatcherLock]);
-}
-
-//
-// This routine inserts a thread into the deferred ready list of the current CPU
-//
 FORCEINLINE
 VOID
 KiInsertDeferredReadyList(IN PKTHREAD Thread)
 {
     PKPRCB Prcb = KeGetCurrentPrcb();
 
-    /* The owning PRCB list identifies the deferred processor. */
     Thread->State = DeferredReady;
 
-    /* Add it on the list */
     PushEntryList(&Prcb->DeferredReadyListHead, &Thread->SwapListEntry);
 }
 
@@ -627,142 +684,84 @@ VOID
 KiRescheduleThread(IN BOOLEAN NewThread,
                    IN ULONG Cpu)
 {
-    /* Check if a new thread needs to be scheduled on a different CPU */
+
     if ((NewThread) && !(KeGetCurrentPrcb()->Number == Cpu))
     {
-        /* Send an IPI to request delivery */
-        KiIpiSend(AFFINITY_MASK(Cpu), IPI_DPC);
+
+        KiIpiSendProcessor(Cpu, IPI_DPC);
     }
 }
 
-//
-// This routine sets the current thread in a swap busy state, which ensure that
-// nobody else tries to swap it concurrently.
-//
 FORCEINLINE
 VOID
 KiSetThreadSwapBusy(IN PKTHREAD Thread)
 {
-#if (NTDDI_VERSION < NTDDI_WIN7)
-    /* Make sure nobody already set it */
-    ASSERT(Thread->SwapBusy == FALSE);
 
-    /* Set it ourselves */
-    Thread->SwapBusy = TRUE;
-#else
-    /* Win7+ removed SwapBusy from KTHREAD; swap synchronization is
-     * handled through ThreadLock and the dispatcher database lock. */
     UNREFERENCED_PARAMETER(Thread);
-#endif
 }
 
-//
-// This routine acquires the PRCB lock so that only one caller can touch
-// volatile PRCB data.
-//
-// Since this is a simple optimized spin-lock, it must only be acquired
-// at dispatcher level or higher!
-//
 FORCEINLINE
 VOID
-KiAcquirePrcbLock(IN PKPRCB Prcb)
+KiAcquireFlagLock(
+    _Inout_ volatile KSPIN_LOCK *Lock)
 {
-    /* Make sure we're at a safe level to touch the PRCB lock */
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
 
-    /* Start acquire loop */
-    for (;;)
+    while (InterlockedExchange((PLONG)Lock, 1) != 0)
     {
-        /* Acquire the lock and break out if we acquired it first */
-        if (!InterlockedExchange((PLONG)&Prcb->PrcbLock, 1)) break;
-
-        /* Loop until the other CPU releases it */
-        do
-        {
-            /* Let the CPU know that this is a loop */
+        while (*Lock != 0)
             YieldProcessor();
-        } while (Prcb->PrcbLock);
     }
 }
 
-//
-// This routine releases the PRCB lock so that other callers can touch
-// volatile PRCB data.
-//
-// Since this is a simple optimized spin-lock, it must be be only acquired
-// at dispatcher level or higher!
-//
 FORCEINLINE
 VOID
-KiReleasePrcbLock(IN PKPRCB Prcb)
+KiReleaseFlagLock(
+    _Inout_ volatile KSPIN_LOCK *Lock)
 {
-    /* Make sure we are above dispatch and the lock is acquired! */
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
-    ASSERT(Prcb->PrcbLock != 0);
+    ASSERT(*Lock != 0);
 
-    /* Release it */
-    InterlockedAnd((PLONG)&Prcb->PrcbLock, 0);
-}
-
-//
-// This routine acquires the thread lock so that only one caller can touch
-// volatile thread data.
-//
-// Since this is a simple optimized spin-lock, it must be be only acquired
-// at dispatcher level or higher!
-//
-FORCEINLINE
-VOID
-KiAcquireThreadLock(IN PKTHREAD Thread)
-{
-    /* Make sure we're at a safe level to touch the thread lock */
-    ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
-
-    /* Start acquire loop */
-    for (;;)
-    {
-        /* Acquire the lock and break out if we acquired it first */
-        if (!InterlockedExchange((PLONG)&Thread->ThreadLock, 1)) break;
-
-        /* Loop until the other CPU releases it */
-        do
-        {
-            /* Let the CPU know that this is a loop */
-            YieldProcessor();
-        } while (Thread->ThreadLock);
-    }
-}
-
-//
-// This routine releases the thread lock so that other callers can touch
-// volatile thread data.
-//
-// Since this is a simple optimized spin-lock, it must be be only acquired
-// at dispatcher level or higher!
-//
-FORCEINLINE
-VOID
-KiReleaseThreadLock(IN PKTHREAD Thread)
-{
-    /* Make sure we are still above dispatch */
-    ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
-
-    /* Release it */
-    InterlockedAnd((PLONG)&Thread->ThreadLock, 0);
+    InterlockedAnd((PLONG)Lock, 0);
 }
 
 FORCEINLINE
-BOOLEAN
-KiTryThreadLock(IN PKTHREAD Thread)
+VOID
+KiAcquirePrcbLock(
+    _Inout_ PKPRCB Prcb)
 {
-    return InterlockedCompareExchange((PLONG)&Thread->ThreadLock, 1, 0) != 0;
+    KiAcquireFlagLock(&Prcb->PrcbLock);
+}
+
+FORCEINLINE
+VOID
+KiReleasePrcbLock(
+    _Inout_ PKPRCB Prcb)
+{
+    KiReleaseFlagLock(&Prcb->PrcbLock);
+}
+
+FORCEINLINE
+VOID
+KiAcquireThreadLock(
+    _Inout_ PKTHREAD Thread)
+{
+    KiAcquireFlagLock(&Thread->ThreadLock);
+}
+
+FORCEINLINE
+VOID
+KiReleaseThreadLock(
+    _Inout_ PKTHREAD Thread)
+{
+    KiReleaseFlagLock(&Thread->ThreadLock);
 }
 
 FORCEINLINE
 VOID
 KiCheckDeferredReadyList(IN PKPRCB Prcb)
 {
-    /* Scan the deferred ready lists if required */
+
     if (Prcb->DeferredReadyListHead.Next) KiProcessDeferredReadyList(Prcb);
 }
 
@@ -771,18 +770,18 @@ VOID
 KiRequestApcInterrupt(IN BOOLEAN NeedApc,
                       IN UCHAR Processor)
 {
-    /* Check if we need to request APC delivery */
+
     if (NeedApc)
     {
-        /* Check if it's on another CPU */
+
         if (KeGetCurrentPrcb()->Number != Processor)
         {
-            /* Send an IPI to request delivery */
-            KiIpiSend(AFFINITY_MASK(Processor), IPI_APC);
+
+            KiIpiSendProcessor(Processor, IPI_APC);
         }
         else
         {
-            /* Request a software interrupt */
+
             HalRequestSoftwareInterrupt(APC_LEVEL);
         }
     }
@@ -796,14 +795,11 @@ KiAcquireTimerLock(IN ULONG Hand)
     ULONG LockIndex;
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
 
-    /* Get the lock index */
     LockIndex = Hand >> LOCK_QUEUE_TIMER_LOCK_SHIFT;
     LockIndex &= (LOCK_QUEUE_TIMER_TABLE_LOCKS - 1);
 
-    /* Now get the lock */
     LockQueue = KiPrcbTimerTableLockQueue(KeGetCurrentPrcb(), LockIndex);
 
-    /* Acquire it and return */
     KeAcquireQueuedSpinLockAtDpcLevel(LockQueue);
     return LockQueue;
 }
@@ -814,22 +810,7 @@ KiReleaseTimerLock(IN PKSPIN_LOCK_QUEUE LockQueue)
 {
     ASSERT(KeGetCurrentIrql() >= DISPATCH_LEVEL);
 
-    /* Release the lock */
     KeReleaseQueuedSpinLockFromDpcLevel(LockQueue);
-}
-
-#endif
-
-FORCEINLINE
-VOID
-KiClearThreadSwapBusy(IN PKTHREAD Thread)
-{
-#if defined(CONFIG_SMP) && (NTDDI_VERSION < NTDDI_WIN7)
-    KeMemoryBarrier();
-    Thread->SwapBusy = FALSE;
-#else
-    UNREFERENCED_PARAMETER(Thread);
-#endif
 }
 
 FORCEINLINE
@@ -837,7 +818,7 @@ VOID
 KiAcquireApcLockRaiseToSynch(IN PKTHREAD Thread,
                  IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Acquire the lock and raise to synchronization level */
+
     KeAcquireInStackQueuedSpinLockRaiseToSynch(&Thread->ApcQueueLock, Handle);
 }
 
@@ -846,25 +827,16 @@ VOID
 KiAcquireApcLockAtSynchLevel(IN PKTHREAD Thread,
                            IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Acquire the lock */
+
     ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&Thread->ApcQueueLock, Handle);
 }
 
 FORCEINLINE
 VOID
-KiAcquireApcLockRaiseToDpc(IN PKTHREAD Thread,
-                           IN PKLOCK_QUEUE_HANDLE Handle)
-{
-    /* Acquire the lock */
-    KeAcquireInStackQueuedSpinLock(&Thread->ApcQueueLock, Handle);
-}
-
-FORCEINLINE
-VOID
 KiReleaseApcLock(IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Release the lock */
+
     KeReleaseInStackQueuedSpinLock(Handle);
 }
 
@@ -872,7 +844,7 @@ FORCEINLINE
 VOID
 KiReleaseApcLockFromSynchLevel(IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Release the lock */
+
     KeReleaseInStackQueuedSpinLockFromDpcLevel(Handle);
 }
 
@@ -881,7 +853,7 @@ VOID
 KiAcquireProcessLockRaiseToSynch(IN PKPROCESS Process,
                      IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Acquire the lock and raise to synchronization level */
+
     KeAcquireInStackQueuedSpinLockRaiseToSynch(&Process->ProcessLock, Handle);
 }
 
@@ -889,7 +861,7 @@ FORCEINLINE
 VOID
 KiReleaseProcessLock(IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Release the lock and restore previous IRQL */
+
     KeReleaseInStackQueuedSpinLock(Handle);
 }
 
@@ -897,7 +869,7 @@ FORCEINLINE
 VOID
 KiReleaseProcessLockFromSynchLevel(IN PKLOCK_QUEUE_HANDLE Handle)
 {
-    /* Release the lock without lowering IRQL */
+
     KeReleaseInStackQueuedSpinLockFromDpcLevel(Handle);
 }
 
@@ -906,15 +878,15 @@ VOID
 KiAcquireDeviceQueueLock(IN PKDEVICE_QUEUE DeviceQueue,
                          IN PKLOCK_QUEUE_HANDLE DeviceLock)
 {
-    /* Check if we were called from a threaded DPC */
+
     if (KiIsDpcThreadActive(KeGetCurrentPrcb()))
     {
-        /* Lock the Queue, we're not at DPC level */
+
         KeAcquireInStackQueuedSpinLock(&DeviceQueue->Lock, DeviceLock);
     }
     else
     {
-        /* We must be at DPC level, acquire the lock safely */
+
         ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
         KeAcquireInStackQueuedSpinLockAtDpcLevel(&DeviceQueue->Lock,
                                                  DeviceLock);
@@ -925,142 +897,93 @@ FORCEINLINE
 VOID
 KiReleaseDeviceQueueLock(IN PKLOCK_QUEUE_HANDLE DeviceLock)
 {
-    /* Check if we were called from a threaded DPC */
+
     if (KiIsDpcThreadActive(KeGetCurrentPrcb()))
     {
-        /* Unlock the Queue, we're not at DPC level */
+
         KeReleaseInStackQueuedSpinLock(DeviceLock);
     }
     else
     {
-        /* We must be at DPC level, release the lock safely */
+
         ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
         KeReleaseInStackQueuedSpinLockFromDpcLevel(DeviceLock);
     }
 }
 
-//
-// Satisfies the wait of a mutant dispatcher object
-//
-#define KiSatisfyMutantWait(Object, Thread)                                 \
-{                                                                           \
-    /* Decrease the Signal State */                                         \
-    (Object)->Header.SignalState--;                                         \
-                                                                            \
-    /* Check if it's now non-signaled */                                    \
-    if (!(Object)->Header.SignalState)                                      \
-    {                                                                       \
-        /* Set the Owner Thread */                                          \
-        (Object)->OwnerThread = Thread;                                     \
-                                                                            \
-        /* Disable APCs if needed */                                        \
-        Thread->KernelApcDisable = Thread->KernelApcDisable -               \
-                                   (Object)->ApcDisable;                    \
-                                                                            \
-        /* Check if it's abandoned */                                       \
-        if ((Object)->Abandoned)                                            \
-        {                                                                   \
-            /* Unabandon it */                                              \
-            (Object)->Abandoned = FALSE;                                    \
-                                                                            \
-            /* Return Status */                                             \
-            Thread->WaitStatus = STATUS_ABANDONED;                          \
-        }                                                                   \
-                                                                            \
-        /* Insert it into the Mutant List */                                \
-        InsertHeadList(Thread->MutantListHead.Blink,                        \
-                       &(Object)->MutantListEntry);                         \
-    }                                                                       \
+FORCEINLINE
+VOID
+KiSatisfyMutantWait(
+    _Inout_ PKMUTANT Mutant,
+    _Inout_ PKTHREAD Thread)
+{
+    if (--Mutant->Header.SignalState != 0)
+        return;
+
+    Mutant->OwnerThread = Thread;
+    Thread->KernelApcDisable -= Mutant->ApcDisable;
+    if (Mutant->Abandoned)
+    {
+        Mutant->Abandoned = FALSE;
+        Thread->WaitStatus = STATUS_ABANDONED;
+    }
+
+    InsertHeadList(Thread->MutantListHead.Blink, &Mutant->MutantListEntry);
 }
 
-//
-// Satisfies the wait of any nonmutant dispatcher object
-//
-#define KiSatisfyNonMutantWait(Object)                                      \
-{                                                                           \
-    if (((Object)->Header.Type & TIMER_OR_EVENT_TYPE) ==                    \
-             EventSynchronizationObject)                                    \
-    {                                                                       \
-        /* Synchronization Timers and Events just get un-signaled */        \
-        (Object)->Header.SignalState = 0;                                   \
-    }                                                                       \
-    else if (((Object)->Header.Type & KOBJECT_TYPE_MASK) ==                 \
-             SemaphoreObject)                                               \
-    {                                                                       \
-        /* These ones can have multiple states, so we only decrease it */   \
-        (Object)->Header.SignalState--;                                     \
-    }                                                                       \
+FORCEINLINE
+VOID
+KiSatisfyNonMutantWait(
+    _Inout_ PVOID Object)
+{
+    PDISPATCHER_HEADER Header = Object;
+
+    if ((Header->Type & TIMER_OR_EVENT_TYPE) == EventSynchronizationObject)
+        Header->SignalState = 0;
+    else if ((Header->Type & KOBJECT_TYPE_MASK) == SemaphoreObject)
+        Header->SignalState--;
 }
 
-//
-// Satisfies the wait of any dispatcher object
-//
-#define KiSatisfyObjectWait(Object, Thread)                                 \
-{                                                                           \
-    /* Special case for Mutants */                                          \
-    if (((Object)->Header.Type & KOBJECT_TYPE_MASK) == MutantObject)        \
-    {                                                                       \
-        KiSatisfyMutantWait((Object), (Thread));                            \
-    }                                                                       \
-    else                                                                    \
-    {                                                                       \
-        KiSatisfyNonMutantWait(Object);                                     \
-    }                                                                       \
+FORCEINLINE
+VOID
+KiSatisfyObjectWait(
+    _Inout_ PVOID Object,
+    _Inout_ PKTHREAD Thread)
+{
+    if ((((PDISPATCHER_HEADER)Object)->Type & KOBJECT_TYPE_MASK) == MutantObject)
+        KiSatisfyMutantWait(Object, Thread);
+    else
+        KiSatisfyNonMutantWait(Object);
 }
 
-//
-// Recalculates the due time
-//
 FORCEINLINE
 PLARGE_INTEGER
 KiRecalculateDueTime(IN PLARGE_INTEGER OriginalDueTime,
                      IN PLARGE_INTEGER DueTime,
                      IN OUT PLARGE_INTEGER NewDueTime)
 {
-    /* Don't do anything for absolute waits */
+
     if (OriginalDueTime->QuadPart >= 0) return OriginalDueTime;
 
-    /* Otherwise, query the interrupt time and recalculate */
     NewDueTime->QuadPart = (LONGLONG)((ULONGLONG)KiQueryInterruptTimePrecise(NULL, FALSE) -
                                       (ULONGLONG)DueTime->QuadPart);
     return NewDueTime;
 }
 
-//
-// Determines whether a thread should be added to the wait list
-//
 FORCEINLINE
 BOOLEAN
-KiCheckThreadStackSwap(IN PKTHREAD Thread,
-                       IN KPROCESSOR_MODE WaitMode)
+KiCheckThreadStackSwap(
+    _In_ PKTHREAD Thread,
+    _In_ KPROCESSOR_MODE WaitMode)
 {
-    /* Check the required conditions */
-    if ((WaitMode != KernelMode) &&
-        (Thread->EnableStackSwap) &&
-        (Thread->Priority >= (LOW_REALTIME_PRIORITY + 9)))
-    {
-        /* We are go for swap */
-        return TRUE;
-    }
-    else
-    {
-        /* Don't swap the thread */
-        return FALSE;
-    }
+    return (BOOLEAN)(WaitMode != KernelMode && Thread->EnableStackSwap &&
+                     Thread->Priority >= LOW_REALTIME_PRIORITY + 9);
 }
 
-//
-// Adds a thread to the wait list
-//
 #define KiAddThreadToWaitList(Thread, Swappable)                            \
 {                                                                           \
-    /* Make sure it's swappable */                                          \
     if (Swappable)                                                          \
     {                                                                       \
-        /* Insert it into the PRCB's List under the PRCB wait lock. Publish  \
-         * WaitPrcb and the list link together inside the lock: WaitPrcb is  \
-         * the membership token (not Flink, which is also the ready-queue    \
-         * link), so a lock-free reader must never see one without the other.*/\
         PKPRCB _WaitPrcb = KeGetCurrentPrcb();                              \
         KiAcquireWaitLock(_WaitPrcb);                                       \
         Thread->WaitPrcb = _WaitPrcb;                                       \
@@ -1070,52 +993,41 @@ KiCheckThreadStackSwap(IN PKTHREAD Thread,
     }                                                                       \
 }
 
-//
-// Checks if a wait in progress should be interrupted by APCs or an alertable
-// state.
-//
 FORCEINLINE
 NTSTATUS
-KiCheckAlertability(IN PKTHREAD Thread,
-                    IN BOOLEAN Alertable,
-                    IN KPROCESSOR_MODE WaitMode)
+KiCheckAlertability(
+    _Inout_ PKTHREAD Thread,
+    _In_ BOOLEAN Alertable,
+    _In_ KPROCESSOR_MODE WaitMode)
 {
-    UCHAR WaitModeIndex;
     NTSTATUS Status = STATUS_WAIT_0;
 
-    ASSERT((WaitMode == KernelMode) || (WaitMode == UserMode));
-    if (!Alertable && (WaitMode == KernelMode)) return STATUS_WAIT_0;
-    WaitModeIndex = (UCHAR)WaitMode;
+    ASSERT(WaitMode == KernelMode || WaitMode == UserMode);
+
+    if (!Alertable && WaitMode == KernelMode)
+        return STATUS_WAIT_0;
+
     KiAcquireThreadLock(Thread);
 
-    /* Check if the wait is alertable */
-    if (Alertable)
+    if (!Alertable)
     {
-        /* It is, first check if the thread is alerted in this mode */
-        if (Thread->Alerted[WaitModeIndex])
-        {
-            /* It is, so bail out of the wait */
-            Thread->Alerted[WaitModeIndex] = FALSE;
-            Status = STATUS_ALERTED;
-        }
-        else if ((WaitMode != KernelMode) &&
-                (!IsListEmpty(&Thread->ApcState.ApcListHead[UserMode])))
-        {
-            /* It's isn't, but this is a user wait with queued user APCs */
-            Thread->ApcState.UserApcPending = TRUE;
+        if (Thread->ApcState.UserApcPending)
             Status = STATUS_USER_APC;
-        }
-        else if (Thread->Alerted[KernelMode])
-        {
-            /* It isn't that either, but we're alered in kernel mode */
-            Thread->Alerted[KernelMode] = FALSE;
-            Status = STATUS_ALERTED;
-        }
     }
-    else if ((WaitMode != KernelMode) && (Thread->ApcState.UserApcPending))
+    else if (Thread->Alerted[(UCHAR)WaitMode])
     {
-        /* Not alertable, but this is a user wait with pending user APCs */
+        Thread->Alerted[(UCHAR)WaitMode] = FALSE;
+        Status = STATUS_ALERTED;
+    }
+    else if (WaitMode == UserMode && !IsListEmpty(&Thread->ApcState.ApcListHead[UserMode]))
+    {
+        Thread->ApcState.UserApcPending = TRUE;
         Status = STATUS_USER_APC;
+    }
+    else if (Thread->Alerted[KernelMode])
+    {
+        Thread->Alerted[KernelMode] = FALSE;
+        Status = STATUS_ALERTED;
     }
 
     KiReleaseThreadLock(Thread);
@@ -1129,91 +1041,67 @@ KiComputeTimerTableIndex(IN ULONGLONG DueTime)
     return (DueTime / KeMaximumIncrement) & (TIMER_TABLE_SIZE - 1);
 }
 
-//
-// Called from KiCompleteTimer, KiInsertTreeTimer, KeSetSystemTime
-// to remove timer entries
-// See Windows HPI blog for more information.
 FORCEINLINE
 VOID
-KiRemoveEntryTimer(IN PKTIMER Timer)
+KiUnlinkTimerFromTable(
+    _Inout_ PKTIMER Timer,
+    _Inout_ PKTIMER_TABLE_ENTRY TableEntry)
 {
-    ULONG Hand;
-    PKTIMER_TABLE_ENTRY TableEntry;
-    BOOLEAN WasHead;
+    BOOLEAN WasFirst = (BOOLEAN)(TableEntry->Entry.Flink == &Timer->TimerListEntry);
 
-    /* Remove the timer from the timer list and check if it's empty */
-    Hand = KiComputeTimerTableIndex(Timer->DueTime.QuadPart);
-    ASSERT(Hand < TIMER_TABLE_SIZE);
-    ASSERT(Timer->Header.Hand == (UCHAR)Hand);
-    ASSERT(Timer->TimerListEntry.Flink != NULL && Timer->TimerListEntry.Blink != NULL);
     ASSERT(Timer->TimerListEntry.Flink->Blink == &Timer->TimerListEntry);
     ASSERT(Timer->TimerListEntry.Blink->Flink == &Timer->TimerListEntry);
-    TableEntry = &KiTimerTableListHead[Hand];
-    WasHead = (TableEntry->Entry.Flink == &Timer->TimerListEntry);
+
     if (RemoveEntryList(&Timer->TimerListEntry))
     {
-        /* Get the respective timer table entry */
-        if (&TableEntry->Entry == TableEntry->Entry.Flink)
-        {
-            /* Set the entry to an infinite absolute time */
-            TableEntry->Time.HighPart = 0xFFFFFFFF;
-        }
+        TableEntry->Time.HighPart = 0xFFFFFFFF;
     }
-    else if (WasHead)
+    else if (WasFirst)
     {
-        ASSERT(!IsListEmpty(&TableEntry->Entry));
         TableEntry->Time.QuadPart =
             CONTAINING_RECORD(TableEntry->Entry.Flink, KTIMER, TimerListEntry)->DueTime.QuadPart;
     }
 
-    /* Clear the list entries on dbg builds so we can tell the timer is gone */
-#if DBG
     Timer->TimerListEntry.Flink = NULL;
     Timer->TimerListEntry.Blink = NULL;
-#endif
 }
 
-//
-// Called by Wait and Queue code to insert a timer for dispatching.
-// Also called by KeSetTimerEx to insert a timer from the caller.
-//
 FORCEINLINE
 VOID
-KxInsertTimer(IN PKTIMER Timer,
-              IN ULONG Hand)
+KiRemoveEntryTimer(
+    _Inout_ PKTIMER Timer)
+{
+    ULONG Hand = KiComputeTimerTableIndex(Timer->DueTime.QuadPart);
+
+    ASSERT(Hand < TIMER_TABLE_SIZE);
+    ASSERT(Timer->Header.Hand == (UCHAR)Hand);
+    ASSERT(Timer->TimerListEntry.Flink != NULL && Timer->TimerListEntry.Blink != NULL);
+
+    KiUnlinkTimerFromTable(Timer, &KiTimerTableListHead[Hand]);
+}
+
+FORCEINLINE
+VOID
+KxInsertTimer(
+    _Inout_ PKTIMER Timer,
+    _In_ ULONG Hand)
 {
     PKSPIN_LOCK_QUEUE LockQueue;
+
     ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
+    ASSERT(KiIsDispatcherObjectLocked(&Timer->Header));
 
-    /* The caller owns the timer object; acquire its table lock second */
     LockQueue = KiAcquireTimerLock(Hand);
-
-    if (!Timer->Header.Inserted)
+    if (Timer->Header.Inserted && KiInsertTimerTable(Timer, Hand))
     {
-        KiReleaseTimerLock(LockQueue);
-        KiReleaseDispatcherObject(&Timer->Header);
+        KiCompleteTimer(Timer, LockQueue);
         return;
     }
 
-    /* Try to insert the timer */
-    if (KiInsertTimerTable(Timer, Hand))
-    {
-        /* Complete it */
-        KiCompleteTimer(Timer, LockQueue);
-    }
-    else
-    {
-        /* The timer is table-owned; release both locks */
-        KiReleaseTimerLock(LockQueue);
-        KiReleaseDispatcherObject(&Timer->Header);
-    }
+    KiReleaseTimerLock(LockQueue);
+    KiReleaseDispatcherObject(&Timer->Header);
 }
 
-/*
- * Arms a thread's own wait timer. A deadline that passes before the timer is
- * in the table is not signalled here, because its thread has not started to
- * wait yet: the timer is taken back out and the thread reports the timeout.
- */
 FORCEINLINE
 BOOLEAN
 KxInsertThreadWaitTimer(IN PKTIMER Timer,
@@ -1224,6 +1112,7 @@ KxInsertThreadWaitTimer(IN PKTIMER Timer,
 
     ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
     ASSERT(Timer->Header.Inserted);
+    ASSERT(KiIsDispatcherObjectLocked(&Timer->Header));
 
     LockQueue = KiAcquireTimerLock(Hand);
 
@@ -1240,81 +1129,51 @@ KxInsertThreadWaitTimer(IN PKTIMER Timer,
 }
 
 FORCEINLINE
-VOID
-KxInsertTimerNoRelease(IN PKTIMER Timer,
-                       IN ULONG Hand)
+BOOLEAN
+KiDueTimeToDeadline(
+    _In_ LARGE_INTEGER DueTime,
+    _Out_ PBOOLEAN Absolute,
+    _Out_ PULONGLONG Deadline)
 {
-    PKSPIN_LOCK_QUEUE LockQueue;
-    ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
+    LARGE_INTEGER Now;
 
-    /* Establish the same object-to-table lock order as timer setters */
-    KiAcquireDispatcherObject(&Timer->Header);
-    LockQueue = KiAcquireTimerLock(Hand);
-
-    if (!Timer->Header.Inserted)
+    /* A non-negative due time is an absolute system time, a negative one an interval */
+    *Absolute = (BOOLEAN)(DueTime.HighPart >= 0);
+    if (*Absolute)
     {
-        KiReleaseTimerLock(LockQueue);
-        KiReleaseDispatcherObject(&Timer->Header);
-        return;
+        KeQuerySystemTimePrecise(&Now);
+        DueTime.QuadPart = Now.QuadPart - DueTime.QuadPart;
+        if (DueTime.HighPart >= 0)
+            return FALSE;
     }
 
-    if (KiInsertTimerTable(Timer, Hand))
-    {
-        KiCompleteTimer(Timer, LockQueue);
-    }
-    else
-    {
-        KiReleaseTimerLock(LockQueue);
-        KiReleaseDispatcherObject(&Timer->Header);
-    }
+    *Deadline = (ULONGLONG)KiQueryInterruptTimePrecise(NULL, FALSE) - (ULONGLONG)DueTime.QuadPart;
+    return TRUE;
 }
 
-//
-// Called by KeSetTimerEx and KiInsertTreeTimer to calculate Due Time
-// See the Windows HPI Blog for more information
-//
 FORCEINLINE
 BOOLEAN
-KiComputeDueTime(IN PKTIMER Timer,
-                 IN LARGE_INTEGER DueTime,
-                 OUT PULONG Hand)
+KiComputeDueTime(
+    _Inout_ PKTIMER Timer,
+    _In_ LARGE_INTEGER DueTime,
+    _Out_ PULONG Hand)
 {
-    LARGE_INTEGER InterruptTime, SystemTime, DifferenceTime;
+    ULONGLONG Deadline = 0;
+    BOOLEAN Absolute;
 
-    /* Convert to relative time if needed */
-    Timer->Header.Absolute = FALSE;
-    if (DueTime.HighPart >= 0)
+    if (!KiDueTimeToDeadline(DueTime, &Absolute, &Deadline))
     {
-        /* Get System Time */
-        KeQuerySystemTimePrecise(&SystemTime);
-
-        /* Do the conversion */
-        DifferenceTime.QuadPart = SystemTime.QuadPart - DueTime.QuadPart;
-
-        /* Make sure it hasn't already expired */
         Timer->Header.Absolute = TRUE;
-        if (DifferenceTime.HighPart >= 0)
-        {
-            /* Cancel everything */
-            Timer->Header.SignalState = TRUE;
-            Timer->Header.Hand = 0;
-            Timer->DueTime.QuadPart = 0;
-            *Hand = 0;
-            return FALSE;
-        }
-
-        /* Set the time as Absolute */
-        DueTime = DifferenceTime;
+        Timer->Header.SignalState = TRUE;
+        Timer->Header.Hand = 0;
+        Timer->DueTime.QuadPart = 0;
+        *Hand = 0;
+        return FALSE;
     }
 
-    /* Get the Interrupt Time */
-    InterruptTime.QuadPart = KiQueryInterruptTimePrecise(NULL, FALSE);
-
-    /* Recalculate due time */
-    Timer->DueTime.QuadPart = (ULONGLONG)InterruptTime.QuadPart - (ULONGLONG)DueTime.QuadPart;
-
-    /* Get the handle */
-    *Hand = KiComputeTimerTableIndex(Timer->DueTime.QuadPart);
+    Timer->Header.Absolute = Absolute;
+    Timer->DueTime.QuadPart = Deadline;
+    *Hand = KiComputeTimerTableIndex(Deadline);
     Timer->Header.Hand = (UCHAR)*Hand;
     Timer->TimerListEntry.Flink = NULL;
     Timer->TimerListEntry.Blink = NULL;
@@ -1322,61 +1181,31 @@ KiComputeDueTime(IN PKTIMER Timer,
     return TRUE;
 }
 
-//
-// Called from Unlink and Queue Insert Code.
-// Also called by timer code when canceling an inserted timer.
-// Removes a timer from it's tree.
-//
 FORCEINLINE
 BOOLEAN
-KxRemoveTreeTimer(IN PKTIMER Timer)
+KxRemoveTreeTimer(
+    _Inout_ PKTIMER Timer)
 {
-    ULONG Hand = KiComputeTimerTableIndex(Timer->DueTime.QuadPart);
+    ULONG Hand;
     PKSPIN_LOCK_QUEUE LockQueue;
-    PKTIMER_TABLE_ENTRY TimerEntry;
-    BOOLEAN Removed = FALSE;
-    BOOLEAN WasHead;
+    BOOLEAN Removed;
 
-    /* Acquire timer lock */
+    ASSERT(KiIsDispatcherObjectLocked(&Timer->Header));
+
+    Hand = KiComputeTimerTableIndex(Timer->DueTime.QuadPart);
     LockQueue = KiAcquireTimerLock(Hand);
+    Removed = Timer->Header.Inserted;
 
-    /* Only de-table if still inserted; the bucket lock makes this atomic */
-    if (Timer->Header.Inserted)
+    if (Removed)
     {
         ASSERT(Timer->Header.Hand == (UCHAR)Hand);
-        /* Set the timer as non-inserted */
-        Timer->Header.Inserted = FALSE;
-        Removed = TRUE;
-
-        /* Remove it from the timer list */
         ASSERT((Timer->TimerListEntry.Flink == NULL) == (Timer->TimerListEntry.Blink == NULL));
+
+        Timer->Header.Inserted = FALSE;
         if (Timer->TimerListEntry.Flink != NULL)
-        {
-            ASSERT(Timer->TimerListEntry.Flink->Blink == &Timer->TimerListEntry);
-            ASSERT(Timer->TimerListEntry.Blink->Flink == &Timer->TimerListEntry);
-        }
-        TimerEntry = &KiTimerTableListHead[Hand];
-        WasHead = (TimerEntry->Entry.Flink == &Timer->TimerListEntry);
-        if (Timer->TimerListEntry.Flink && RemoveEntryList(&Timer->TimerListEntry))
-        {
-            /* Get the entry and check if it's empty */
-            if (IsListEmpty(&TimerEntry->Entry))
-            {
-                /* Clear the time then */
-                TimerEntry->Time.HighPart = 0xFFFFFFFF;
-            }
-        }
-        else if (WasHead)
-        {
-            ASSERT(!IsListEmpty(&TimerEntry->Entry));
-            TimerEntry->Time.QuadPart =
-                CONTAINING_RECORD(TimerEntry->Entry.Flink, KTIMER, TimerListEntry)->DueTime.QuadPart;
-        }
-        Timer->TimerListEntry.Flink = NULL;
-        Timer->TimerListEntry.Blink = NULL;
+            KiUnlinkTimerFromTable(Timer, &KiTimerTableListHead[Hand]);
     }
 
-    /* Release the timer lock */
     KiReleaseTimerLock(LockQueue);
     return Removed;
 }
@@ -1398,58 +1227,33 @@ KiRoundToDefaultTimerResolution(IN ULONGLONG DueTime)
 
 FORCEINLINE
 VOID
-KxSetTimerForThreadWait(IN PKTIMER Timer,
-                        IN LARGE_INTEGER Interval,
-                        IN KPROCESSOR_MODE WaitMode,
-                        OUT PULONG Hand)
+KxSetTimerForThreadWait(
+    _Inout_ PKTIMER Timer,
+    _In_ LARGE_INTEGER Interval,
+    _In_ KPROCESSOR_MODE WaitMode,
+    _Out_ PULONG Hand)
 {
-    ULONGLONG DueTime;
-    LARGE_INTEGER InterruptTime, SystemTime, TimeDifference;
+    ULONGLONG Deadline = 0;
+    BOOLEAN Absolute;
 
-    /* Check the timer's interval to see if it's absolute */
-    Timer->Header.Absolute = FALSE;
-    if (Interval.HighPart >= 0)
+    if (!KiDueTimeToDeadline(Interval, &Absolute, &Deadline))
     {
-        /* Get the system time and calculate the relative time */
-        KeQuerySystemTimePrecise(&SystemTime);
-        TimeDifference.QuadPart = SystemTime.QuadPart - Interval.QuadPart;
         Timer->Header.Absolute = TRUE;
-
-        /* Check if we've already expired */
-        if (TimeDifference.HighPart >= 0)
-        {
-            /* Reset everything */
-            Timer->DueTime.QuadPart = 0;
-            *Hand = 0;
-            Timer->Header.Hand = 0;
-            return;
-        }
-        else
-        {
-            /* Update the interval */
-            Interval = TimeDifference;
-        }
+        Timer->DueTime.QuadPart = 0;
+        Timer->Header.Hand = 0;
+        *Hand = 0;
+        return;
     }
 
-    /* Calculate the due time */
-    InterruptTime.QuadPart = KiQueryInterruptTimePrecise(NULL, FALSE);
-    DueTime = (ULONGLONG)InterruptTime.QuadPart - (ULONGLONG)Interval.QuadPart;
-    if ((WaitMode == UserMode) &&
-        !((PEPROCESS)KeGetCurrentThread()->ApcState.Process)->SetTimerResolution)
-    {
-        DueTime = KiRoundToDefaultTimerResolution(DueTime);
-    }
-    Timer->DueTime.QuadPart = DueTime;
+    if (WaitMode == UserMode && !((PEPROCESS)KeGetCurrentThread()->ApcState.Process)->SetTimerResolution)
+        Deadline = KiRoundToDefaultTimerResolution(Deadline);
 
-    /* Calculate the timer handle */
-    *Hand = KiComputeTimerTableIndex(DueTime);
+    Timer->Header.Absolute = Absolute;
+    Timer->DueTime.QuadPart = Deadline;
+    *Hand = KiComputeTimerTableIndex(Deadline);
     Timer->Header.Hand = (UCHAR)*Hand;
 }
 
-//
-// Checks whether a kernel APC would be deliverable as soon as this wait
-// drops back below APC_LEVEL, in which case the wait must not be published.
-//
 FORCEINLINE
 BOOLEAN
 KiIsKernelApcDeliverable(IN PKTHREAD Thread,
@@ -1460,12 +1264,6 @@ KiIsKernelApcDeliverable(IN PKTHREAD Thread,
             (WaitIrql < APC_LEVEL));
 }
 
-//
-// Queue active-count updates are not all made while holding the queue's
-// dispatcher-object lock. In particular, a thread can be unwaited while the
-// signaling object is locked instead. Keep every read-modify-write atomic so
-// those transitions cannot lose one another on SMP.
-//
 FORCEINLINE
 LONG
 KiIncrementQueueCurrentCount(IN PKQUEUE Queue)
@@ -1480,15 +1278,41 @@ KiDecrementQueueCurrentCount(IN PKQUEUE Queue)
     return InterlockedDecrement((volatile LONG *)&Queue->CurrentCount);
 }
 
+/*
+ * A thread's queue is written under both the queue's lock and the thread's, so
+ * either one holds it still. The thread lock comes second everywhere else, so
+ * from under it the queue is only tried: a rundown that has the queue is
+ * waiting for this very thread lock to take the thread off it.
+ */
+FORCEINLINE
+PKQUEUE
+KiLockThreadQueue(IN PKTHREAD Thread)
+{
+    PKQUEUE Queue;
+
+    for (;;)
+    {
+        KiAcquireThreadLock(Thread);
+        Queue = Thread->Queue;
+        if ((Queue == NULL) || KiTryAcquireDispatcherObject(&Queue->Header))
+        {
+            KiReleaseThreadLock(Thread);
+            return Queue;
+        }
+
+        KiReleaseThreadLock(Thread);
+        YieldProcessor();
+    }
+}
+
 FORCEINLINE
 VOID
 KxActivateWaiterQueue(IN PKTHREAD Thread)
 {
-    PKQUEUE Queue = Thread->Queue;
+    PKQUEUE Queue = KiLockThreadQueue(Thread);
 
     if (Queue)
     {
-        KiAcquireDispatcherObject(&Queue->Header);
         KiActivateWaiterQueue(Queue);
         KiReleaseDispatcherObject(&Queue->Header);
     }
@@ -1509,20 +1333,34 @@ KxIsThreadWaitInterrupted(IN PKTHREAD Thread)
     return (Thread->WaitMode != KernelMode) && Thread->ApcState.UserApcPending;
 }
 
-//
-// Begins the wait publication: takes the thread lock and re-checks for a
-// late kernel APC, serializing APC insertion (KiInsertQueueApc) with the
-// final wait publication. Returns FALSE, with the thread lock released,
-// if the wait must be abandoned and re-armed.
-//
+#define KI_WAIT_IN_PROGRESS 0
+#define KI_WAIT_COMMITTED   1
+#define KI_WAIT_ABORTED     2
+#define KI_WAIT_SATISFIED   3
+
+/* No block of an earlier wait is still on an object here, so nothing can reach the register until the first block of this wait is published */
+FORCEINLINE
+VOID
+KiBeginThreadWait(
+    _Inout_ PKTHREAD Thread)
+{
+    ASSERT(Thread == KeGetCurrentThread());
+    ASSERT(Thread->WaitRegister.State != KI_WAIT_COMMITTED);
+
+    Thread->WaitRegister.State = KI_WAIT_IN_PROGRESS;
+}
+
 FORCEINLINE
 BOOLEAN
 KxTryBeginThreadWait(IN PKTHREAD Thread)
 {
     KiAcquireThreadLock(Thread);
-    if (KiIsKernelApcDeliverable(Thread, Thread->WaitIrql) ||
+    if ((Thread->WaitRegister.State != KI_WAIT_IN_PROGRESS) ||
+        KiIsKernelApcDeliverable(Thread, Thread->WaitIrql) ||
         KxIsThreadWaitInterrupted(Thread))
     {
+        if (Thread->WaitRegister.State == KI_WAIT_IN_PROGRESS)
+            Thread->WaitRegister.State = KI_WAIT_ABORTED;
         KiReleaseThreadLock(Thread);
         return FALSE;
     }
@@ -1530,37 +1368,25 @@ KxTryBeginThreadWait(IN PKTHREAD Thread)
     return TRUE;
 }
 
-//
-// Releases the dispatcher database and leaves the dispatcher on the way back
-// to the top of a wait loop. When the
-// loop retries for a deliverable kernel APC, the APC interrupt was requested
-// while IRQL masked it and fires as IRQL drops. A hypervisor that does not
-// see the guest lower CR8 (VirtualBox on Hyper-V) injects it only at the next
-// VM exit, and the retry loop makes none, so the thread would spin without
-// running the APC. Request the interrupt again once IRQL is low.
-//
 FORCEINLINE
 VOID
 KxExitDispatcherForRetry(IN PKTHREAD Thread)
 {
     KIRQL WaitIrql = Thread->WaitIrql;
 
-    KiReleaseDispatcherLock(WaitIrql);
+    KiExitDispatcher(WaitIrql);
     if (KiIsKernelApcDeliverable(Thread, WaitIrql))
         HalRequestSoftwareInterrupt(APC_LEVEL);
 }
 
-//
-// Publishes the wait under the thread lock taken by KxTryBeginThreadWait:
-// State, the PRCB wait-list insertion (publishing WaitPrcb), and SwapBusy
-// must be serialized against the signaler's KiUnwaitThread/KiUnlinkThread.
-// Releases the thread lock.
-//
 FORCEINLINE
 VOID
 KxCommitThreadWait(IN PKTHREAD Thread,
                    IN BOOLEAN Swappable)
 {
+    ASSERT(Thread->WaitRegister.State == KI_WAIT_IN_PROGRESS);
+
+    Thread->WaitRegister.State = KI_WAIT_COMMITTED;
     Thread->State = Waiting;
     KiAddThreadToWaitList(Thread, Swappable);
     ASSERT(Thread->WaitIrql <= DISPATCH_LEVEL);
@@ -1568,347 +1394,43 @@ KxCommitThreadWait(IN PKTHREAD Thread,
     KiReleaseThreadLock(Thread);
 }
 
-//
-// Wait block linkage helpers. The legacy (2k3) scheme builds a circular
-// NextWaitBlock chain; the Win8+ / arm64 KWAIT_BLOCK has no NextWaitBlock,
-// so there the participating blocks are tracked by WaitBlockCount plus the
-// TimerActive thread flag (timer block joins in addition to the array).
-// Condition mirrors KWAIT_BLOCK in xdk/ketypes.h.
-//
-#if (NTDDI_VERSION >= NTDDI_WIN8) || defined(KERNEL_LAYOUT_WIN11_ARM64)
 #define KxChainTimerOnly()                                                  \
     Thread->WaitBlockCount = 1;                                             \
     Thread->TimerActive = FALSE
+
 #define KxChainNextBlock(Array, Index)                                      \
     NOTHING
+
 #define KxChainLastBlock(Array, Count)                                      \
     Thread->WaitBlockCount = (UCHAR)(Count);                                \
     Thread->TimerActive = FALSE
+
 #define KxChainTimerToArray(Array)                                          \
     Thread->TimerActive = TRUE
+
 #define KxChainSingleWithTimer()                                            \
     Thread->WaitBlockCount = 1;                                             \
     Thread->TimerActive = TRUE
+
 #define KxChainSingleOnly()                                                 \
     Thread->WaitBlockCount = 1;                                             \
     Thread->TimerActive = FALSE
-#else
-#define KxChainTimerOnly()                                                  \
-    TimerBlock->NextWaitBlock = TimerBlock
-#define KxChainNextBlock(Array, Index)                                      \
-    WaitBlock->NextWaitBlock = &(Array)[(Index) + 1]
-#define KxChainLastBlock(Array, Count)                                      \
-    WaitBlock->NextWaitBlock = (Array)
-#define KxChainTimerToArray(Array)                                          \
-    TimerBlock->NextWaitBlock = (Array)
-#define KxChainSingleWithTimer()                                            \
-    WaitBlock->NextWaitBlock = TimerBlock;                                  \
-    TimerBlock->NextWaitBlock = WaitBlock
-#define KxChainSingleOnly()                                                 \
-    WaitBlock->NextWaitBlock = WaitBlock
-#endif
 
-#if (NTDDI_VERSION >= NTDDI_WIN8) || defined(KERNEL_LAYOUT_WIN11_ARM64)
-#define KxPrepareTimerWaitBlock()                                           \
-    NOTHING
-#define KxInitializeTimerWaitList()                                         \
-    NOTHING
 #define KxPublishTimerWaitBlock()                                           \
     InsertTailList(&Timer->Header.WaitListHead,                             \
                    &TimerBlock->WaitListEntry)
-#else
-#define KxPrepareTimerWaitBlock()                                           \
-    Timer->Header.WaitListHead.Flink = &TimerBlock->WaitListEntry;          \
-    Timer->Header.WaitListHead.Blink = &TimerBlock->WaitListEntry;          \
-    TimerBlock->WaitListEntry.Flink = &Timer->Header.WaitListHead;          \
-    TimerBlock->WaitListEntry.Blink = &Timer->Header.WaitListHead
-#define KxInitializeTimerWaitList()                                         \
-    InitializeListHead(&Timer->Header.WaitListHead)
-#define KxPublishTimerWaitBlock()                                           \
-    NOTHING
-#endif
 
-#define KxDelayThreadWait()                                                 \
-                                                                            \
-    /* Setup the Wait Block */                                              \
-    Thread->WaitBlockList = TimerBlock;                                     \
-                                                                            \
-    /* Setup the timer */                                                   \
-    KxSetTimerForThreadWait(Timer, *Interval, WaitMode, &Hand);             \
-                                                                            \
-    /* Save the due time for the caller */                                  \
-    DueTime.QuadPart = Timer->DueTime.QuadPart;                             \
-                                                                            \
-    /* Link the timer to this Wait Block */                                 \
-    KxChainTimerOnly();                                                     \
-    KxPrepareTimerWaitBlock();                                              \
-                                                                            \
-    /* Clear wait status */                                                 \
-    Thread->WaitStatus = STATUS_SUCCESS;                                    \
-                                                                            \
-    /* Setup wait fields */                                                 \
-    Thread->Alertable = Alertable;                                          \
-    Thread->WaitReason = DelayExecution;                                    \
-    Thread->WaitMode = WaitMode;                                            \
-                                                                            \
-    /* Check if we can swap the thread's stack */                           \
-    Thread->WaitListEntry.Flink = NULL;                                     \
-    Swappable = KiCheckThreadStackSwap(Thread, WaitMode);                   \
-                                                                            \
-    /* Set the wait time */                                                 \
-    Thread->WaitTime = KeTickCount.LowPart;
-
-#define KxMultiThreadWait()                                                 \
-    /* Link wait block array to the thread */                               \
-    Thread->WaitBlockList = WaitBlockArray;                                 \
-                                                                            \
-    /* Reset the index */                                                   \
-    Index = 0;                                                              \
-                                                                            \
-    /* Loop wait blocks */                                                  \
-    do                                                                      \
-    {                                                                       \
-        /* Fill out the wait block */                                       \
-        WaitBlock = &WaitBlockArray[Index];                                 \
-        WaitBlock->Object = Object[Index];                                  \
-        WaitBlock->WaitKey = (USHORT)Index;                                 \
-        WaitBlock->WaitType = WaitType;                                     \
-        WaitBlock->Thread = Thread;                                         \
-                                                                            \
-        /* Link to next block */                                            \
-        KxChainNextBlock(WaitBlockArray, Index);                            \
-        Index++;                                                            \
-    } while (Index < Count);                                                \
-                                                                            \
-    /* Link the last block */                                               \
-    KxChainLastBlock(WaitBlockArray, Count);                                \
-                                                                            \
-    /* Set default wait status */                                           \
-    Thread->WaitStatus = STATUS_WAIT_0;                                     \
-                                                                            \
-    /* Check if we have a timer */                                          \
-    if (Timeout)                                                            \
-    {                                                                       \
-        /* Link to the block */                                             \
-        KxChainTimerToArray(WaitBlockArray);                                \
-                                                                            \
-        /* Setup the timer */                                               \
-        KxSetTimerForThreadWait(Timer, *Timeout, WaitMode, &Hand);          \
-                                                                            \
-        /* Save the due time for the caller */                              \
-        DueTime.QuadPart = Timer->DueTime.QuadPart;                         \
-                                                                            \
-        /* Initialize the list on legacy targets. Modern targets publish    \
-         * it later while holding the timer object lock. */                 \
-        KxInitializeTimerWaitList();                                        \
-    }                                                                       \
-                                                                            \
-    /* Set wait settings */                                                 \
-    Thread->Alertable = Alertable;                                          \
-    Thread->WaitMode = WaitMode;                                            \
-    Thread->WaitReason = WaitReason;                                        \
-                                                                            \
-    /* Check if we can swap the thread's stack */                           \
-    Thread->WaitListEntry.Flink = NULL;                                     \
-    Swappable = KiCheckThreadStackSwap(Thread, WaitMode);                   \
-                                                                            \
-    /* Set the wait time */                                                 \
-    Thread->WaitTime = KeTickCount.LowPart;
-
-#define KxSingleThreadWait()                                                \
-    /* Setup the Wait Block */                                              \
-    Thread->WaitBlockList = WaitBlock;                                      \
-    WaitBlock->WaitKey = STATUS_SUCCESS;                                    \
-    WaitBlock->Object = Object;                                             \
-    WaitBlock->WaitType = WaitAny;                                          \
-                                                                            \
-    /* Clear wait status */                                                 \
-    Thread->WaitStatus = STATUS_SUCCESS;                                    \
-                                                                            \
-    /* Check if we have a timer */                                          \
-    if (Timeout)                                                            \
-    {                                                                       \
-        /* Setup the timer */                                               \
-        KxSetTimerForThreadWait(Timer, *Timeout, WaitMode, &Hand);          \
-                                                                            \
-        /* Save the due time for the caller */                              \
-        DueTime.QuadPart = Timer->DueTime.QuadPart;                         \
-                                                                            \
-        /* Pointer to timer block */                                        \
-        KxChainSingleWithTimer();                                           \
-                                                                            \
-        /* Legacy targets link here. Modern targets publish under the timer \
-         * object lock immediately before committing the wait. */          \
-        KxPrepareTimerWaitBlock();                                          \
-    }                                                                       \
-    else                                                                    \
-    {                                                                       \
-        /* No timer block, just ourselves */                                \
-        KxChainSingleOnly();                                                \
-    }                                                                       \
-                                                                            \
-    /* Set wait settings */                                                 \
-    Thread->Alertable = Alertable;                                          \
-    Thread->WaitMode = WaitMode;                                            \
-    Thread->WaitReason = WaitReason;                                        \
-                                                                            \
-    /* Check if we can swap the thread's stack */                           \
-    Thread->WaitListEntry.Flink = NULL;                                     \
-    Swappable = KiCheckThreadStackSwap(Thread, WaitMode);                   \
-                                                                            \
-    /* Set the wait time */                                                 \
-    Thread->WaitTime = KeTickCount.LowPart;
-
-#define KxQueueThreadWait()                                                 \
-    /* Setup the Wait Block */                                              \
-    Thread->WaitBlockList = WaitBlock;                                      \
-    WaitBlock->WaitKey = STATUS_SUCCESS;                                    \
-    WaitBlock->Object = Queue;                                              \
-    WaitBlock->WaitType = WaitDequeue;                                      \
-    WaitBlock->Thread = Thread;                                             \
-                                                                            \
-    /* Clear wait status */                                                 \
-    Thread->WaitStatus = STATUS_SUCCESS;                                    \
-                                                                            \
-    /* Check if we have a timer */                                          \
-    if (Timeout)                                                            \
-    {                                                                       \
-        /* Setup the timer */                                               \
-        KxSetTimerForThreadWait(Timer, *Timeout, WaitMode, &Hand);          \
-                                                                            \
-        /* Save the due time for the caller */                              \
-        DueTime.QuadPart = Timer->DueTime.QuadPart;                         \
-                                                                            \
-        /* Pointer to timer block */                                        \
-        KxChainSingleWithTimer();                                           \
-                                                                            \
-        /* Legacy targets link here. Modern targets publish under the timer \
-         * object lock immediately before committing the wait. */          \
-        KxPrepareTimerWaitBlock();                                          \
-    }                                                                       \
-    else                                                                    \
-    {                                                                       \
-        /* No timer block, just ourselves */                                \
-        KxChainSingleOnly();                                                \
-    }                                                                       \
-                                                                            \
-    /* Set wait settings */                                                 \
-    Thread->Alertable = FALSE;                                              \
-    Thread->WaitMode = WaitMode;                                            \
-    Thread->WaitReason = WrQueue;                                           \
-                                                                            \
-    /* Check if we can swap the thread's stack */                           \
-    Thread->WaitListEntry.Flink = NULL;                                     \
-    Swappable = KiCheckThreadStackSwap(Thread, WaitMode);                   \
-                                                                            \
-    /* Set the wait time */                                                 \
-    Thread->WaitTime = KeTickCount.LowPart;
-
-//
-// Unwaits a Thread
-//
 FORCEINLINE
 VOID
-KxUnwaitThread(IN DISPATCHER_HEADER *Object,
-               IN KPRIORITY Increment)
+KxUnwaitThread(
+    _Inout_ DISPATCHER_HEADER *Object,
+    _In_ KPRIORITY Increment)
 {
-    PLIST_ENTRY WaitEntry, WaitList;
-    PKWAIT_BLOCK WaitBlock;
-    PKTHREAD WaitThread;
-    ULONG WaitKey;
+    ASSERT(Object->SignalState > 0);
 
-    /* Loop the Wait Entries */
-    WaitList = &Object->WaitListHead;
-    ASSERT(IsListEmpty(&Object->WaitListHead) == FALSE);
-    WaitEntry = WaitList->Flink;
-    do
-    {
-        /* Get the current wait block */
-        WaitBlock = CONTAINING_RECORD(WaitEntry, KWAIT_BLOCK, WaitListEntry);
-
-        if (WaitBlock->WaitType == WaitDpc)
-        {
-            IopSignalWaitCompletionPacket(WaitBlock);
-            WaitEntry = WaitList->Flink;
-            continue;
-        }
-
-        /* Get the waiting thread */
-        WaitThread = WaitBlock->Thread;
-
-        /* Check the current Wait Mode */
-        if (WaitBlock->WaitType == WaitAny)
-        {
-            /* Use the actual wait key */
-            WaitKey = WaitBlock->WaitKey;
-        }
-        else
-        {
-            /* Otherwise, use STATUS_KERNEL_APC */
-            WaitKey = STATUS_KERNEL_APC;
-        }
-
-        /* Unwait the thread */
-        KiUnwaitThread(WaitThread, WaitKey, Increment);
-
-        /* Next entry */
-        WaitEntry = WaitList->Flink;
-    } while (WaitEntry != WaitList);
+    KiWaitTest(Object, Increment);
 }
 
-//
-// Unwaits a Thread waiting on an event
-//
-FORCEINLINE
-VOID
-KxUnwaitThreadForEvent(IN PKEVENT Event,
-                       IN KPRIORITY Increment)
-{
-    PLIST_ENTRY WaitEntry, WaitList;
-    PKWAIT_BLOCK WaitBlock;
-    PKTHREAD WaitThread;
-
-    /* Loop the Wait Entries */
-    WaitList = &Event->Header.WaitListHead;
-    ASSERT(IsListEmpty(&Event->Header.WaitListHead) == FALSE);
-    WaitEntry = WaitList->Flink;
-    do
-    {
-        /* Get the current wait block */
-        WaitBlock = CONTAINING_RECORD(WaitEntry, KWAIT_BLOCK, WaitListEntry);
-
-        if (WaitBlock->WaitType == WaitDpc)
-        {
-            IopSignalWaitCompletionPacket(WaitBlock);
-            break;
-        }
-
-        /* Get the waiting thread */
-        WaitThread = WaitBlock->Thread;
-
-        /* Check the current Wait Mode */
-        if (WaitBlock->WaitType == WaitAny)
-        {
-            /* Un-signal it */
-            Event->Header.SignalState = 0;
-
-            /* Un-signal the event and unwait the thread */
-            KiUnwaitThread(WaitThread, WaitBlock->WaitKey, Increment);
-            break;
-        }
-
-        /* Unwait the thread with STATUS_KERNEL_APC */
-        KiUnwaitThread(WaitThread, STATUS_KERNEL_APC, Increment);
-
-        /* Next entry */
-        WaitEntry = WaitList->Flink;
-    } while (WaitEntry != WaitList);
-}
-
-//
-// Consume a stale placement of the currently running thread. Call with the
-// PRCB lock held.
-//
 FORCEINLINE
 BOOLEAN
 KiConsumeSelfNextThread(IN PKPRCB Prcb,
@@ -1925,12 +1447,7 @@ FORCEINLINE
 VOID
 KiWaitForThreadSwapOut(IN PKTHREAD Thread)
 {
-#if defined(_M_AMD64) && (NTDDI_VERSION < NTDDI_WIN7)
-    while (*(volatile BOOLEAN *)&Thread->SwapBusy)
-    {
-        YieldProcessor();
-    }
-#elif KI_THREAD_HANDOFF_USES_RUNNING
+#if KI_THREAD_HANDOFF_USES_RUNNING
     while (*(volatile BOOLEAN *)&Thread->Running)
     {
         YieldProcessor();
@@ -1981,43 +1498,104 @@ KiSettleIncomingThread(IN PKPRCB Prcb,
 }
 
 #if KI_THREAD_HANDOFF_USES_RUNNING
-/* Called on the incoming stack after the architecture switch has completed. */
+
 FORCEINLINE
 VOID
 KiCompleteThreadSwitch(
     _In_ PKTHREAD OldThread,
     _In_ PKTHREAD NewThread)
 {
+    PKPRCB Prcb = KeGetCurrentPrcb();
     BOOLEAN ReadyTransition, ReapThread;
 
     NewThread->Running = TRUE;
     KeMemoryBarrier();
 
     KiAcquireThreadLock(OldThread);
+    KiAcquirePrcbLock(Prcb);
+    ASSERT(OldThread->NextProcessor == Prcb->Number);
     ReadyTransition = OldThread->ReadyTransition;
-    OldThread->ReadyTransition = FALSE;
+    if (ReadyTransition)
+        OldThread->ReadyTransition = FALSE;
     ReapThread = (OldThread->State == Terminated);
     ASSERT(!ReadyTransition || (OldThread->State == DeferredReady));
     ASSERT(!ReadyTransition || !ReapThread);
     KeMemoryBarrier();
     OldThread->Running = FALSE;
+    KiReleasePrcbLock(Prcb);
     KiReleaseThreadLock(OldThread);
 
     if (ReadyTransition)
+    {
         KiDeferredReadyThread(OldThread);
+        KiCheckDeferredReadyList(Prcb);
+        if (Prcb->NextThread != NULL)
+            KiRequestDispatchInterrupt(Prcb);
+    }
     else if (ReapThread)
+        KiQueueThreadForReaping(OldThread);
+}
+#else
+
+FORCEINLINE
+VOID
+KiCompleteThreadSwitch(
+    _In_ PKTHREAD OldThread,
+    _In_ PKTHREAD NewThread)
+{
+    UNREFERENCED_PARAMETER(NewThread);
+
+    if (OldThread->State == Terminated)
         KiQueueThreadForReaping(OldThread);
 }
 #endif
 
-//
-// This routine queues a thread that is ready on the PRCB's ready lists.
-// If this thread cannot currently run on this CPU, then the thread is
-// added to the deferred ready list instead.
-//
-// This routine must be entered with the PRCB lock held and it will exit
-// with the PRCB lock released!
-//
+FORCEINLINE
+BOOLEAN
+KiThreadLeavingProcessor(
+    _In_ PKTHREAD Thread)
+{
+#if KI_THREAD_HANDOFF_USES_RUNNING
+    return *(volatile BOOLEAN *)&Thread->Running;
+#else
+    UNREFERENCED_PARAMETER(Thread);
+    return FALSE;
+#endif
+}
+
+FORCEINLINE
+BOOLEAN
+KiDeferReadyWhileLeavingProcessor(
+    _Inout_ PKTHREAD Thread)
+{
+#if KI_THREAD_HANDOFF_USES_RUNNING
+    PKPRCB Prcb;
+    BOOLEAN Leaving;
+
+    ASSERT(Thread->State == DeferredReady);
+    if (!*(volatile BOOLEAN *)&Thread->Running)
+    {
+        KeMemoryBarrier();
+        return FALSE;
+    }
+
+    ASSERT(Thread->NextProcessor < KeProcessorCount);
+    Prcb = KiProcessorBlock[Thread->NextProcessor];
+    KiAcquirePrcbLock(Prcb);
+    Leaving = Thread->Running;
+    if (Leaving)
+    {
+        ASSERT(!Thread->ReadyTransition);
+        Thread->ReadyTransition = TRUE;
+    }
+    KiReleasePrcbLock(Prcb);
+    return Leaving;
+#else
+    UNREFERENCED_PARAMETER(Thread);
+    return FALSE;
+#endif
+}
+
 FORCEINLINE
 VOID
 KiAssertReadyQueue(IN PKPRCB Prcb,
@@ -2032,23 +1610,57 @@ KiAssertReadyQueue(IN PKPRCB Prcb,
     ASSERT(Prcb->DispatcherReadyListHead[Priority].Blink->Flink == &Prcb->DispatcherReadyListHead[Priority]);
 }
 
+FORCEINLINE
+VOID
+KiReadyQueueInsert(
+    _Inout_ PKPRCB Prcb,
+    _Inout_ PKTHREAD Thread,
+    _In_ KPRIORITY Priority,
+    _In_ BOOLEAN AtHead)
+{
+    PLIST_ENTRY Queue = &Prcb->DispatcherReadyListHead[Priority];
+
+    ASSERT(Priority >= 0 && Priority <= HIGH_PRIORITY);
+    KiAssertReadyQueue(Prcb, Priority);
+
+    if (AtHead)
+        InsertHeadList(Queue, &Thread->WaitListEntry);
+    else
+        InsertTailList(Queue, &Thread->WaitListEntry);
+
+    Prcb->ReadySummary |= PRIORITY_MASK(Priority);
+    KiAssertReadyQueue(Prcb, Priority);
+}
+
+FORCEINLINE
+VOID
+KiReadyQueueRemove(
+    _Inout_ PKPRCB Prcb,
+    _Inout_ PKTHREAD Thread,
+    _In_ KPRIORITY Priority)
+{
+    ASSERT(Thread->WaitListEntry.Flink->Blink == &Thread->WaitListEntry);
+    ASSERT(Thread->WaitListEntry.Blink->Flink == &Thread->WaitListEntry);
+
+    if (RemoveEntryList(&Thread->WaitListEntry))
+        Prcb->ReadySummary &= ~PRIORITY_MASK(Priority);
+
+    KiAssertReadyQueue(Prcb, Priority);
+}
+
 _Requires_lock_held_(Prcb->PrcbLock)
 _Releases_lock_(Prcb->PrcbLock)
 FORCEINLINE
 VOID
-KxQueueReadyThread(IN PKTHREAD Thread,
-                   IN PKPRCB Prcb)
+KxQueueReadyThread(
+    _Inout_ PKTHREAD Thread,
+    _Inout_ PKPRCB Prcb)
 {
-    BOOLEAN Preempted;
-    KPRIORITY Priority;
+    BOOLEAN AtHead;
 
-    /* Sanity checks */
     ASSERT(Prcb == KeGetCurrentPrcb());
-#ifdef CONFIG_SMP
     ASSERT(Prcb->PrcbLock != 0);
-#endif
 
-    /* Idle threads are never inserted into dispatcher ready queues. */
     if (Thread == Prcb->IdleThread)
     {
         KiReleasePrcbLock(Prcb);
@@ -2058,68 +1670,32 @@ KxQueueReadyThread(IN PKTHREAD Thread,
     ASSERT(Thread->State == Running);
     ASSERT(Thread->NextProcessor == Prcb->Number);
 
-    /* Check if this thread is allowed to run in this CPU */
-#ifdef CONFIG_SMP
-    if ((KiThreadAffinityMask(Thread) & Prcb->SetMember) &&
-        !KiShouldVacateProcessor(Thread, Prcb))
-#else
-    if (TRUE)
-#endif
+    if (!KiIsProcessorInSet(KiThreadAffinity(Thread), Prcb->Number) || KiShouldVacateProcessor(Thread, Prcb))
     {
-        /* Set thread ready for execution */
-        Thread->State = Ready;
-
-        /* Save current priority and if someone had pre-empted it */
-        Priority = Thread->Priority;
-        Preempted = Thread->Preempted;
-
-        /* We're not pre-empting now, and set the wait time */
-        Thread->Preempted = FALSE;
-        Thread->WaitTime = KeTickCount.LowPart;
-
-        /* Sanity check */
-        ASSERT((Priority >= 0) && (Priority <= HIGH_PRIORITY));
-        KiAssertReadyQueue(Prcb, Priority);
-
-        /* Insert this thread in the appropriate order */
-        Preempted ? InsertHeadList(&Prcb->DispatcherReadyListHead[Priority],
-                                   &Thread->WaitListEntry) :
-                    InsertTailList(&Prcb->DispatcherReadyListHead[Priority],
-                                   &Thread->WaitListEntry);
-
-        /* Update the ready summary */
-        Prcb->ReadySummary |= PRIORITY_MASK(Priority);
-        KiAssertReadyQueue(Prcb, Priority);
-
-        /* Sanity check */
-        ASSERT(Priority == Thread->Priority);
-
-        /* Release the PRCB lock */
-        KiReleasePrcbLock(Prcb);
-    }
-    else
-    {
-        /* Otherwise, prepare this thread to be deferred */
         Thread->State = DeferredReady;
-
-        /* Release the lock and defer scheduling */
         KiReleasePrcbLock(Prcb);
         KiDeferredReadyThread(Thread);
+        KiCheckDeferredReadyList(Prcb);
+        return;
     }
+
+    /* A thread that lost the processor to preemption goes back to the front of its queue */
+    AtHead = Thread->Preempted;
+    Thread->Preempted = FALSE;
+    Thread->State = Ready;
+    Thread->WaitTime = KeTickCount.LowPart;
+    KiReadyQueueInsert(Prcb, Thread, Thread->Priority, AtHead);
+
+    KiReleasePrcbLock(Prcb);
 }
 
-//
-// This routine scans for an appropriate ready thread to select at the
-// given priority and for the given CPU.
-//
 FORCEINLINE
 PKTHREAD
-KiSelectReadyThread(IN KPRIORITY Priority,
-                    IN PKPRCB Prcb)
+KiSelectReadyThread(
+    _In_ KPRIORITY Priority,
+    _Inout_ PKPRCB Prcb)
 {
-    ULONG PrioritySet;
-    LONG HighPriority;
-    PLIST_ENTRY ListEntry;
+    ULONG Above, Highest;
     PKTHREAD Thread;
 
     if (Priority > HIGH_PRIORITY)
@@ -2127,61 +1703,37 @@ KiSelectReadyThread(IN KPRIORITY Priority,
 
     for (;;)
     {
-        /* Save the current mask and get the priority set for the CPU */
-        PrioritySet = Prcb->ReadySummary >> Priority;
-        if (!PrioritySet) return NULL;
+        Above = Prcb->ReadySummary >> Priority;
+        if (Above == 0)
+            return NULL;
 
-        /* Get the highest priority possible */
-        BitScanReverse((PULONG)&HighPriority, PrioritySet);
-        ASSERT((PrioritySet & PRIORITY_MASK(HighPriority)) != 0);
-        HighPriority += Priority;
+        BitScanReverse(&Highest, Above);
+        Highest += Priority;
 
-        /* Make sure the list isn't empty at the highest priority */
-        ASSERT(IsListEmpty(&Prcb->DispatcherReadyListHead[HighPriority]) == FALSE);
-        KiAssertReadyQueue(Prcb, HighPriority);
+        ASSERT(!IsListEmpty(&Prcb->DispatcherReadyListHead[Highest]));
+        Thread = CONTAINING_RECORD(Prcb->DispatcherReadyListHead[Highest].Flink, KTHREAD, WaitListEntry);
 
-        /* Get the first thread on the list */
-        ListEntry = Prcb->DispatcherReadyListHead[HighPriority].Flink;
-        Thread = CONTAINING_RECORD(ListEntry, KTHREAD, WaitListEntry);
-
-        /* Make sure this thread is here for a reason */
         ASSERT(Thread != Prcb->IdleThread);
         ASSERT(Thread->State == Ready && !Thread->ProcessReadyQueue);
-        ASSERT(ListEntry->Flink->Blink == ListEntry && ListEntry->Blink->Flink == ListEntry);
-        ASSERT(HighPriority == Thread->Priority);
+        ASSERT((KPRIORITY)Highest == Thread->Priority);
         ASSERT(Thread->NextProcessor == Prcb->Number);
 
-        /* Remove it from the list */
-        if (RemoveEntryList(&Thread->WaitListEntry))
-        {
-            /* The list is empty now, reset the ready summary */
-            Prcb->ReadySummary ^= PRIORITY_MASK(HighPriority);
-        }
-        KiAssertReadyQueue(Prcb, HighPriority);
+        KiReadyQueueRemove(Prcb, Thread, (KPRIORITY)Highest);
 
-        /* An affinity narrowed while the thread was on its way here is honoured by placing it again */
-        if (!(KiThreadAffinityMask(Thread) & AFFINITY_MASK(Prcb->Number)))
+        if (KiIsProcessorInSet(KiThreadAffinity(Thread), Prcb->Number))
         {
-            KiInsertDeferredReadyList(Thread);
-            continue;
+            ASSERT(Thread->BasePriority == 0 || Thread->Priority != 0);
+            return Thread;
         }
 
-        /* Sanity check and return the thread */
-        ASSERT((Thread->BasePriority == 0) || (Thread->Priority != 0));
-        return Thread;
+        KiInsertDeferredReadyList(Thread);
     }
 }
 
-//
-// Priority floors use the NT10 64-bit KTHREAD accounting fields. Keep the
-// dynamic priority separate so a floor does not become a permanent boost.
-// The caller holds ThreadLock throughout a floor or priority change.
-//
 FORCEINLINE
 KPRIORITY
 KiGetUnflooredPriority(IN PKTHREAD Thread)
 {
-#if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_WIN10)
     if (Thread->PriorityFloorSummary)
     {
         if (Thread->BasePriority >= LOW_REALTIME_PRIORITY)
@@ -2189,9 +1741,10 @@ KiGetUnflooredPriority(IN PKTHREAD Thread)
         return min(Thread->BasePriority + Thread->DecayBoost,
                    LOW_REALTIME_PRIORITY - 1);
     }
-#endif
     return Thread->Priority;
 }
+
+C_ASSERT(RTL_NUMBER_OF(((PKTHREAD)0)->PriorityFloorCounts) >= LOW_REALTIME_PRIORITY);
 
 FORCEINLINE
 VOID
@@ -2199,28 +1752,27 @@ KiUpdatePriorityFloor(IN PKTHREAD Thread,
                      IN KPRIORITY OldFloor,
                      IN KPRIORITY NewFloor)
 {
-#if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_WIN10)
     if (OldFloor == NewFloor)
         return;
+
+    /* Level 0 is no floor and has no count: the count of a floor is at its level less one. */
     if (NewFloor)
     {
         ASSERT(NewFloor <= HIGH_PRIORITY);
-        ASSERT(Thread->PriorityFloorCounts[NewFloor] != MAXUCHAR);
-        ++Thread->PriorityFloorCounts[NewFloor];
+        ASSERT((ULONG)(NewFloor - 1) < RTL_NUMBER_OF(Thread->PriorityFloorCounts));
+        ASSERT(Thread->PriorityFloorCounts[NewFloor - 1] != MAXUCHAR);
+        ++Thread->PriorityFloorCounts[NewFloor - 1];
         Thread->PriorityFloorSummary |= PRIORITY_MASK(NewFloor);
     }
     if (OldFloor)
     {
         ASSERT(OldFloor <= HIGH_PRIORITY);
-        ASSERT(Thread->PriorityFloorCounts[OldFloor] != 0);
-        if (--Thread->PriorityFloorCounts[OldFloor] == 0)
+        ASSERT((ULONG)(OldFloor - 1) < RTL_NUMBER_OF(Thread->PriorityFloorCounts));
+        ASSERT(Thread->PriorityFloorCounts[OldFloor - 1] != 0);
+        ASSERT(Thread->PriorityFloorSummary & PRIORITY_MASK(OldFloor));
+        if (--Thread->PriorityFloorCounts[OldFloor - 1] == 0)
             Thread->PriorityFloorSummary &= ~PRIORITY_MASK(OldFloor);
     }
-#else
-    UNREFERENCED_PARAMETER(Thread);
-    UNREFERENCED_PARAMETER(OldFloor);
-    UNREFERENCED_PARAMETER(NewFloor);
-#endif
 }
 
 FORCEINLINE
@@ -2228,7 +1780,6 @@ KPRIORITY
 KiApplyPriorityFloor(IN PKTHREAD Thread,
                      IN KPRIORITY Priority)
 {
-#if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_WIN10)
     ULONG Floor;
 
     Thread->DecayBoost = (Priority < LOW_REALTIME_PRIORITY) ?
@@ -2238,247 +1789,163 @@ KiApplyPriorityFloor(IN PKTHREAD Thread,
         BitScanReverse(&Floor, Thread->PriorityFloorSummary);
         Priority = max(Priority, (KPRIORITY)Floor);
     }
-#else
-    UNREFERENCED_PARAMETER(Thread);
-#endif
     return Priority;
 }
 
-//
-// Return the decayed priority before applying any active floor. Callers that
-// publish it must use KiApplyPriorityFloor or KiSetPriorityThread.
-//
 FORCEINLINE
 SCHAR
-KiComputeNewPriority(IN PKTHREAD Thread,
-                     IN SCHAR Adjustment)
+KiComputeNewPriority(
+    _Inout_ PKTHREAD Thread,
+    _In_ SCHAR Adjustment)
 {
-    SCHAR Priority;
+    LONG Priority = (SCHAR)KiGetUnflooredPriority(Thread);
 
-    Priority = (SCHAR)KiGetUnflooredPriority(Thread);
+    ASSERT(Thread->PriorityDecrement >= 0 && Thread->PriorityDecrement <= Priority);
+    ASSERT(Priority < LOW_REALTIME_PRIORITY || Thread->PriorityDecrement == 0);
 
-    /* Priority sanity checks */
-    ASSERT((Thread->PriorityDecrement >= 0) &&
-           (Thread->PriorityDecrement <= Priority));
-    ASSERT((Priority < LOW_REALTIME_PRIORITY) ?
-            TRUE : (Thread->PriorityDecrement == 0));
-
+    /* Only the variable range decays toward the base priority */
     if (Priority < LOW_REALTIME_PRIORITY)
     {
-        /* Decrease priority by the priority decrement */
-        Priority -= (Thread->PriorityDecrement + Adjustment);
-
-        /* Don't go out of bounds */
-        if (Priority < Thread->BasePriority) Priority = Thread->BasePriority;
-
-        /* Reset the priority decrement */
+        Priority = max(Priority - Thread->PriorityDecrement - Adjustment, (LONG)Thread->BasePriority);
         Thread->PriorityDecrement = 0;
     }
 
-    /* Sanity check */
-    ASSERT((Thread->BasePriority == 0) || (Priority != 0));
-
-    /* Return the new priority */
-    return Priority;
+    ASSERT(Thread->BasePriority == 0 || Priority != 0);
+    return (SCHAR)Priority;
 }
 
-//
-// Guarded Mutex Routines
-//
 FORCEINLINE
 VOID
-_KeInitializeGuardedMutex(OUT PKGUARDED_MUTEX GuardedMutex)
+_KeInitializeGuardedMutex(
+    _Out_ PKGUARDED_MUTEX GuardedMutex)
 {
-    /* Setup the Initial Data */
     GuardedMutex->Count = GM_LOCK_BIT;
     GuardedMutex->Owner = NULL;
     GuardedMutex->Contention = 0;
-
-    /* Initialize the Wait Gate */
     KeInitializeGate(&GuardedMutex->Gate);
 }
 
 FORCEINLINE
-VOID
-_KeAcquireGuardedMutexUnsafe(IN OUT PKGUARDED_MUTEX GuardedMutex)
+BOOLEAN
+KiGuardedMutexUnsafeContext(
+    _In_ PKTHREAD Thread)
 {
-    PKTHREAD Thread = KeGetCurrentThread();
+    return (BOOLEAN)(KeGetCurrentIrql() == APC_LEVEL || Thread->SpecialApcDisable < 0 ||
+                     Thread->Teb == NULL || Thread->Teb >= (PTEB)MM_SYSTEM_RANGE_START);
+}
 
-    /* Sanity checks */
-    ASSERT((KeGetCurrentIrql() == APC_LEVEL) ||
-           (Thread->SpecialApcDisable < 0) ||
-           (Thread->Teb == NULL) ||
-           (Thread->Teb >= (PTEB)MM_SYSTEM_RANGE_START));
+FORCEINLINE
+VOID
+KiTakeGuardedMutex(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex,
+    _In_ PKTHREAD Thread)
+{
     ASSERT(GuardedMutex->Owner != Thread);
 
-    /* Remove the lock */
     if (!InterlockedBitTestAndReset(&GuardedMutex->Count, GM_LOCK_BIT_V))
-    {
-        /* The Guarded Mutex was already locked, enter contented case */
         KiAcquireGuardedMutex(GuardedMutex);
-    }
 
     ASSERT((GuardedMutex->Count & GM_LOCK_BIT) == 0);
     ASSERT(GuardedMutex->Owner == NULL);
-
-    /* Set the Owner */
     GuardedMutex->Owner = Thread;
 }
 
 FORCEINLINE
 VOID
-_KeReleaseGuardedMutexUnsafe(IN OUT PKGUARDED_MUTEX GuardedMutex)
+KiGiveGuardedMutex(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex)
 {
-    LONG OldValue, NewValue;
+    LONG Before, Expected;
 
-    /* Sanity checks */
-    ASSERT((KeGetCurrentIrql() == APC_LEVEL) ||
-           (KeGetCurrentThread()->SpecialApcDisable < 0) ||
-           (KeGetCurrentThread()->Teb == NULL) ||
-           (KeGetCurrentThread()->Teb >= (PTEB)MM_SYSTEM_RANGE_START));
-    ASSERT(GuardedMutex->Owner == KeGetCurrentThread());
-
-    /* Destroy the Owner */
     GuardedMutex->Owner = NULL;
 
-    /* Add the Lock Bit */
-    OldValue = InterlockedExchangeAdd(&GuardedMutex->Count, GM_LOCK_BIT);
-    ASSERT((OldValue & GM_LOCK_BIT) == 0);
+    Before = InterlockedExchangeAdd(&GuardedMutex->Count, GM_LOCK_BIT);
+    ASSERT((Before & GM_LOCK_BIT) == 0);
 
-    /* Check if it was already locked, but not woken */
-    if ((OldValue) && !(OldValue & GM_LOCK_WAITER_WOKEN))
+    /* Waiters are counted below the lock bit; wake one unless one is already on its way */
+    if (Before == 0 || (Before & GM_LOCK_WAITER_WOKEN))
+        return;
+
+    Expected = Before + GM_LOCK_BIT;
+    if (InterlockedCompareExchange(&GuardedMutex->Count, Expected + GM_LOCK_WAITER_WOKEN - GM_LOCK_WAITER_INC,
+                                   Expected) == Expected)
     {
-        /* Update the Oldvalue to what it should be now */
-        OldValue += GM_LOCK_BIT;
-
-        /* The mutex will be woken, minus one waiter */
-        NewValue = OldValue + GM_LOCK_WAITER_WOKEN -
-            GM_LOCK_WAITER_INC;
-
-        /* Remove the Woken bit */
-        if (InterlockedCompareExchange(&GuardedMutex->Count,
-                                       NewValue,
-                                       OldValue) == OldValue)
-        {
-            /* Signal the Gate */
-            KeSignalGateBoostPriority(&GuardedMutex->Gate);
-        }
+        KeSignalGateBoostPriority(&GuardedMutex->Gate);
     }
 }
 
 FORCEINLINE
 VOID
-_KeAcquireGuardedMutex(IN PKGUARDED_MUTEX GuardedMutex)
+_KeAcquireGuardedMutexUnsafe(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex)
 {
     PKTHREAD Thread = KeGetCurrentThread();
 
-    /* Sanity checks */
+    ASSERT(KiGuardedMutexUnsafeContext(Thread));
+    KiTakeGuardedMutex(GuardedMutex, Thread);
+}
+
+FORCEINLINE
+VOID
+_KeReleaseGuardedMutexUnsafe(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex)
+{
+    ASSERT(KiGuardedMutexUnsafeContext(KeGetCurrentThread()));
+    ASSERT(GuardedMutex->Owner == KeGetCurrentThread());
+    KiGiveGuardedMutex(GuardedMutex);
+}
+
+FORCEINLINE
+VOID
+_KeAcquireGuardedMutex(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+
     ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
-    ASSERT(GuardedMutex->Owner != Thread);
 
-    /* Disable Special APCs */
-    KeEnterGuardedRegionThread(Thread);
-
-    /* Remove the lock */
-    if (!InterlockedBitTestAndReset(&GuardedMutex->Count, GM_LOCK_BIT_V))
-    {
-        /* The Guarded Mutex was already locked, enter contented case */
-        KiAcquireGuardedMutex(GuardedMutex);
-    }
-
-    ASSERT((GuardedMutex->Count & GM_LOCK_BIT) == 0);
-    ASSERT(GuardedMutex->Owner == NULL);
-
-    /* Set the Owner and Special APC Disable state */
-    GuardedMutex->Owner = Thread;
+    KiEnterGuardedRegionThread(Thread);
+    KiTakeGuardedMutex(GuardedMutex, Thread);
     GuardedMutex->SpecialApcDisable = Thread->SpecialApcDisable;
 }
 
 FORCEINLINE
 VOID
-_KeReleaseGuardedMutex(IN OUT PKGUARDED_MUTEX GuardedMutex)
+_KeReleaseGuardedMutex(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex)
 {
     PKTHREAD Thread = KeGetCurrentThread();
-    LONG OldValue, NewValue;
 
-    /* Sanity checks */
     ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
     ASSERT(GuardedMutex->Owner == Thread);
     ASSERT(Thread->SpecialApcDisable == GuardedMutex->SpecialApcDisable);
 
-    /* Destroy the Owner */
-    GuardedMutex->Owner = NULL;
-
-    /* Add the Lock Bit */
-    OldValue = InterlockedExchangeAdd(&GuardedMutex->Count, GM_LOCK_BIT);
-    ASSERT((OldValue & GM_LOCK_BIT) == 0);
-
-    /* Check if it was already locked, but not woken */
-    if ((OldValue) && !(OldValue & GM_LOCK_WAITER_WOKEN))
-    {
-        /* Update the Oldvalue to what it should be now */
-        OldValue += GM_LOCK_BIT;
-
-        /* The mutex will be woken, minus one waiter */
-        NewValue = OldValue + GM_LOCK_WAITER_WOKEN -
-            GM_LOCK_WAITER_INC;
-
-        /* Remove the Woken bit */
-        if (InterlockedCompareExchange(&GuardedMutex->Count,
-                                       NewValue,
-                                       OldValue) == OldValue)
-        {
-            /* Signal the Gate */
-            KeSignalGateBoostPriority(&GuardedMutex->Gate);
-        }
-    }
-
-    /* Re-enable APCs */
-    KeLeaveGuardedRegionThread(Thread);
+    KiGiveGuardedMutex(GuardedMutex);
+    KiLeaveGuardedRegionThread(Thread);
 }
 
 FORCEINLINE
 BOOLEAN
-_KeTryToAcquireGuardedMutex(IN OUT PKGUARDED_MUTEX GuardedMutex)
+_KeTryToAcquireGuardedMutex(
+    _Inout_ PKGUARDED_MUTEX GuardedMutex)
 {
     PKTHREAD Thread = KeGetCurrentThread();
 
-    /* Block APCs */
-    KeEnterGuardedRegionThread(Thread);
+    KiEnterGuardedRegionThread(Thread);
 
-    /* Remove the lock */
     if (!InterlockedBitTestAndReset(&GuardedMutex->Count, GM_LOCK_BIT_V))
     {
-        /* Re-enable APCs */
-        KeLeaveGuardedRegionThread(Thread);
+        KiLeaveGuardedRegionThread(Thread);
         YieldProcessor();
-
-        /* Return failure */
         return FALSE;
     }
 
     ASSERT((GuardedMutex->Count & GM_LOCK_BIT) == 0);
     ASSERT(GuardedMutex->Owner == NULL);
 
-    /* Set the Owner and APC State */
     GuardedMutex->Owner = Thread;
     GuardedMutex->SpecialApcDisable = Thread->SpecialApcDisable;
     return TRUE;
-}
-
-
-FORCEINLINE
-VOID
-KiAcquireNmiListLock(OUT PKIRQL OldIrql)
-{
-    KeAcquireSpinLock(&KiNmiCallbackListLock, OldIrql);
-}
-
-FORCEINLINE
-VOID
-KiReleaseNmiListLock(IN KIRQL OldIrql)
-{
-    KeReleaseSpinLock(&KiNmiCallbackListLock, OldIrql);
 }
 
 #if defined(_M_IX86) || defined(_M_AMD64)
@@ -2500,8 +1967,4 @@ KiCpuIdEx(
 {
     __cpuidex((INT*)CpuInfo->AsUINT32, Function, SubFunction);
 }
-#endif /* _M_IX86 || _M_AMD64 */
-
-#ifdef __cplusplus
-} // extern "C"
 #endif

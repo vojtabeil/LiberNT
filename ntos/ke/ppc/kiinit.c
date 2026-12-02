@@ -22,7 +22,6 @@ typedef enum _KI_PPC_STARTUP_FAILURE
 } KI_PPC_STARTUP_FAILURE;
 
 volatile ULONG KiPpcStartupFailure;
-ULONG ProcessCount;
 PCONTEXT KiProcessorContext[MAXIMUM_PROCESSORS];
 
 C_ASSERT(sizeof(KPROCESS) <= PAGE_SIZE);
@@ -139,6 +138,7 @@ KiPpcSystemStartup(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
     KiPpcStartupPrintHex((ULONG_PTR)&__ImageBase);
     KiPpcConsoleWrite("\n", 1);
 
+    LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
     InitialProcess = (PKPROCESS)LoaderBlock->Process;
     InitialThread = (PKTHREAD)LoaderBlock->Thread;
     InitialThread->ApcState.Process = InitialProcess;
@@ -172,8 +172,7 @@ KiPpcSystemStartup(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
     KiInitSystem();
 
     DirectoryTableBase = PpcBlock->PageTableRoot;
-    InitializeListHead(&KiProcessListHead);
-    KeInitializeProcess(InitialProcess, 0, MAXULONG_PTR, &DirectoryTableBase, FALSE);
+    KeInitializeProcess(InitialProcess, 0, NULL, &DirectoryTableBase, FALSE);
     InitialProcess->QuantumReset = MAXCHAR;
 
     KeInitializeThread(InitialProcess, InitialThread, NULL, NULL, NULL, NULL, NULL, (PVOID)LoaderBlock->KernelStack);
@@ -201,7 +200,7 @@ KiPpcSystemStartup(_Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
     KeSetPriorityThread(InitialThread, 0);
     KiAcquirePrcbLock(Prcb);
     if (Prcb->NextThread == NULL)
-        InterlockedOr((PLONG)&KiIdleSummary, Prcb->SetMember);
+        InterlockedOr((PLONG)&KiIdleSummary[0], Prcb->SetMember);
     KiReleasePrcbLock(Prcb);
 
     KfRaiseIrql(HIGH_LEVEL);

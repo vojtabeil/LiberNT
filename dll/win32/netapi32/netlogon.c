@@ -1161,9 +1161,29 @@ DsGetDcNameWithAccountW(
     }
     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
     {
-        status = I_RpcMapWin32Status(RpcExceptionCode());
+        status = RpcExceptionCode();
     }
     RpcEndExcept;
+
+    /*
+     * No Netlogon service answered (a workgroup computer has none).
+     * Windows then reports that no domain controller could be found,
+     * not the RPC failure; callers such as SQL Server's SPN registration
+     * only treat ERROR_NO_SUCH_DOMAIN as the "not in a domain" case.
+     */
+    switch (status)
+    {
+        case RPC_S_SERVER_UNAVAILABLE:
+        case RPC_S_UNKNOWN_IF:
+        case RPC_S_PROCNUM_OUT_OF_RANGE:
+        case RPC_S_CALL_FAILED_DNE:
+        case RPC_NT_SERVER_UNAVAILABLE:
+        case RPC_NT_UNKNOWN_IF:
+        case RPC_NT_PROCNUM_OUT_OF_RANGE:
+        case RPC_NT_CALL_FAILED_DNE:
+            status = ERROR_NO_SUCH_DOMAIN;
+            break;
+    }
 
     return status;
 }

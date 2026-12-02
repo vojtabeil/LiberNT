@@ -8,6 +8,7 @@
 #include <ntoskrnl.h>
 #include "../kdb.h"
 #include "../kdbpriv.h"
+#include <Zydis/Zydis.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -104,112 +105,6 @@ const ULONG KdbpFloatingRegisterCount = RTL_NUMBER_OF(KdbpFloatingRegisters);
 
 /* PUBLIC FUNCTIONS ***********************************************************/
 
-/*
- * The processor steps one instruction when the trap flag is set in the flags
- * it resumes with.
- */
-NTSTATUS
-NTAPI
-KdbpArchSetSingleStep(
-    _Inout_ PCONTEXT Context,
-    _In_ BOOLEAN Enable)
-{
-    if (Enable)
-        Context->EFlags |= EFLAGS_TF;
-    else
-        Context->EFlags &= ~EFLAGS_TF;
-
-    return STATUS_SUCCESS;
-}
-
-ULONG
-NTAPI
-KdbpArchHardwareBreakPointCount(VOID)
-{
-    return 4;
-}
-
-/*
- * One of the four address-watching registers. The register itself holds the
- * address; what is watched for and how wide it is live in the control
- * register, two bits and two bits per breakpoint.
- */
-NTSTATUS
-NTAPI
-KdbpArchSetHardwareBreakPoint(
-    _Inout_ PCONTEXT Context,
-    _In_ ULONG Index,
-    _In_ ULONG_PTR Address,
-    _In_ UCHAR Size,
-    _In_ KDB_ACCESS_TYPE AccessType,
-    _In_ BOOLEAN Enable)
-{
-    ULONG64 Control;
-    ULONG64 ReadWrite;
-    ULONG64 Length;
-
-    if (Index >= 4)
-        return STATUS_INVALID_PARAMETER;
-
-    Control = Context->Dr7;
-
-    /* Clearing is only ever a matter of the enable bits */
-    if (!Enable)
-    {
-        Control &= ~(3ULL << (Index * 2));
-        Context->Dr7 = Control;
-        return STATUS_SUCCESS;
-    }
-
-    switch (AccessType)
-    {
-        case KdbAccessExec:
-            ReadWrite = 0;
-            /* An execute breakpoint watches the one byte the instruction starts at */
-            Size = 1;
-            break;
-        case KdbAccessWrite:
-            ReadWrite = 1;
-            break;
-        case KdbAccessRead:
-        case KdbAccessReadWrite:
-            ReadWrite = 3;
-            break;
-        default:
-            return STATUS_INVALID_PARAMETER;
-    }
-
-    switch (Size)
-    {
-        case 1: Length = 0; break;
-        case 2: Length = 1; break;
-        case 4: Length = 3; break;
-        case 8: Length = 2; break;
-        default: return STATUS_INVALID_PARAMETER;
-    }
-
-    /* The watched address has to be aligned to the width being watched */
-    if ((Address & (ULONG_PTR)(Size - 1)) != 0)
-        return STATUS_DATATYPE_MISALIGNMENT;
-
-    switch (Index)
-    {
-        case 0: Context->Dr0 = Address; break;
-        case 1: Context->Dr1 = Address; break;
-        case 2: Context->Dr2 = Address; break;
-        case 3: Context->Dr3 = Address; break;
-    }
-
-    Control &= ~(0xFULL << (16 + (Index * 4)));
-    Control |= (ReadWrite | (Length << 2)) << (16 + (Index * 4));
-
-    /* Watch it on this processor only, which is where the debugger is */
-    Control |= (1ULL << (Index * 2));
-
-    Context->Dr7 = Control;
-    return STATUS_SUCCESS;
-}
-
 VOID
 NTAPI
 KdbpArchPrintInterruptTable(
@@ -301,6 +196,87 @@ KdbpArchContextFromKernelStack(
     Context->Rsp = (ULONG_PTR)KernelStack + sizeof(Frame);
     Context->Rbp = Frame.Rbp;
     return TRUE;
+}
+
+/*
+ * Whether stepping over the instruction at Address means running to the one
+ * after it: a call, or a repeated string instruction, which goes round in
+ * place until it is done.
+ */
+BOOLEAN
+NTAPI
+KdbpArchIsStepOverInstruction(
+    _In_ ULONG_PTR Address)
+{
+    UCHAR Code[ZYDIS_MAX_INSTRUCTION_LENGTH];
+    ZydisDecodedInstruction Instruction;
+    ZydisDecoder Decoder;
+    ULONG Length;
+
+    for (Length = 0; Length < sizeof(Code); Length++)
+    {
+        if ((Address + Length < Address) ||
+            !NT_SUCCESS(KdbpSafeReadMemory(&Code[Length], (PVOID)(Address + Length), sizeof(Code[Length]))))
+        {
+            break;
+        }
+    }
+
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&Decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+        !ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&Decoder, NULL, Code, Length, &Instruction)))
+    {
+        return FALSE;
+    }
+
+    if (Instruction.meta.category == ZYDIS_CATEGORY_CALL)
+        return TRUE;
+
+    return (Instruction.meta.category == ZYDIS_CATEGORY_STRINGOP) &&
+           ((Instruction.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE)) != 0);
+}
+
+/* What the self-test asks the classification above about */
+const KDB_STEP_SAMPLE KdbpArchStepSamples[] =
+{
+    {{0xE8, 0x00, 0x00, 0x00, 0x00}, 5, TRUE, "call rel32"},
+    {{0xFF, 0xD0}, 2, TRUE, "call rax"},
+    {{0x41, 0xFF, 0xD3}, 3, TRUE, "call r11"},
+    {{0xFF, 0x15, 0x00, 0x00, 0x00, 0x00}, 6, TRUE, "call [rip]"},
+    {{0xF3, 0xA4}, 2, TRUE, "rep movsb"},
+    {{0xF3, 0x48, 0xAB}, 3, TRUE, "rep stosq"},
+    {{0xEB, 0xFE}, 2, FALSE, "jmp short"},
+    {{0xC3}, 1, FALSE, "ret"},
+    {{0x75, 0x00}, 2, FALSE, "jne"},
+    {{0xFF, 0xE0}, 2, FALSE, "jmp rax"},
+    {{0xA4}, 1, FALSE, "movsb"},
+    {{0x90}, 1, FALSE, "nop"}
+};
+
+const ULONG KdbpArchStepSampleCount = RTL_NUMBER_OF(KdbpArchStepSamples);
+
+/* The processor steps by itself here: no stop is a step the debugger has to take back */
+KDB_STEP_HIT
+NTAPI
+KdbpArchTranslateStep(
+    _In_opt_ PEXCEPTION_RECORD64 ExceptionRecord,
+    _Inout_ PCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(ExceptionRecord);
+    UNREFERENCED_PARAMETER(Context);
+    return KdbStepNotHit;
+}
+
+BOOLEAN
+NTAPI
+KdbpArchIsBreakInstruction(
+    _In_ ULONG_PTR Address)
+{
+    UCHAR Byte;
+
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Byte, (PVOID)Address, sizeof(Byte))))
+        return TRUE;
+
+    return Byte == 0xCC;
 }
 
 /* EOF */

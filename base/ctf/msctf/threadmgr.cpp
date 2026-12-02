@@ -9,6 +9,7 @@
 
 #include "precomp.h"
 #include "sinksnapshot.h"
+#include <cictf.h>
 
 #include <wine/debug.h>
 WINE_DEFAULT_DEBUG_CHANNEL(msctf);
@@ -60,6 +61,7 @@ protected:
 
 class CThreadMgr
     : public ITfThreadMgrEx
+    , public ITfThreadMgr_P
     , public ITfSource
     , public ITfKeystrokeMgr
     , public ITfMessagePump
@@ -77,7 +79,20 @@ public:
 
     static HRESULT CreateInstance(IUnknown *pUnkOuter, CThreadMgr **ppOut);
     void OnDocumentMgrDestruction(ITfDocumentMgr *mgr);
+
+    // ** ITfThreadMgr_P methods **
+    STDMETHODIMP GetAssociated(HWND hwnd, ITfDocumentMgr **ppDocMgr) override;
+    STDMETHODIMP SetSysHookSink(ITfSysHookSink *pSysHookSink) override;
+    STDMETHODIMP RequestPostponedLock(ITfContext *pContext) override;
+    STDMETHODIMP IsKeystrokeFeedEnabled(int *pfEnabled) override;
+    STDMETHODIMP CallImm32HotkeyHandler(UINT vKey, LPARAM lParam, HRESULT *phrResult) override;
     void CleanupContextSinks(TfClientId tid);
+    struct list *TextServices(UINT **ppActivated)
+    {
+        if (ppActivated)
+            *ppActivated = &m_TextServicesActivated;
+        return &m_TextServices;
+    }
 
     // ** IUnknown methods **
     STDMETHODIMP QueryInterface(REFIID iid, LPVOID *ppvObject) override;
@@ -253,6 +268,8 @@ protected:
 
     struct list m_AssociatedFocusWindows;
     HHOOK  m_focusHook;
+    HHOOK  m_threadFocusHook;
+    BOOL   m_fThreadFocus;
 
     /* kept as separate lists to reduce unnecessary iterations */
     struct list m_ActiveLanguageProfileNotifySink;
@@ -263,6 +280,10 @@ protected:
     struct list m_ThreadMgrEventSink;
     struct list m_UIElementSink;
     struct list m_InputProcessorProfileActivationSink;
+
+    /* text services activated on this thread */
+    struct list m_TextServices;
+    UINT m_TextServicesActivated;
 
     struct FunctionProviderEntry
     {
@@ -284,6 +305,9 @@ protected:
 
     static LRESULT CALLBACK ThreadFocusHookProc(INT nCode, WPARAM wParam, LPARAM lParam);
     LRESULT _ThreadFocusHookProc(INT nCode, WPARAM wParam, LPARAM lParam);
+
+    static LRESULT CALLBACK ThreadFocusMessageProc(INT nCode, WPARAM wParam, LPARAM lParam);
+    void NotifyThreadFocus(BOOL fFocus);
 
     HRESULT SetupWindowsHook();
     HRESULT DispatchKey(WPARAM wParam, LPARAM lParam, BOOL *pfEaten, BOOL test, BOOL keyUp);
@@ -404,6 +428,8 @@ CThreadMgr::CThreadMgr()
 
     list_init(&m_AssociatedFocusWindows);
     m_focusHook = NULL;
+    m_threadFocusHook = NULL;
+    m_fThreadFocus = FALSE;
 
     /* kept as separate lists to reduce unnecessary iterations */
     list_init(&m_ActiveLanguageProfileNotifySink);
@@ -414,6 +440,9 @@ CThreadMgr::CThreadMgr()
     list_init(&m_ThreadMgrEventSink);
     list_init(&m_UIElementSink);
     list_init(&m_InputProcessorProfileActivationSink);
+
+    list_init(&m_TextServices);
+    m_TextServicesActivated = 0;
 }
 
 CThreadMgr::~CThreadMgr()
@@ -423,6 +452,8 @@ CThreadMgr::~CThreadMgr()
     /* unhook right away */
     if (m_focusHook)
         UnhookWindowsHookEx(m_focusHook);
+    if (m_threadFocusHook)
+        UnhookWindowsHookEx(m_threadFocusHook);
 
     TlsSetValue(g_dwTLSIndex, NULL);
     TRACE("destroying %p\n", this);
@@ -468,6 +499,8 @@ CThreadMgr::~CThreadMgr()
         list_remove(cursor);
         cicMemFree(wnd);
     }
+
+    free_textservices(&m_TextServices);
 
     m_CompartmentMgr->Release();
 }
@@ -567,6 +600,8 @@ STDMETHODIMP CThreadMgr::QueryInterface(REFIID iid, LPVOID *ppvObject)
     IUnknown *pUnk = NULL;
     if (iid == IID_IUnknown || iid == IID_ITfThreadMgr || iid == IID_ITfThreadMgrEx)
         pUnk = static_cast<ITfThreadMgrEx *>(this);
+    else if (iid == IID_ITfThreadMgr_P)
+        pUnk = static_cast<ITfThreadMgr_P *>(this);
     else if (iid == IID_ITfSource)
         pUnk = static_cast<ITfSource *>(this);
     else if (iid == IID_ITfKeystrokeMgr)
@@ -638,7 +673,7 @@ STDMETHODIMP CThreadMgr::Deactivate()
         CleanupContextSinks(0);
     }
 
-    deactivate_textservices();
+    deactivate_textservices(this);
     return S_OK;
 }
 
@@ -754,6 +789,49 @@ LRESULT CALLBACK CThreadMgr::ThreadFocusHookProc(INT nCode, WPARAM wParam, LPARA
     return This->_ThreadFocusHookProc(nCode, wParam, lParam);
 }
 
+void CThreadMgr::NotifyThreadFocus(BOOL fFocus)
+{
+    if (m_fThreadFocus == fFocus)
+        return;
+    m_fThreadFocus = fFocus;
+
+    CSinkSnapshot sinks;
+    if (FAILED(sinks.Capture(&m_ThreadFocusSink)))
+        return;
+    for (ULONG i = 0; i < sinks.Count(); ++i)
+    {
+        ITfThreadFocusSink *sink = static_cast<ITfThreadFocusSink *>(sinks[i]);
+        if (fFocus)
+            sink->OnSetThreadFocus();
+        else
+            sink->OnKillThreadFocus();
+    }
+}
+
+LRESULT CALLBACK CThreadMgr::ThreadFocusMessageProc(INT nCode, WPARAM wParam, LPARAM lParam)
+{
+    CThreadMgr *This = (CThreadMgr *)TlsGetValue(g_dwTLSIndex);
+    const CWPSTRUCT *pMsg = (const CWPSTRUCT *)lParam;
+
+    if (!This)
+        return CallNextHookEx(NULL, nCode, wParam, lParam);
+
+    if (nCode == HC_ACTION)
+    {
+        if (pMsg->message == WM_SETFOCUS)
+        {
+            This->NotifyThreadFocus(TRUE);
+        }
+        else if (pMsg->message == WM_KILLFOCUS)
+        {
+            HWND hwndNext = (HWND)pMsg->wParam;
+            if (!hwndNext || GetWindowThreadProcessId(hwndNext, NULL) != GetCurrentThreadId())
+                This->NotifyThreadFocus(FALSE);
+        }
+    }
+    return CallNextHookEx(This->m_threadFocusHook, nCode, wParam, lParam);
+}
+
 HRESULT CThreadMgr::SetupWindowsHook()
 {
     if (!m_focusHook)
@@ -809,6 +887,50 @@ STDMETHODIMP CThreadMgr::AssociateFocus(
 
     this->SetupWindowsHook();
     return S_OK;
+}
+
+STDMETHODIMP CThreadMgr::GetAssociated(_In_ HWND hwnd, _Out_ ITfDocumentMgr **ppDocMgr)
+{
+    struct list *cursor;
+
+    TRACE("(%p) %p %p\n", this, hwnd, ppDocMgr);
+
+    if (!ppDocMgr)
+        return E_INVALIDARG;
+
+    *ppDocMgr = NULL;
+    LIST_FOR_EACH(cursor, &m_AssociatedFocusWindows)
+    {
+        AssociatedWindow *wnd = LIST_ENTRY(cursor, AssociatedWindow, entry);
+        if (wnd->hwnd == hwnd && wnd->docmgr)
+        {
+            wnd->docmgr->AddRef();
+            *ppDocMgr = wnd->docmgr;
+            return S_OK;
+        }
+    }
+    return S_FALSE;
+}
+
+/* TODO: SetSysHookSink, RequestPostponedLock, IsKeystrokeFeedEnabled and CallImm32HotkeyHandler of ITfThreadMgr_P */
+STDMETHODIMP CThreadMgr::SetSysHookSink(_In_ ITfSysHookSink *pSysHookSink)
+{
+    return E_NOTIMPL;
+}
+
+STDMETHODIMP CThreadMgr::RequestPostponedLock(_In_ ITfContext *pContext)
+{
+    return E_NOTIMPL;
+}
+
+STDMETHODIMP CThreadMgr::IsKeystrokeFeedEnabled(_Out_ int *pfEnabled)
+{
+    return E_NOTIMPL;
+}
+
+STDMETHODIMP CThreadMgr::CallImm32HotkeyHandler(_In_ UINT vKey, _In_ LPARAM lParam, _Out_ HRESULT *phrResult)
+{
+    return E_NOTIMPL;
 }
 
 STDMETHODIMP CThreadMgr::IsThreadFocus(_Out_ BOOL *pfThreadFocus)
@@ -965,7 +1087,13 @@ STDMETHODIMP CThreadMgr::AdviseSink(
 
     if (riid == IID_ITfThreadFocusSink)
     {
-        WARN("semi-stub for ITfThreadFocusSink: sink won't be used.\n");
+        if (!m_threadFocusHook)
+        {
+            m_threadFocusHook = SetWindowsHookExW(WH_CALLWNDPROC, ThreadFocusMessageProc, NULL, GetCurrentThreadId());
+            if (!m_threadFocusHook)
+                return E_FAIL;
+            m_fThreadFocus = (::GetFocus() != NULL);
+        }
         return advise_sink(&m_ThreadFocusSink, IID_ITfThreadFocusSink, COOKIE_MAGIC_THREADFOCUSSINK, punk, pdwCookie);
     }
 
@@ -2003,7 +2131,7 @@ HRESULT ThreadMgr_Constructor(IUnknown *pUnkOuter, IUnknown **ppOut)
 EXTERN_C
 void ThreadMgr_OnDocumentMgrDestruction(ITfThreadMgr *iface, ITfDocumentMgr *mgr)
 {
-    CThreadMgr *This = static_cast<CThreadMgr *>(iface);
+    CThreadMgr *This = static_cast<CThreadMgr *>(static_cast<ITfThreadMgrEx *>(iface));
     This->OnDocumentMgrDestruction(mgr);
 }
 
@@ -2012,4 +2140,10 @@ void ThreadMgr_CleanupContextSinks(ITfThreadMgrEx *iface, TfClientId tid)
 {
     CThreadMgr *This = static_cast<CThreadMgr *>(iface);
     This->CleanupContextSinks(tid);
+}
+
+struct list *ThreadMgr_GetTextServices(ITfThreadMgrEx *iface, UINT **ppActivated)
+{
+    CThreadMgr *This = static_cast<CThreadMgr *>(iface);
+    return This->TextServices(ppActivated);
 }

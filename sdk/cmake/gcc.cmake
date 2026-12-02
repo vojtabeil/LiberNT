@@ -432,6 +432,9 @@ function(set_module_type_toolchain MODULE TYPE)
     endif()
 
     if(TYPE IN_LIST KERNEL_MODULE_TYPES)
+        if(ARCH STREQUAL "i386")
+            target_link_libraries(${MODULE} chkstk)
+        endif()
         # "kmdfdriver" is treated the same way as "wdmdriver" in toolchain-specific set_module_type
         if(${TYPE} STREQUAL "kmdfdriver")
             set(TYPE "wdmdriver")
@@ -473,7 +476,11 @@ function(add_delay_importlibs _module)
         message(FATAL_ERROR "Cannot add delay imports to a static library")
     endif()
     foreach(_lib ${ARGN})
-        get_filename_component(_basename "${_lib}" NAME_WE)
+        if("${_lib}" MATCHES "\\.(dll|drv)$")
+            get_filename_component(_basename "${_lib}" NAME_WLE)
+        else()
+            set(_basename "${_lib}")
+        endif()
         # GNU dlltool has no ARM64 delay-import backend and exits successfully
         # without creating the requested archive. Use a regular import library
         # until the GNU ARM64 PE toolchain supports delay imports.
@@ -530,6 +537,23 @@ function(generate_import_lib _libname _dllname _spec_file __version_arg __dbg_ar
     _add_library(${_libname} STATIC IMPORTED GLOBAL)
     set_target_properties(${_libname} PROPERTIES IMPORTED_LOCATION ${LIBRARY_PRIVATE_DIR}/${_libname}.a)
     add_dependencies(${_libname} ${_libname}_implib_target)
+
+    # The aliases the -thunk exports of other DLLs import, in their own import library linked with this one
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${_libname}_thunks.def
+        COMMAND native-spec2def ${__version_arg} ${__dbg_arg} -n=${_dllname} -a=${ARCH2} ${ARGN} --implib --thunk-imports -d=${CMAKE_CURRENT_BINARY_DIR}/${_libname}_thunks.def ${CMAKE_CURRENT_SOURCE_DIR}/${_spec_file}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${_spec_file} native-spec2def)
+    add_custom_command(
+        OUTPUT ${LIBRARY_PRIVATE_DIR}/${_libname}_thunks.a
+        COMMAND ${CMAKE_COMMAND} -E rm -f ${LIBRARY_PRIVATE_DIR}/${_libname}_thunks.a
+        COMMAND ${CMAKE_DLLTOOL} --def ${CMAKE_CURRENT_BINARY_DIR}/${_libname}_thunks.def --output-lib=${_libname}_thunks.a -t ${_libname}_thunks
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${_libname}_thunks.def
+        WORKING_DIRECTORY ${LIBRARY_PRIVATE_DIR})
+    add_custom_target(${_libname}_thunks_implib_target DEPENDS ${LIBRARY_PRIVATE_DIR}/${_libname}_thunks.a)
+    _add_library(${_libname}_thunks STATIC IMPORTED GLOBAL)
+    set_target_properties(${_libname}_thunks PROPERTIES IMPORTED_LOCATION ${LIBRARY_PRIVATE_DIR}/${_libname}_thunks.a)
+    add_dependencies(${_libname}_thunks ${_libname}_thunks_implib_target)
+    set_property(TARGET ${_libname} APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${_libname}_thunks)
 
     # Do the same with delay-import libs
     set(LIBRARY_PRIVATE_DIR ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/${_libname}_delayed.dir)

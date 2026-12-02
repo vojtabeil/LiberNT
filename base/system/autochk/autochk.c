@@ -17,6 +17,7 @@
 #include <windef.h>
 #include <winbase.h>
 #include <ntddkbd.h>
+#include <winioctl.h>
 
 #define NTOS_MODE_USER
 #include <ndk/exfuncs.h>
@@ -29,7 +30,6 @@
 #include <fslib/vfatlib.h>
 #include <fslib/vfatxlib.h>
 #include <fslib/ntfslib.h>
-#include <fslib/ext2lib.h>
 #include <fslib/cdfslib.h>
 
 #define NDEBUG
@@ -49,9 +49,6 @@ FILESYSTEM_CHKDSK FileSystems[] =
     { L"FAT32", VfatChkdsk },
     { L"FATX" , VfatxChkdsk },
     { L"NTFS", NtfsChkdsk },
-    { L"EXT2", Ext2Chkdsk },
-    { L"EXT3", Ext2Chkdsk },
-    { L"EXT4", Ext2Chkdsk },
     { L"CDFS", CdfsChkdsk },
 };
 
@@ -385,6 +382,43 @@ ChkdskCallback(
     return TRUE;
 }
 
+static BOOLEAN
+IsVolumeDirty(
+    IN PUNICODE_STRING VolumePathU)
+{
+    NTSTATUS Status;
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    HANDLE VolumeHandle;
+    IO_STATUS_BLOCK IoStatusBlock;
+    ULONG VolumeState = 0;
+
+    InitializeObjectAttributes(&ObjectAttributes,
+                               VolumePathU,
+                               OBJ_CASE_INSENSITIVE,
+                               NULL,
+                               NULL);
+    Status = NtOpenFile(&VolumeHandle,
+                        SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                        &ObjectAttributes,
+                        &IoStatusBlock,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+    Status = NtFsControlFile(VolumeHandle,
+                             NULL,
+                             NULL,
+                             NULL,
+                             &IoStatusBlock,
+                             FSCTL_IS_VOLUME_DIRTY,
+                             NULL,
+                             0,
+                             &VolumeState,
+                             sizeof(VolumeState));
+    NtClose(VolumeHandle);
+    return NT_SUCCESS(Status) && (VolumeState & VOLUME_IS_DIRTY) != 0;
+}
+
 static NTSTATUS
 CheckVolume(
     IN PCWSTR VolumePath,
@@ -437,6 +471,12 @@ CheckVolume(
     }
     if (Count >= RTL_NUMBER_OF(FileSystems))
     {
+        /* A boot pass checks only volumes flagged dirty, so a clean volume has nothing to report */
+        if (CheckOnlyIfDirty && !IsVolumeDirty(&VolumePathU))
+        {
+            DPRINT1("File system %S has no checker; the volume is not dirty\n", FileSystem);
+            return STATUS_SUCCESS;
+        }
         DPRINT1("File system %S not supported\n", FileSystem);
         PrintString("  Unable to verify the volume. The %S file system is not supported.\r\n", FileSystem);
         Status = STATUS_DLL_NOT_FOUND;
@@ -641,7 +681,7 @@ _main(
     Status = OpenKeyboard(&KeyboardHandle);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("OpenKeyboard() failed, Status 0x%08lx\n", Status);
+        DPRINT("OpenKeyboard() failed, Status 0x%08lx\n", Status);
         /* Ignore keyboard interaction */
     }
 

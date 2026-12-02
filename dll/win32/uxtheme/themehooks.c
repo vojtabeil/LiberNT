@@ -7,7 +7,7 @@
  */
 
 #include "uxthemep.h"
-#include <reactos/colorscheme.h>
+#include <libernt/colorscheme.h>
 
 USERAPIHOOK g_user32ApiHook;
 BYTE gabDWPmessages[UAHOWP_MAX_SIZE];
@@ -452,10 +452,42 @@ ThemeMarkPrintClient(HWND hWnd, UINT Msg)
         SetPropW(hWnd, UXTHEME_PARENTBKGND_PROP, UlongToHandle(flags | UXTHEME_PARENTBKGND_UNHANDLED));
 }
 
+static BOOL
+ThemeApplyDialogCtlColorBrush(HWND hWnd, WPARAM wParam, LPARAM lParam, LRESULT *pResult)
+{
+    HBRUSH brush;
+    POINT org = {0, 0};
+    HDC hdc;
+
+    if (!IsThemeDialogTextureEnabled(hWnd))
+        return FALSE;
+
+    brush = UXTHEME_GetDialogBackgroundBrush(hWnd, FALSE);
+    if (!brush)
+        return FALSE;
+
+    hdc = (HDC)wParam;
+    SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+    SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+    SetBkMode(hdc, TRANSPARENT);
+    MapWindowPoints((HWND)lParam, hWnd, &org, 1);
+    SetBrushOrgEx(hdc, -org.x, -org.y, NULL);
+    *pResult = (LRESULT)brush;
+    return TRUE;
+}
+
 static LRESULT CALLBACK
-ThemeDefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
+ThemeDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, WNDPROC RealDefProc)
 {
     PWND_DATA pwndData;
+    LRESULT Result;
+
+    if ((Msg == WM_CTLCOLORMSGBOX || Msg == WM_CTLCOLORBTN || Msg == WM_CTLCOLORSTATIC) &&
+        UXTHEME_IsAppThemed() &&
+        ThemeApplyDialogCtlColorBrush(hWnd, wParam, lParam, &Result))
+    {
+        return Result;
+    }
 
     ThemeMarkPrintClient(hWnd, Msg);
     pwndData = ThemeFindWndData(hWnd);
@@ -464,42 +496,22 @@ ThemeDefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
        !(GetThemeAppProperties() & STAP_ALLOW_NONCLIENT) ||
        (pwndData && pwndData->HasAppDefinedRgn))
     {
-        return g_user32ApiHook.DefWindowProcW(hWnd,
-                                            Msg,
-                                            wParam,
-                                            lParam);
+        return RealDefProc(hWnd, Msg, wParam, lParam);
     }
 
-    return ThemeWndProc(hWnd,
-                        Msg,
-                        wParam,
-                        lParam,
-                        g_user32ApiHook.DefWindowProcW);
+    return ThemeWndProc(hWnd, Msg, wParam, lParam, RealDefProc);
+}
+
+static LRESULT CALLBACK
+ThemeDefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
+{
+    return ThemeDefWindowProc(hWnd, Msg, wParam, lParam, g_user32ApiHook.DefWindowProcW);
 }
 
 static LRESULT CALLBACK
 ThemeDefWindowProcA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
-    PWND_DATA pwndData;
-
-    ThemeMarkPrintClient(hWnd, Msg);
-    pwndData = ThemeFindWndData(hWnd);
-
-    if(!UXTHEME_IsAppThemed() ||
-       !(GetThemeAppProperties() & STAP_ALLOW_NONCLIENT) ||
-       (pwndData && pwndData->HasAppDefinedRgn))
-    {
-        return g_user32ApiHook.DefWindowProcA(hWnd,
-                                            Msg,
-                                            wParam,
-                                            lParam);
-    }
-
-    return ThemeWndProc(hWnd,
-                        Msg,
-                        wParam,
-                        lParam,
-                        g_user32ApiHook.DefWindowProcA);
+    return ThemeDefWindowProc(hWnd, Msg, wParam, lParam, g_user32ApiHook.DefWindowProcA);
 }
 
 static VOID
@@ -519,7 +531,27 @@ ThemeNotifyColorScheme(HWND hWnd, LPARAM lParam)
 {
     SendNotifyMessageW(hWnd, WM_SYSCOLORCHANGE, 0, 0);
     SendNotifyMessageW(hWnd, WM_THEMECHANGED, TRUE, 0);
+    RedrawWindow(hWnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE);
     return TRUE;
+}
+
+static VOID
+ThemeRedrawNonClient(HWND hWnd)
+{
+    WINDOWINFO wi = { sizeof(wi) };
+    HRGN hrgnFrame, hrgnClient;
+
+    if (!GetWindowInfo(hWnd, &wi))
+        return;
+    hrgnFrame = CreateRectRgn(wi.rcWindow.left - wi.rcClient.left, wi.rcWindow.top - wi.rcClient.top,
+                              wi.rcWindow.right - wi.rcClient.left, wi.rcWindow.bottom - wi.rcClient.top);
+    hrgnClient = CreateRectRgn(0, 0, wi.rcClient.right - wi.rcClient.left, wi.rcClient.bottom - wi.rcClient.top);
+    if (hrgnFrame && hrgnClient && CombineRgn(hrgnFrame, hrgnFrame, hrgnClient, RGN_DIFF) != ERROR)
+        RedrawWindow(hWnd, NULL, hrgnFrame, RDW_FRAME | RDW_INVALIDATE);
+    if (hrgnClient)
+        DeleteObject(hrgnClient);
+    if (hrgnFrame)
+        DeleteObject(hrgnFrame);
 }
 
 static BOOL CALLBACK
@@ -649,11 +681,10 @@ ThemePostWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, ULONG_PTR
             if ((style & WS_CAPTION) == WS_CAPTION)
             {
                 SetWindowPos(hWnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
-                RedrawWindow(hWnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE);
             }
             else if (style & (WS_HSCROLL | WS_VSCROLL))
             {
-                RedrawWindow(hWnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE);
+                ThemeRedrawNonClient(hWnd);
             }
             return 0;
         }
@@ -841,21 +872,8 @@ ThemeDlgPreWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, ULONG_P
                 *pResult = lr;
                 return TRUE;
             }
-            brush = UXTHEME_GetDialogBackgroundBrush(hWnd, FALSE);
-            if (!brush)
-            {
+            if (!ThemeApplyDialogCtlColorBrush(hWnd, wParam, lParam, pResult))
                 *pResult = DefWindowProcW(hWnd, Msg, wParam, lParam);
-                return TRUE;
-            }
-            hdc = (HDC)wParam;
-            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
-            SetBkMode(hdc, TRANSPARENT);
-            org.x = 0;
-            org.y = 0;
-            MapWindowPoints((HWND)lParam, hWnd, &org, 1);
-            SetBrushOrgEx(hdc, -org.x, -org.y, NULL);
-            *pResult = (LRESULT)brush;
             return TRUE;
         }
     }
@@ -1067,7 +1085,7 @@ ThemeInitApiHook(UAPIHK State, PUSERAPIHOOK puah)
     UAH_HOOK_MESSAGE(puah->DlgProcArray, WM_ERASEBKGND);
     UAH_HOOK_MESSAGE(puah->DlgProcArray, WM_PRINTCLIENT);
 
-    UXTHEME_ReloadTheme(TRUE);
+    UXTHEME_LoadThemeIfChanged();
 
     return TRUE;
 }

@@ -85,7 +85,7 @@ ULONG __cdecl DbgPrint(PCCH Format,...);
 #define MAX_DESK_PAGES        32
 #define NUM_SPECTRUM_BITMAPS  3
 
-#define NUM_DESKTOP_ICONS  4  /* DesktopIcons array size */
+#define NUM_DESKTOP_ICONS  6  /* DesktopIcons array size */
 #define NUM_CHANGE_ICONS   5  /* IconChange array size */
 
 typedef struct
@@ -197,15 +197,5 @@ SaveDesktopSettings(PDESKTOP_DATA pData);
 VOID
 SetDesktopSettings(PDESKTOP_DATA pData);
 
-#if DLL_EXPORT_VERSION < 0x600
-LONG
-RegLoadMUIStringW(IN HKEY hKey,
-                  IN LPCWSTR pszValue  OPTIONAL,
-                  OUT LPWSTR pszOutBuf,
-                  IN DWORD cbOutBuf,
-                  OUT LPDWORD pcbData OPTIONAL,
-                  IN DWORD Flags,
-                  IN LPCWSTR pszDirectory  OPTIONAL);
-#endif
 
 #endif /* _DESK_H */

@@ -8,7 +8,7 @@
 
 #include <win32k.h>
 #include <immdev.h>
-#include <reactos/dwmframe.h>
+#include <libernt/dwmframe.h>
 DBG_DEFAULT_CHANNEL(UserWinpos);
 
 /* GLOBALS *******************************************************************/
@@ -427,6 +427,8 @@ co_WinPosActivatePreviousForeground(PWND Wnd, BOOL bDestroy)
 
    UserRefObjectCo(WndPrev, &Ref);
    Ret = co_WinPosSetOtherForegroundWindow(WndPrev);
+   if (Ret && !bDestroy && WndPrev->head.pti->ppi != Wnd->head.pti->ppi)
+      Wnd->head.pti->ppi->W32PF_flags |= W32PF_ALLOWFOREGROUNDACTIVATE;
    UserDerefObjectCo(WndPrev);
    return Ret;
 }
@@ -734,10 +736,10 @@ IntSetWindowPlacement(PWND Wnd, WINDOWPLACEMENT *wpl, UINT Flags)
    }
    else if (Wnd->style & WS_MAXIMIZE )
    {
-      if (Flags & PLACE_MAX)
+      if ((Flags & PLACE_MAX) && !EMPTYPOINT(Wnd->InternalPos.MaxPos))
       {
          co_WinPosSetWindowPos(Wnd, HWND_TOP,
-                               wpl->ptMaxPosition.x, wpl->ptMaxPosition.y, 0, 0,
+                               Wnd->InternalPos.MaxPos.x, Wnd->InternalPos.MaxPos.y, 0, 0,
                                SWP_NOSIZE | SWP_Flags);
          Wnd->InternalPos.flags |= WPF_MAXINIT;
       }
@@ -2203,6 +2205,14 @@ ForceNCPaintErase(PWND Wnd, HRGN hRgn, PREGION pRgn)
    }
 }
 
+static BOOL FASTCALL
+IntImeFollowsWindow(PWND Window)
+{
+    PWND pwndFocus = gptiCurrent->MessageQueue ? gptiCurrent->MessageQueue->spwndFocus : NULL;
+
+    return Window && pwndFocus && (pwndFocus == Window || IntIsChildWindow(Window, pwndFocus));
+}
+
 VOID FASTCALL IntImeWindowPosChanged(VOID)
 {
     HWND *phwnd;
@@ -2373,8 +2383,8 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
             (SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER))
       {
          VisBefore = CompositionSurfaceBefore ? VIS_ComputeRedirectedRegion(Window, FALSE) :
-                     VIS_ComputeVisibleRegion(Window, FALSE, FALSE,
-                                              (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
+                     IntCompositionComputeVisibleRegion(Window, FALSE, FALSE,
+                                                        (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
 
          if ( VisBefore != NULL &&
               REGION_Complexity(VisBefore) == NULLREGION )
@@ -2391,7 +2401,7 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
          if ((WinPos.flags & (SWP_NOSIZE | SWP_FRAMECHANGED)) != SWP_NOSIZE)
          {
              VisBeforeJustClient = CompositionSurfaceBefore ? VIS_ComputeRedirectedRegion(Window, TRUE) :
-                 VIS_ComputeVisibleRegion(Window, TRUE, FALSE,
+                 IntCompositionComputeVisibleRegion(Window, TRUE, FALSE,
                  (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
 
              if ( VisBeforeJustClient != NULL &&
@@ -2507,7 +2517,7 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
          if ((Window->style & WS_POPUP) && (Window->ExStyle & WS_EX_APPWINDOW))
          {
             co_IntShellHookNotify(HSHELL_WINDOWCREATED, (WPARAM)UserHMGetHandle(Window), 0);
-            if (!(WinPos.flags & SWP_NOACTIVATE) && Window->head.pti->MessageQueue->spwndActive == Window)
+            if (Window->head.pti->MessageQueue->spwndActive == Window)
                UpdateShellHook(Window);
          }
       }
@@ -2518,7 +2528,7 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
          if (!UserIsDesktopWindow(Window))
          {
             co_IntShellHookNotify(HSHELL_WINDOWCREATED, (WPARAM)UserHMGetHandle(Window), 0);
-            if (!(WinPos.flags & SWP_NOACTIVATE) && Window->head.pti->MessageQueue->spwndActive == Window)
+            if (Window->head.pti->MessageQueue->spwndActive == Window)
                UpdateShellHook(Window);
          }
       }
@@ -2595,8 +2605,8 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
    {
       /* Determine the new visible region */
       VisAfter = bComposited ? VIS_ComputeRedirectedRegion(Window, FALSE) :
-                 VIS_ComputeVisibleRegion(Window, FALSE, FALSE,
-                                          (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
+                 IntCompositionComputeVisibleRegion(Window, FALSE, FALSE,
+                                                    (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
 
       if ( VisAfter != NULL &&
            REGION_Complexity(VisAfter) == NULLREGION )
@@ -3065,7 +3075,8 @@ co_WinPosBatchChanged(PWINPOS_ENTRY Entry)
    {
       /* A live move can produce hundreds of position changes. The tracking
        * loop sends one update after the final position has been selected. */
-      if (IS_IMM_MODE() && !(gptiCurrent->TIF_flags & TIF_MOVESIZETRACKING))
+      if (IS_IMM_MODE() && !(gptiCurrent->TIF_flags & TIF_MOVESIZETRACKING) &&
+          IntImeFollowsWindow(ValidateHwndNoErr(WinPos.hwnd)))
           IntImeWindowPosChanged();
    }
 
@@ -3536,6 +3547,37 @@ void IntForceMinimizeWindow(PWND pWnd)
     // Activate the other window if necessary
     if (pWnd->spwndParent == pWnd->head.rpdesk->pDeskInfo->spwnd)
         co_WinPosActivateOtherWindow(pWnd);
+}
+
+BOOL FASTCALL
+co_WinPosUpdateMaximized(PWND Wnd)
+{
+   POINT Size, Pos;
+
+   ASSERT_REFS_CO(Wnd);
+   if ((Wnd->style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) != WS_MAXIMIZE)
+      return FALSE;
+   co_WinPosGetMinMaxInfo(Wnd, &Size, &Pos, NULL, NULL);
+   return co_WinPosSetWindowPos(Wnd, NULL, Pos.x, Pos.y, Size.x, Size.y, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+VOID FASTCALL
+IntUpdateMaximizedWindows(PWND DesktopWindow)
+{
+   HWND *List;
+   PWND Child;
+   ULONG i;
+
+   List = IntWinListChildren(DesktopWindow);
+   if (!List)
+      return;
+   for (i = 0; List[i]; i++)
+   {
+      Child = UserGetWindowObject(List[i]);
+      if (Child && (Child->style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) == WS_MAXIMIZE)
+         co_IntSendMessageNoWait(List[i], WM_ASYNC_UPDATEMAXIMIZED, 0, 0);
+   }
+   ExFreePoolWithTag(List, USERTAG_WINDOWLIST);
 }
 
 /*

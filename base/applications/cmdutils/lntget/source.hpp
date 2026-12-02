@@ -24,7 +24,9 @@ public:
     Status Search(const PackageQuery &query, std::vector<PackageRecord> &results);
     Status Resolve(const PackageQuery &query, PackageRecord &package);
     Status FetchInstallerManifest(const PackageRecord &package, std::string &yaml);
-    const std::wstring &IndexPath() const { return indexPath_; }
+    Status LoadArpCorrelation(std::map<std::string, PackageRecord> &productCodes,
+                              std::map<std::string, PackageRecord> &packages);
+    Status LoadCatalog(Catalog &catalog);
 
 private:
     Status ActivateSource(const std::wstring &sourcePackage, bool copyPackage);
@@ -37,5 +39,7 @@ private:
     std::wstring indexPath_;
     bool ready_ = false;
 };
+
+Status RunSourceSelfTests();
 
 } // namespace lntget

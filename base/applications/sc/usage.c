@@ -43,6 +43,10 @@ VOID MainUsage(VOID)
     _T("\t  qfailureflag   : Queries the failure actions flag of a service.\n")
     _T("\t  triggerinfo    : Configures the trigger parameters of a service.\n")
     _T("\t  qtriggerinfo   : Queries the trigger parameters of a service.\n")
+    _T("\t  sidtype        : Changes the service SID type of a service.\n")
+    _T("\t  qsidtype       : Queries the service SID type of a service.\n")
+    _T("\t  privs          : Changes the required privileges of a service.\n")
+    _T("\t  qprivs         : Queries the required privileges of a service.\n")
     _T("\t  delete         : Deletes a service (from the registry).\n")
     _T("\t  create         : Creates a service (adds it to the registry).\n")
     _T("\t  control        : Sends a control to a service.\n")
@@ -279,7 +283,7 @@ VOID SetConfigUsage(VOID)
              _T("CONFIG OPTIONS:\n")
              _T("        NOTE: The option name includes the equal sign.\n")
              _T("        type= <own|share|interact|kernel|filesys|rec>\n")
-             _T("        start= <boot|system|auto|demand|disabled>\n")
+             _T("        start= <boot|system|auto|demand|disabled|delayed-auto>\n")
              _T("        error= <normal|severe|critical|ignore>\n")
              _T("        binPath= <BinaryPathName>\n")
              _T("        group= <LoadOrderGroup>\n")
@@ -345,4 +349,38 @@ VOID EnumDependUsage(VOID)
              _T("        Enumerates te Services that are dependent on this one.\n")
              _T("USAGE:\n")
              _T("        sc <server> EnumDepend <service display name> <bufsize>\n"));
+}
+
+VOID QuerySidTypeUsage(VOID)
+{
+    _tprintf(_T("DESCRIPTION:\n")
+             _T("        Retrieves the service SID type of a service.\n")
+             _T("USAGE:\n")
+             _T("        sc <server> qsidtype [service name]\n"));
+}
+
+VOID SetSidTypeUsage(VOID)
+{
+    _tprintf(_T("DESCRIPTION:\n")
+             _T("        Changes the service SID type of a service.\n")
+             _T("USAGE:\n")
+             _T("        sc <server> sidtype [service name] [none | unrestricted | restricted]\n"));
+}
+
+VOID QueryPrivsUsage(VOID)
+{
+    _tprintf(_T("DESCRIPTION:\n")
+             _T("        Retrieves the required privileges of a service.\n")
+             _T("USAGE:\n")
+             _T("        sc <server> qprivs [service name]\n"));
+}
+
+VOID SetPrivsUsage(VOID)
+{
+    _tprintf(_T("DESCRIPTION:\n")
+             _T("        Sets the required privileges of a service.\n")
+             _T("USAGE:\n")
+             _T("        sc <server> privs [service name] [privileges]\n")
+             _T("        privileges: a list separated by / (forward slash),\n")
+             _T("                    e.g. SeBackupPrivilege/SeRestorePrivilege\n"));
 }

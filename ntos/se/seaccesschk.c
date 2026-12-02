@@ -606,12 +606,13 @@ SepPrepareCheck(
 
     if (Privileges != NULL) *Privileges = NULL;
 
-    /* A descriptor that names nobody as its owner is not one */
+    /* A descriptor without an owner is valid here: drivers build such descriptors
+     * for their own checks (Message Queuing's mqac.sys does), and SeAccessCheck takes
+     * them as Windows does. NtAccessCheck* insist on an owner and a group before this. */
     Sid = NULL;
     if (!NT_SUCCESS(RtlGetOwnerSecurityDescriptor(Context->Descriptor,
                                                   &Sid,
-                                                  &Defaulted)) ||
-        Sid == NULL)
+                                                  &Defaulted)))
     {
         return STATUS_INVALID_SECURITY_DESCR;
     }

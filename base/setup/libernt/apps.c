@@ -302,9 +302,11 @@ AppsPageProc(
     switch (uMsg)
     {
         case WM_INITDIALOG:
+        {
             FillAppList(hList);
             ShowAppSpace(hwndDlg);
             return FALSE;
+        }
 
         case WM_NOTIFY:
             if (((LPNMHDR)lParam)->idFrom == IDC_APPLIST && ((LPNMHDR)lParam)->code == LVN_ITEMCHANGED)
@@ -312,11 +314,6 @@ AppsPageProc(
             break;
 
         case SPN_SETACTIVE:
-            if (OobeAppCount == 0)
-            {
-                SetupFramePressNext(hwndDlg);
-                return TRUE;
-            }
             ShowAppSpace(hwndDlg);
             SetFocus(hList);
             return TRUE;
@@ -343,7 +340,9 @@ AppsPageProc(
                 ZeroMemory(&Item, sizeof(Item));
                 Item.mask = LVIF_PARAM;
                 Item.iItem = iItem;
-                if (ListView_GetItem(hList, &Item) && (ULONG)Item.lParam < OobeAppCount)
+                if (!ListView_GetItem(hList, &Item))
+                    continue;
+                if ((ULONG)Item.lParam < OobeAppCount)
                     OobeApps[Item.lParam].Selected = ListView_GetCheckState(hList, iItem);
             }
             SetWindowLongPtrW(hwndDlg, DWLP_MSGRESULT, 0);

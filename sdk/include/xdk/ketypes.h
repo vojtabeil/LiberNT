@@ -50,7 +50,8 @@ typedef enum _PROCESSOR_CACHE_TYPE {
   CacheUnified,
   CacheInstruction,
   CacheData,
-  CacheTrace
+  CacheTrace,
+  CacheUnknown = 4,
 } PROCESSOR_CACHE_TYPE;
 
 typedef struct _CACHE_DESCRIPTOR {
@@ -101,7 +102,8 @@ typedef enum _LOGICAL_PROCESSOR_RELATIONSHIP {
   RelationProcessorDie,
   RelationNumaNodeEx,
   RelationProcessorModule,
-  RelationAll = 0xffff
+  RelationAll = 0xffff,
+  RelationProcessorSharedComputeUnit = 8,
 } LOGICAL_PROCESSOR_RELATIONSHIP;
 
 typedef struct _PROCESSOR_RELATIONSHIP {
@@ -222,15 +224,59 @@ typedef struct _SYSTEM_CPU_SET_INFORMATION
 #define PF_RDTSCP_INSTRUCTION_AVAILABLE         32
 #define PF_RDPID_INSTRUCTION_AVAILABLE          33
 #define PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE 34
+#define PF_MONITORX_INSTRUCTION_AVAILABLE       35
 #define PF_SSSE3_INSTRUCTIONS_AVAILABLE         36
 #define PF_SSE4_1_INSTRUCTIONS_AVAILABLE        37
 #define PF_SSE4_2_INSTRUCTIONS_AVAILABLE        38
 #define PF_AVX_INSTRUCTIONS_AVAILABLE           39
 #define PF_AVX2_INSTRUCTIONS_AVAILABLE          40
 #define PF_AVX512F_INSTRUCTIONS_AVAILABLE       41
+#define PF_ERMS_AVAILABLE                       42
 #define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE    43
 #define PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE 44
 #define PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE 45
+#define PF_ARM_SVE_INSTRUCTIONS_AVAILABLE       46
+#define PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE      47
+#define PF_ARM_SVE2_1_INSTRUCTIONS_AVAILABLE    48
+#define PF_ARM_SVE_AES_INSTRUCTIONS_AVAILABLE   49
+#define PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE 50
+#define PF_ARM_SVE_BITPERM_INSTRUCTIONS_AVAILABLE 51
+#define PF_ARM_SVE_BF16_INSTRUCTIONS_AVAILABLE  52
+#define PF_ARM_SVE_EBF16_INSTRUCTIONS_AVAILABLE 53
+#define PF_ARM_SVE_B16B16_INSTRUCTIONS_AVAILABLE 54
+#define PF_ARM_SVE_SHA3_INSTRUCTIONS_AVAILABLE  55
+#define PF_ARM_SVE_SM4_INSTRUCTIONS_AVAILABLE   56
+#define PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE  57
+#define PF_ARM_SVE_F32MM_INSTRUCTIONS_AVAILABLE 58
+#define PF_ARM_SVE_F64MM_INSTRUCTIONS_AVAILABLE 59
+#define PF_BMI2_INSTRUCTIONS_AVAILABLE          60
+#define PF_MOVDIR64B_INSTRUCTION_AVAILABLE      61
+#define PF_ARM_LSE2_AVAILABLE                   62
+#define PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE      64
+#define PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE    65
+#define PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE  66
+#define PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE  67
+#define PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE  68
+#define PF_ARM_V86_EBF16_INSTRUCTIONS_AVAILABLE 69
+#define PF_ARM_SME_INSTRUCTIONS_AVAILABLE       70
+#define PF_ARM_SME2_INSTRUCTIONS_AVAILABLE      71
+#define PF_ARM_SME2_1_INSTRUCTIONS_AVAILABLE    72
+#define PF_ARM_SME2_2_INSTRUCTIONS_AVAILABLE    73
+#define PF_ARM_SME_AES_INSTRUCTIONS_AVAILABLE   74
+#define PF_ARM_SME_SBITPERM_INSTRUCTIONS_AVAILABLE 75
+#define PF_ARM_SME_SF8MM4_INSTRUCTIONS_AVAILABLE 76
+#define PF_ARM_SME_SF8MM8_INSTRUCTIONS_AVAILABLE 77
+#define PF_ARM_SME_SF8DP2_INSTRUCTIONS_AVAILABLE 78
+#define PF_ARM_SME_SF8DP4_INSTRUCTIONS_AVAILABLE 79
+#define PF_ARM_SME_SF8FMA_INSTRUCTIONS_AVAILABLE 80
+#define PF_ARM_SME_F8F32_INSTRUCTIONS_AVAILABLE 81
+#define PF_ARM_SME_F8F16_INSTRUCTIONS_AVAILABLE 82
+#define PF_ARM_SME_F16F16_INSTRUCTIONS_AVAILABLE 83
+#define PF_ARM_SME_B16B16_INSTRUCTIONS_AVAILABLE 84
+#define PF_ARM_SME_F64F64_INSTRUCTIONS_AVAILABLE 85
+#define PF_ARM_SME_I16I64_INSTRUCTIONS_AVAILABLE 86
+#define PF_ARM_SME_LUTv2_INSTRUCTIONS_AVAILABLE 87
+#define PF_ARM_SME_FA64_INSTRUCTIONS_AVAILABLE  88
 
 $endif(_WDMDDK_ || _WINNT_)
 $if(_WDMDDK_)
@@ -344,7 +390,12 @@ typedef enum _KBUGCHECK_CALLBACK_REASON {
   KbCallbackReserved1,
   KbCallbackSecondaryDumpData,
   KbCallbackDumpIo,
-  KbCallbackAddPages
+  KbCallbackAddPages,
+  KbCallbackSecondaryMultiPartDumpData = 5,
+  KbCallbackRemovePages = 6,
+  KbCallbackTriageDumpData = 7,
+  KbCallbackReserved2 = 8,
+  KbCallbackReserved3 = 9,
 } KBUGCHECK_CALLBACK_REASON;
 
 struct _KBUGCHECK_REASON_CALLBACK_RECORD;
@@ -472,7 +523,9 @@ typedef enum _KINTERRUPT_POLARITY {
   InterruptRisingEdge = InterruptActiveHigh,
   InterruptActiveLow,
   InterruptFallingEdge = InterruptActiveLow,
-  InterruptActiveBoth
+  InterruptActiveBoth,
+  InterruptActiveBothTriggerLow = 3,
+  InterruptActiveBothTriggerHigh = 4,
 } KINTERRUPT_POLARITY, *PKINTERRUPT_POLARITY;
 
 typedef enum _KPROFILE_SOURCE {
@@ -761,10 +814,9 @@ typedef ULONG64 KSPIN_LOCK_QUEUE_NUMBER;
 #define LockQueueBcbLock 14
 #define LockQueueMmNonPagedPoolLock 15
 #define LockQueueUnusedSpare16 16
-#define LockQueueTimerTableLock 17
-#define LockQueueMaximumLock (LockQueueTimerTableLock + LOCK_QUEUE_TIMER_TABLE_LOCKS)
+#define LockQueueMaximumLock 17
 
-#elif defined(_ARM64_) || defined(_RISCV64_)
+#elif defined(_ARM64_) || defined(_RISCV64_) || defined(_ARM_)
 
 typedef enum _KSPIN_LOCK_QUEUE_NUMBER {
   LockQueueDispatcherLock,
@@ -807,8 +859,7 @@ typedef enum _KSPIN_LOCK_QUEUE_NUMBER {
   LockQueueBcbLock,
   LockQueueMmNonPagedPoolLock,
   LockQueueUnusedSpare16,
-  LockQueueTimerTableLock,
-  LockQueueMaximumLock = LockQueueTimerTableLock + LOCK_QUEUE_TIMER_TABLE_LOCKS
+  LockQueueMaximumLock
 } KSPIN_LOCK_QUEUE_NUMBER, *PKSPIN_LOCK_QUEUE_NUMBER;
 
 #endif /* defined(_AMD64_) */
@@ -1120,6 +1171,13 @@ typedef struct DECLSPEC_ALIGN(16) _XSAVE_FORMAT {
 } XSAVE_FORMAT, *PXSAVE_FORMAT;
 typedef XSAVE_FORMAT XMM_SAVE_AREA32, *PXMM_SAVE_AREA32;
 
+typedef struct _XSAVE_ARM64_SVE_HEADER {
+  ULONG VectorLength;
+  ULONG VectorRegisterOffset;
+  ULONG PredicateRegisterOffset;
+  ULONG Reserved[5];
+} XSAVE_ARM64_SVE_HEADER, *PXSAVE_ARM64_SVE_HEADER;
+
 typedef struct DECLSPEC_ALIGN(8) _XSAVE_AREA_HEADER {
   ULONG64 Mask;
   ULONG64 CompactionMask;
@@ -1389,7 +1447,9 @@ typedef struct DECLSPEC_ALIGN(16) DECLSPEC_NOINITALL _ARM64_NT_CONTEXT
 
 #define XSTATE_MASK_LEGACY_FLOATING_POINT   (1LL << (XSTATE_LEGACY_FLOATING_POINT))
 #define XSTATE_MASK_LEGACY_SSE              (1LL << (XSTATE_LEGACY_SSE))
-#define XSTATE_MASK_LEGACY                  (XSTATE_MASK_LEGACY_FLOATING_POINT | XSTATE_MASK_LEGACY_SSE)
+#define XSTATE_MASK_AMD64_LEGACY            (XSTATE_MASK_LEGACY_FLOATING_POINT | XSTATE_MASK_LEGACY_SSE)
+#define XSTATE_ARM64_SVE                    2
+#define XSTATE_MASK_ARM64_SVE               (1ULL << XSTATE_ARM64_SVE)
 #define XSTATE_MASK_GSSE                    (1LL << (XSTATE_GSSE))
 #define XSTATE_MASK_AVX                     XSTATE_MASK_GSSE
 #define XSTATE_MASK_MPX                     ((1LL << (XSTATE_MPX_BNDREGS)) | (1LL << (XSTATE_MPX_BNDCSR)))
@@ -1402,7 +1462,15 @@ typedef struct DECLSPEC_ALIGN(16) DECLSPEC_NOINITALL _ARM64_NT_CONTEXT
 #define XSTATE_MASK_AMX_TILE_DATA           (1LL << (XSTATE_AMX_TILE_DATA))
 #define XSTATE_MASK_LWP                     (1LL << (XSTATE_LWP))
 
+#if defined(_X86_) || defined(_AMD64_)
+#define XSTATE_FIRST_NON_LEGACY_FEATURE     XSTATE_AVX
+#define XSTATE_MASK_LEGACY                  XSTATE_MASK_AMD64_LEGACY
+#define XSTATE_MASK_PERSISTENT              ((1LL << XSTATE_MPX_BNDCSR) | XSTATE_MASK_LWP)
+#define XSTATE_MASK_USER_VISIBLE_SUPERVISOR XSTATE_MASK_CET_U
+#endif
+
 #if defined(_AMD64_)
+#define XSTATE_MASK_LARGE_FEATURES          XSTATE_MASK_AMX_TILE_DATA
 #define XSTATE_MASK_ALLOWED \
     (XSTATE_MASK_LEGACY | \
      XSTATE_MASK_AVX | \
@@ -1415,6 +1483,7 @@ typedef struct DECLSPEC_ALIGN(16) DECLSPEC_NOINITALL _ARM64_NT_CONTEXT
      XSTATE_MASK_AMX_TILE_DATA | \
      XSTATE_MASK_LWP)
 #elif defined(_X86_)
+#define XSTATE_MASK_LARGE_FEATURES          0ULL
 #define XSTATE_MASK_ALLOWED \
     (XSTATE_MASK_LEGACY | \
      XSTATE_MASK_AVX | \
@@ -1423,11 +1492,16 @@ typedef struct DECLSPEC_ALIGN(16) DECLSPEC_NOINITALL _ARM64_NT_CONTEXT
      XSTATE_MASK_IPT | \
      XSTATE_MASK_CET_U | \
      XSTATE_MASK_LWP)
+#elif defined(_ARM64_)
+#define XSTATE_FIRST_NON_LEGACY_FEATURE     XSTATE_ARM64_SVE
+#define XSTATE_MASK_ALLOWED                 XSTATE_MASK_ARM64_SVE
+#define XSTATE_MASK_LEGACY                  0ULL
+#define XSTATE_MASK_PERSISTENT              0ULL
+#define XSTATE_MASK_USER_VISIBLE_SUPERVISOR 0ULL
+#define XSTATE_MASK_LARGE_FEATURES          0ULL
+#elif defined(_RISCV64_)
+#define XSTATE_MASK_LEGACY                  XSTATE_MASK_AMD64_LEGACY
 #endif
-
-#define XSTATE_MASK_PERSISTENT              ((1LL << (XSTATE_MPX_BNDCSR)) | XSTATE_MASK_LWP)
-#define XSTATE_MASK_USER_VISIBLE_SUPERVISOR (XSTATE_MASK_CET_U)
-#define XSTATE_MASK_LARGE_FEATURES          (XSTATE_MASK_AMX_TILE_DATA)
 
 #if defined(_X86_)
 #if !defined(__midl) && !defined(MIDL_PASS)
@@ -1488,7 +1562,8 @@ typedef struct _XSTATE_CONFIGURATION
 #if (NTDDI_VERSION >= NTDDI_WIN11) || defined(__REACTOS__)
     ULONG64 ExtendedFeatureDisableFeatures;
     ULONG AllNonLargeFeatureSize;
-    ULONG Spare;
+    USHORT MaxSveVectorLength;
+    USHORT Spare1;
 #endif
 } XSTATE_CONFIGURATION, *PXSTATE_CONFIGURATION;
 
@@ -1649,19 +1724,17 @@ typedef struct _KUSER_SHARED_DATA
 
     ULONG DataFlagsPad[1];                                  // 0x2f4
     ULONGLONG TestRetInstruction;                           // 0x2f8
-#if defined(_M_IX86)
-    ULONG SystemCall;                                       // 0x300
-    ULONG SystemCallReturn;                                 // 0x304
-#elif (NTDDI_VERSION >= NTDDI_WIN8)
+#if (NTDDI_VERSION >= NTDDI_WIN8)
     ULONGLONG QpcFrequency;                                 // 0x300
 #else
     ULONG SystemCall;                                       // 0x300
     ULONG SystemCallReturn;                                 // 0x304
 #endif
-#if (NTDDI_VERSION >= NTDDI_WIN10_TH2) && !defined(_M_IX86)
+#if (NTDDI_VERSION >= NTDDI_WIN10_TH2)
     ULONG SystemCall;                                       // 0x308
-    ULONG SystemCallPad0;                                   // 0x30c Renamed to Reserved2 in Vibranium R3
-    ULONGLONG SystemCallPad[2];                             // 0x310
+    ULONG Reserved2;                                        // 0x30c
+    ULONGLONG FullNumberOfPhysicalPages;                    // 0x310
+    ULONGLONG SystemCallPad[1];                             // 0x318
 #else
     ULONGLONG SystemCallPad[3];                             // 0x308
 #endif
@@ -1765,7 +1838,7 @@ typedef struct _KUSER_SHARED_DATA
         struct
         {
             volatile UCHAR QpcBypassEnabled;                // 0x3c6
-            UCHAR QpcShift;                                 // 0x3c7
+            UCHAR QpcReserved;                              // 0x3c7
         };
     };
     LARGE_INTEGER TimeZoneBiasEffectiveStart;               // 0x3c8
@@ -1796,6 +1869,11 @@ typedef struct _KUSER_SHARED_DATA
 //
 #if (NTDDI_VERSION >= NTDDI_WIN11_NI)
     ULONG64 UserPointerAuthMask;                            // 0x730
+#if defined(_ARM64_)
+    XSTATE_CONFIGURATION XStateArm64;                       // 0x738
+#else
+    ULONG Reserved10[210];                                  // 0x738
+#endif
 #endif // NTDDI_VERSION >= NTDDI_WIN11_NI
 
 #if (NTDDI_VERSION < NTDDI_WIN7) && defined(__REACTOS__)

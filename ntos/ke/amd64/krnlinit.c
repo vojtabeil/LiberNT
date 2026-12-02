@@ -1,147 +1,84 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         GPL - See COPYING in the top level directory
- * FILE:            ntoskrnl/ke/amd64/krnlinit.c
- * PURPOSE:         Portable part of kernel initialization
- * PROGRAMMERS:     Timo Kreuzer (timo.kreuzer@reactos.org)
- *                  Alex Ionescu (alex.ionescu@reactos.org)
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     amd64 processor startup on the boot stack: clock rate, startup thread, kernel phase 0
+ * COPYRIGHT:   Copyright Timo Kreuzer <timo.kreuzer@reactos.org>
+ *              Copyright Alex Ionescu <alex.ionescu@reactos.org>
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
 
-extern ULONG_PTR MainSSDT[];
-extern UCHAR MainSSPT[];
-
 extern BOOLEAN RtlpUse16ByteSLists;
-
-/* FUNCTIONS *****************************************************************/
 
 CODE_SEG("INIT")
 VOID
 NTAPI
-KiInitializeKernel(IN PKPROCESS InitProcess,
-                   IN PKTHREAD InitThread,
-                   IN PVOID IdleStack,
-                   IN PKPRCB Prcb,
-                   IN PLOADER_PARAMETER_BLOCK LoaderBlock);
+KiInitializeKernel(
+    _In_ PKPROCESS InitProcess,
+    _In_ PKTHREAD InitThread,
+    _In_ PVOID IdleStack,
+    _In_ PKPRCB Prcb,
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock);
 
+#define KI_MHZ_SAMPLES 10
+#define KI_MHZ_SAMPLE_MICROSECONDS 5000
+
+CODE_SEG("INIT")
+static
+ULONG
+KiSampleTscMhz(VOID)
+{
+    LARGE_INTEGER Frequency, Start, End;
+    ULONG64 TscStart, TscEnd;
+    CPU_INFO CpuInfo;
+
+    /* CPUID serializes, so the time stamp reads cannot drift past the counter reads */
+    KiCpuId(&CpuInfo, 0);
+    Start = KeQueryPerformanceCounter(NULL);
+    TscStart = __rdtsc();
+
+    KeStallExecutionProcessor(KI_MHZ_SAMPLE_MICROSECONDS);
+
+    KiCpuId(&CpuInfo, 0);
+    End = KeQueryPerformanceCounter(&Frequency);
+    TscEnd = __rdtsc();
+
+    return (ULONG)(((TscEnd - TscStart) * Frequency.QuadPart + 500000) /
+                   ((End.QuadPart - Start.QuadPart) * 1000000));
+}
 
 CODE_SEG("INIT")
 VOID
 KiCalculateCpuFrequency(
-    IN PKPRCB Prcb)
+    _Inout_ PKPRCB Prcb)
 {
-    if (Prcb->FeatureBits & KF_RDTSC)
+    ULONG Previous, Current, Total, Taken;
+
+    if (!(Prcb->FeatureBits & KF_RDTSC))
+        return;
+
+    Previous = KiSampleTscMhz();
+    Total = Previous;
+
+    /* Two samples within 1 MHz of each other settle it; otherwise the average of all of them stands */
+    for (Taken = 1; Taken < KI_MHZ_SAMPLES; Taken++)
     {
-        ULONG Sample = 0;
-        CPU_INFO CpuInfo;
-        KI_SAMPLE_MAP Samples[10];
-        PKI_SAMPLE_MAP CurrentSample = Samples;
-
-        /* Start sampling loop */
-        for (;;)
+        Current = KiSampleTscMhz();
+        if ((Current + 1 >= Previous) && (Current <= Previous + 1))
         {
-            /* Do a dummy CPUID to start the sample */
-            KiCpuId(&CpuInfo, 0);
-
-            /* Fill out the starting data */
-            CurrentSample->PerfStart = KeQueryPerformanceCounter(NULL);
-            CurrentSample->TSCStart = __rdtsc();
-            CurrentSample->PerfFreq.QuadPart = -50000;
-
-            /* Sleep for this sample */
-            KeStallExecutionProcessor(CurrentSample->PerfFreq.QuadPart * -1 / 10);
-
-            /* Do another dummy CPUID */
-            KiCpuId(&CpuInfo, 0);
-
-            /* Fill out the ending data */
-            CurrentSample->PerfEnd =
-                KeQueryPerformanceCounter(&CurrentSample->PerfFreq);
-            CurrentSample->TSCEnd = __rdtsc();
-
-            /* Calculate the differences */
-            CurrentSample->PerfDelta = CurrentSample->PerfEnd.QuadPart -
-                                       CurrentSample->PerfStart.QuadPart;
-            CurrentSample->TSCDelta = CurrentSample->TSCEnd -
-                                      CurrentSample->TSCStart;
-
-            /* Compute CPU Speed */
-            CurrentSample->MHz = (ULONG)((CurrentSample->TSCDelta *
-                                          CurrentSample->
-                                          PerfFreq.QuadPart + 500000) /
-                                         (CurrentSample->PerfDelta *
-                                          1000000));
-
-            /* Check if this isn't the first sample */
-            if (Sample)
-            {
-                /* Check if we got a good precision within 1MHz */
-                if ((CurrentSample->MHz == CurrentSample[-1].MHz) ||
-                    (CurrentSample->MHz == CurrentSample[-1].MHz + 1) ||
-                    (CurrentSample->MHz == CurrentSample[-1].MHz - 1))
-                {
-                    /* We did, stop sampling */
-                    break;
-                }
-            }
-
-            /* Move on */
-            CurrentSample++;
-            Sample++;
-
-            if (Sample == RTL_NUMBER_OF(Samples))
-            {
-                /* No luck. Average the samples and be done */
-                ULONG TotalMHz = 0;
-                while (Sample--)
-                {
-                    TotalMHz += Samples[Sample].MHz;
-                }
-                CurrentSample[-1].MHz = TotalMHz / RTL_NUMBER_OF(Samples);
-                DPRINT1("Sampling CPU frequency failed. Using average of %lu MHz\n", CurrentSample[-1].MHz);
-                break;
-            }
+            Prcb->MHz = Previous;
+            return;
         }
 
-        /* Save the CPU Speed */
-        Prcb->MHz = CurrentSample[-1].MHz;
+        Total += Current;
+        Previous = Current;
     }
-}
 
-VOID
-NTAPI
-KiInitializeHandBuiltThread(
-    IN PKTHREAD Thread,
-    IN PKPROCESS Process,
-    IN PVOID Stack)
-{
-    PKPRCB Prcb = KeGetCurrentPrcb();
-
-    /* Setup the Thread */
-    KeInitializeThread(Process, Thread, NULL, NULL, NULL, NULL, NULL, Stack);
-
-    Thread->NextProcessor = Prcb->Number;
-    Thread->IdealProcessor = Prcb->Number;
-    Thread->Priority = HIGH_PRIORITY;
-    Thread->State = Running;
-#if (NTDDI_VERSION >= NTDDI_WIN7)
-    Thread->Running = TRUE;
-#endif
-#if (NTDDI_VERSION >= NTDDI_WIN10)
-    Thread->Affinity = (ULONG_PTR)1 << Prcb->Number;
-#elif (NTDDI_VERSION >= NTDDI_WIN7)
-    Thread->Affinity.Mask = (ULONG_PTR)1 << Prcb->Number;
-#else
-    Thread->Affinity = (ULONG_PTR)1 << Prcb->Number;
-#endif
-    Thread->WaitIrql = DISPATCH_LEVEL;
-    Process->ActiveProcessors |= (ULONG_PTR)1 << Prcb->Number;
-
+    Prcb->MHz = Total / KI_MHZ_SAMPLES;
+    DPRINT1("Sampling CPU frequency failed. Using average of %lu MHz\n", Prcb->MHz);
 }
 
 CODE_SEG("INIT")
@@ -150,7 +87,7 @@ VOID
 NTAPI
 KiSystemStartupBootStack(VOID)
 {
-    PLOADER_PARAMETER_BLOCK LoaderBlock = KeLoaderBlock; // hack
+    PLOADER_PARAMETER_BLOCK LoaderBlock = KeLoaderBlock;
     PKPRCB Prcb = KeGetCurrentPrcb();
     PKTHREAD Thread = (PKTHREAD)KeLoaderBlock->Thread;
     PKPROCESS Process = Thread->ApcState.Process;
@@ -158,23 +95,15 @@ KiSystemStartupBootStack(VOID)
 
     KiAmd64BootMark(BootMarkBootStack);
 
-    /* Set Node Data */
     Prcb->ParentNode = KeNodeBlock[0];
-    Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
+    if (Prcb->Number < KI_SET_WORD_BITS)
+        Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
 
-    /* Initialize the Power Management Support for this PRCB */
     PoInitializePrcb(Prcb);
-
-    /* Save CPU state */
     KiSaveProcessorControlState(&Prcb->ProcessorState);
-
-    /* Get cache line information for this CPU */
     KiGetCacheInformation();
-
-    /* Initialize spinlocks and DPC data */
     KiInitSpinLocks(Prcb, Prcb->Number);
 
-    /* Set up the thread-related fields in the PRCB */
     Prcb->CurrentThread = Thread;
     Prcb->NextThread = NULL;
     Prcb->IdleThread = Thread;
@@ -182,159 +111,77 @@ KiSystemStartupBootStack(VOID)
     ExInitPoolLookasidePointers();
     KiAmd64BootMark(BootMarkPrcbLocks);
 
-    /* Lower to APC_LEVEL */
     KeLowerIrql(APC_LEVEL);
     KiAmd64BootMark(BootMarkApcLevel);
 
-    /* Check if this is the boot cpu */
     if (Prcb->Number == 0)
-    {
-        /* Initialize the kernel */
         KiInitializeKernel(Process, Thread, KernelStack, Prcb, LoaderBlock);
-    }
     else
-    {
-        /* Initialize the startup thread */
-        KiInitializeHandBuiltThread(Thread, Process, KernelStack);
-    }
+        KiInitializeStartupThread(Prcb, Thread, Process, KernelStack, NULL, NULL);
 
-    /* Calculate the CPU frequency */
     KiCalculateCpuFrequency(Prcb);
     KiAmd64BootMark(BootMarkCpuFrequency);
 
-    /* Raise to Dispatch */
-    KfRaiseIrql(DISPATCH_LEVEL);
+    /* Dropping the startup thread to priority 0 lets the phase 1 thread run */
+    KiYieldStartupProcessor(Prcb, Thread);
 
-    /* Set the Idle Priority to 0. This will jump into Phase 1 */
-    KeSetPriorityThread(Thread, 0);
-
-    /* If there's no thread scheduled, put this CPU in the Idle summary */
-    KiAcquirePrcbLock(Prcb);
-    if (!Prcb->NextThread) KiIdleSummary |= (ULONG_PTR)1 << Prcb->Number;
-    KiReleasePrcbLock(Prcb);
-
-    /* The mailbox only says "exists"; it does not say "can take an IPI" */
+    /* Clearing the mailbox only says the processor exists; it cannot take an IPI yet */
     KfRaiseIrql(HIGH_LEVEL);
     KeMemoryBarrier();
     LoaderBlock->Prcb = 0;
 
-    /* Set the priority of this thread to 0 */
     Thread = KeGetCurrentThread();
     Thread->Priority = 0;
 
-    /* Force interrupts enabled and lower IRQL back to DISPATCH_LEVEL */
     _enable();
     KeLowerIrql(DISPATCH_LEVEL);
 
-    /* Active means it can answer an IPI: publish after interrupts are enabled */
+    /* Active means it can answer an IPI, so publish only once interrupts are on */
     if (Prcb->Number != 0)
-    {
         KiPublishActiveProcessor(Prcb);
-    }
 
-    /* Set the right wait IRQL */
     Thread->WaitIrql = DISPATCH_LEVEL;
 
     KiAmd64BootMark(BootMarkIdleLoop);
     KiAmd64BootMarkStop();
 
-    /* Jump into the idle loop */
     KiIdleLoop();
 }
 
 CODE_SEG("INIT")
 VOID
 NTAPI
-KiInitializeKernel(IN PKPROCESS InitProcess,
-                   IN PKTHREAD InitThread,
-                   IN PVOID IdleStack,
-                   IN PKPRCB Prcb,
-                   IN PLOADER_PARAMETER_BLOCK LoaderBlock)
+KiInitializeKernel(
+    _In_ PKPROCESS InitProcess,
+    _In_ PKTHREAD InitThread,
+    _In_ PVOID IdleStack,
+    _In_ PKPRCB Prcb,
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    ULONG_PTR PageDirectory[2];
+    ULONG_PTR PageDirectory[2] = { 0, 0 };
     PVOID DpcStack;
-    ULONG i;
 
-    /* Initialize 8/16 bit SList support */
     RtlpUse16ByteSLists = (KeFeatureBits & KF_CMPXCHG16B) ? TRUE : FALSE;
-
-    /* Set the current MP Master KPRCB to the Boot PRCB */
     Prcb->MultiThreadSetMaster = Prcb;
 
-    /* Initialize Bugcheck Callback data */
-    InitializeListHead(&KeBugcheckCallbackListHead);
-    InitializeListHead(&KeBugcheckReasonCallbackListHead);
-    KeInitializeSpinLock(&BugCheckCallbackLock);
+    KiInitSystem();
 
-    /* Initialize the Timer Expiration DPC */
-    KeInitializeDpc(&KiTimerExpireDpc, KiTimerExpiration, NULL);
-    KiSetTargetProcessorDpc(&KiTimerExpireDpc, 0);
-
-    /* Initialize Profiling data */
-    KeInitializeSpinLock(&KiProfileLock);
-    InitializeListHead(&KiProfileListHead);
-    InitializeListHead(&KiProfileSourceListHead);
-
-    /* Loop the timer table */
-    for (i = 0; i < TIMER_TABLE_SIZE; i++)
-    {
-        /* Initialize the list and entries */
-        InitializeListHead(&KiTimerTableListHead[i].Entry);
-        KiTimerTableListHead[i].Time.HighPart = 0xFFFFFFFF;
-        KiTimerTableListHead[i].Time.LowPart = 0;
-    }
-
-    /* Initialize the Swap event and all swap lists */
-    KeInitializeEvent(&KiSwapEvent, SynchronizationEvent, FALSE);
-    InitializeListHead(&KiProcessInSwapListHead);
-    InitializeListHead(&KiProcessOutSwapListHead);
-    InitializeListHead(&KiStackInSwapListHead);
-
-    /* Initialize the mutex for generic DPC calls */
-    ExInitializeFastMutex(&KiGenericCallDpcMutex);
-
-    /* Initialize the syscall table */
-    KeServiceDescriptorTable[0].Base = MainSSDT;
-    KeServiceDescriptorTable[0].Count = NULL;
-    KeServiceDescriptorTable[0].Limit = KiServiceLimit;
-    KeServiceDescriptorTable[1].Limit = 0;
-    KeServiceDescriptorTable[0].Number = MainSSPT;
-
-    /* Copy the the current table into the shadow table for win32k */
-    RtlCopyMemory(KeServiceDescriptorTableShadow,
-                  KeServiceDescriptorTable,
-                  sizeof(KeServiceDescriptorTable));
-
-    /* Initialize the Idle Process and the Process Listhead */
-    InitializeListHead(&KiProcessListHead);
-    PageDirectory[0] = 0;
-    PageDirectory[1] = 0;
-    KeInitializeProcess(InitProcess,
-                        0,
-                        MAXULONG_PTR,
-                        PageDirectory,
-                        FALSE);
+    KeInitializeProcess(InitProcess, 0, NULL, PageDirectory, FALSE);
     InitProcess->QuantumReset = MAXCHAR;
 
-    /* Initialize the startup thread */
-    KiInitializeHandBuiltThread(InitThread, InitProcess, IdleStack);
+    KiInitializeStartupThread(Prcb, InitThread, InitProcess, IdleStack, NULL, NULL);
 
-    /* Initialize the Kernel Executive */
     KiAmd64BootMark(BootMarkExecutiveEntry);
     ExpInitializeExecutive(0, LoaderBlock);
     KiAmd64BootMark(BootMarkExecutiveDone);
 
-    /* Calculate the time reciprocal */
-    KiTimeIncrementReciprocal =
-        KiComputeReciprocal(KeMaximumIncrement,
-                            &KiTimeIncrementShiftCount);
+    KiTimeIncrementReciprocal = KiComputeReciprocal(KeMaximumIncrement, &KiTimeIncrementShiftCount);
 
-    /* Update DPC Values in case they got updated by the executive */
+    /* The executive may have changed the DPC tuning while it initialized */
     Prcb->MaximumDpcQueueDepth = KiMaximumDpcQueueDepth;
     Prcb->MinimumDpcRate = KiMinimumDpcRate;
     Prcb->AdjustDpcThreshold = KiAdjustDpcThreshold;
 
-    /* Allocate the DPC Stack */
     DpcStack = MmCreateKernelStack(FALSE, 0);
     if (!DpcStack) KeBugCheckEx(NO_PAGES_AVAILABLE, 1, 0, 0, 0);
     Prcb->DpcStack = DpcStack;

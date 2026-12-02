@@ -53,6 +53,42 @@ PspCaptureAttributeValue(
 
 static
 NTSTATUS
+PspCaptureHandleList(
+    _In_reads_(HandleCount) const HANDLE *HandleList,
+    _In_ SIZE_T HandleCount,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Outptr_ PHANDLE *Captured)
+{
+    PHANDLE Copy;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+
+    *Captured = NULL;
+    Copy = ExAllocatePoolWithTag(PagedPool,
+                                 max(HandleCount, 1) * sizeof(HANDLE),
+                                 TAG_PS_HANDLE_LIST);
+    if (Copy == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+
+    if (HandleCount != 0)
+    {
+        Status = PspCaptureAttributeValue((PVOID)HandleList,
+                                          HandleCount * sizeof(HANDLE),
+                                          PreviousMode,
+                                          Copy);
+        if (!NT_SUCCESS(Status))
+        {
+            ExFreePoolWithTag(Copy, TAG_PS_HANDLE_LIST);
+            return Status;
+        }
+    }
+
+    *Captured = Copy;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
 PspCaptureBnoIsolation(
     _In_ PPS_ATTRIBUTE Attribute,
     _In_ KPROCESSOR_MODE PreviousMode,
@@ -445,28 +481,25 @@ PspApplyThreadAttributes(
 
     if (Attributes->HasGroupAffinity)
     {
-        if (Attributes->GroupAffinity.Group != 0) return STATUS_INVALID_PARAMETER;
+        if (Attributes->GroupAffinity.Group >= KeQueryActiveGroupCount()) return STATUS_INVALID_PARAMETER;
 
-        if (Attributes->GroupAffinity.Mask == 0 ||
+        if ((Attributes->GroupAffinity.Mask & KeQueryGroupAffinity(Attributes->GroupAffinity.Group)) == 0 ||
             (Attributes->GroupAffinity.Mask &
-             ~THREAD_TO_PROCESS(Thread)->Pcb.Affinity) != 0)
+             ~KeQueryGroupAffinityProcess(&THREAD_TO_PROCESS(Thread)->Pcb, Attributes->GroupAffinity.Group)) != 0)
         {
             return STATUS_INVALID_PARAMETER;
         }
 
-        KeSetAffinityThread(&Thread->Tcb, Attributes->GroupAffinity.Mask);
+        KeSetGroupAffinityThread(&Thread->Tcb, Attributes->GroupAffinity.Group, Attributes->GroupAffinity.Mask);
     }
 
     if (Attributes->HasIdealProcessor)
     {
-        if (Attributes->IdealProcessor.Group != 0 ||
-            Attributes->IdealProcessor.Number >= (UCHAR)KeNumberProcessors)
-        {
-            return STATUS_INVALID_PARAMETER;
-        }
+        PROCESSOR_NUMBER Previous;
+        NTSTATUS Status;
 
-        KeSetIdealProcessorThread((PKTHREAD)&Thread->Tcb,
-                                  Attributes->IdealProcessor.Number);
+        Status = KeSetIdealProcessorThreadEx(&Thread->Tcb, &Attributes->IdealProcessor, &Previous);
+        if (!NT_SUCCESS(Status)) return Status;
     }
 
     if (Attributes->HasPreferredNode)
@@ -505,8 +538,9 @@ PspMoveToTokenSession(
     ObDereferenceObject(Token);
     if (!NT_SUCCESS(Status) || SessionId == MmGetSessionId(Process)) return Status;
 
-    Status = MmSetProcessSession(Process, SessionId);
+    Status = MmMoveProcessToSession(Process, SessionId);
     if (!NT_SUCCESS(Status)) return Status;
+    ASSERT(MmGetSessionId(Process) == SessionId);
 
     KeStackAttachProcess(&Process->Pcb, &ApcState);
     _SEH2_TRY
@@ -709,6 +743,7 @@ PspApplyCreateAttributes(
     }
 
     if (Attributes->JobCount == 0) return STATUS_SUCCESS;
+    ASSERT(Attributes->JobCount <= RTL_NUMBER_OF(Jobs));
 
     /*
      * The jobs are read out of the caller's memory once, because a caller
@@ -1426,6 +1461,7 @@ NtCreateUserProcess(
     HANDLE SectionHandle = NULL;
     PVOID Section = NULL;
     PVOID RemoteParameters = NULL;
+    PHANDLE CapturedHandleList = NULL;
     ULONG RemoteParameters32 = 0;
     PEPROCESS Process = NULL;
     SECTION_IMAGE_INFORMATION ImageInformation;
@@ -1511,6 +1547,20 @@ NtCreateUserProcess(
         return Status;
     }
 
+    if (Attributes.HandleList != NULL)
+    {
+        Status = PspCaptureHandleList(Attributes.HandleList,
+                                      Attributes.HandleCount,
+                                      PreviousMode,
+                                      &CapturedHandleList);
+        if (!NT_SUCCESS(Status))
+        {
+            ObDereferenceObject(Section);
+            ZwClose(FileHandle);
+            return Status;
+        }
+    }
+
     Status = PspCreateImageProcess(&NewProcess,
                                    ProcessDesiredAccess,
                                    ProcessObjectAttributes,
@@ -1520,8 +1570,11 @@ NtCreateUserProcess(
                                    ProcessFlags,
                                    Section,
                                    Attributes.DebugPort,
-                                   Attributes.HandleList,
-                                   Attributes.HandleCount);
+                                   CapturedHandleList,
+                                   Attributes.HandleCount,
+                                   Attributes.MitigationOptions[0]);
+    if (CapturedHandleList != NULL)
+        ExFreePoolWithTag(CapturedHandleList, TAG_PS_HANDLE_LIST);
     if (!NT_SUCCESS(Status))
     {
         ObDereferenceObject(Section);
@@ -1753,8 +1806,7 @@ NtCreateUserProcess(
     Info.SuccessState.UserProcessParametersNative =
         (ULONGLONG)(ULONG_PTR)RemoteParameters;
     Info.SuccessState.UserProcessParametersWow64 = RemoteParameters32;
-    Info.SuccessState.CurrentParameterFlags =
-        (ProcessParameters != NULL) ? ProcessParameters->Flags : 0;
+    Info.SuccessState.CurrentParameterFlags = 0;
     Info.SuccessState.PebAddressNative =
         (ULONGLONG)(ULONG_PTR)Process->Peb;
     Info.SuccessState.PebAddressWow64 =
@@ -1775,6 +1827,11 @@ NtCreateUserProcess(
     {
         _SEH2_TRY
         {
+            if (ProcessParameters != NULL)
+            {
+                Info.SuccessState.CurrentParameterFlags = ProcessParameters->Flags;
+            }
+
             *CreateInfo = Info;
             *ProcessHandle = NewProcess;
             *ThreadHandle = NewThread;
@@ -1787,6 +1844,11 @@ NtCreateUserProcess(
     }
     else
     {
+        if (ProcessParameters != NULL)
+        {
+            Info.SuccessState.CurrentParameterFlags = ProcessParameters->Flags;
+        }
+
         *CreateInfo = Info;
         *ProcessHandle = NewProcess;
         *ThreadHandle = NewThread;

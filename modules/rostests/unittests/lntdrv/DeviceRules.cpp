@@ -7,6 +7,8 @@
 
 #include <apitest.h>
 
+#include <cfg.h>
+
 #include "devices.hpp"
 
 #include <initializer_list>
@@ -56,6 +58,46 @@ static void CheckVersion(const wchar_t *installed, const wchar_t *offered, Drive
        offered, (int)CompareVersionText(device, offered), (int)expected);
 }
 
+static void CheckOfferedRank()
+{
+    DeviceInfo gpu = Device(L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2\\4&8AC26EC8&0&0041",
+                            { L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2", L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002" },
+                            { L"PCI\\VEN_1002&DEV_15D8&REV_C2", L"PCI\\VEN_1002&DEV_15D8", L"PCI\\CC_0300" });
+    const std::vector<std::wstring> sameId = { L"pci\\ven_1002&dev_15d8&rev_c2" };
+    const std::vector<std::wstring> subsysId = { L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002" };
+
+    gpu.Inf = L"oem1.inf";
+    gpu.Service = L"amdkmdag";
+    gpu.DriverVersion = L"31.0.21923.11000";
+    gpu.MatchingId = L"PCI\\VEN_1002&DEV_15D8&REV_C2";
+    ok(GenericDriver(gpu), "vendor driver on a compatible ID is not ranked as a compatible-ID match\n");
+    ok(CompareVersionText(gpu, L"31.0.12027.9001", sameId) == DriverOrder::Older,
+       "older update on the same ID: order %d\n", (int)CompareVersionText(gpu, L"31.0.12027.9001", sameId));
+    ok(CompareVersionText(gpu, L"31.0.25000.0", sameId) == DriverOrder::Newer,
+       "newer update on the same ID: order %d\n", (int)CompareVersionText(gpu, L"31.0.25000.0", sameId));
+    ok(CompareVersionText(gpu, L"31.0.21923.11000", sameId) == DriverOrder::Same,
+       "same update on the same ID: order %d\n", (int)CompareVersionText(gpu, L"31.0.21923.11000", sameId));
+    ok(CompareVersionText(gpu, L"31.0.12027.9001", subsysId) == DriverOrder::Newer,
+       "older update on a hardware ID: order %d\n", (int)CompareVersionText(gpu, L"31.0.12027.9001", subsysId));
+    ok(CompareVersionText(gpu, L"31.0.12027.9001") == DriverOrder::Newer,
+       "update without IDs on a compatible-ID driver: order %d\n", (int)CompareVersionText(gpu, L"31.0.12027.9001"));
+
+    gpu.Inf = L"basicdisplay.inf";
+    gpu.Service = L"BasicDisplay";
+    gpu.DriverVersion = L"10.0.26100.1";
+    gpu.MatchingId = L"PCI\\CC_0300";
+    ok(CompareVersionText(gpu, L"1.0.0.0", sameId) == DriverOrder::Newer,
+       "vendor update over the class-code driver: order %d\n", (int)CompareVersionText(gpu, L"1.0.0.0", sameId));
+
+    gpu.MatchingId = L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2";
+    gpu.Inf = L"oem1.inf";
+    gpu.Service = L"amdkmdag";
+    gpu.DriverVersion = L"31.0.21923.11000";
+    ok(CompareVersionText(gpu, L"31.0.30000.0", sameId) == DriverOrder::Older,
+       "newer update on a compatible ID over a hardware-ID driver: order %d\n",
+       (int)CompareVersionText(gpu, L"31.0.30000.0", sameId));
+}
+
 static void CheckCatalogSource()
 {
     const wchar_t *nicIds[] = { L"PCI\\VEN_8086&DEV_15F3&SUBSYS_00008086&REV_03", L"PCI\\VEN_8086&DEV_15F3&SUBSYS_00008086" };
@@ -77,6 +119,42 @@ static void CheckCatalogSource()
     ok(CatalogEntryInUse(second, history) == NULL, "device on another INF: catalog entry\n");
     history[0].Result = ERROR_NO_MORE_ITEMS;
     ok(CatalogEntryInUse(first, history) == NULL, "failed install: catalog entry\n");
+}
+
+static void CheckCatalogTarget()
+{
+    DeviceInfo gpu = Device(L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2\\5&975E6B9D&0&00",
+                            { L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2", L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002",
+                              L"PCI\\VEN_1002&DEV_15D8&CC_030000", L"PCI\\VEN_1002&DEV_15D8&CC_0300" },
+                            { L"PCI\\VEN_1002&DEV_15D8&REV_C2", L"PCI\\VEN_1002&DEV_15D8", L"PCI\\VEN_1002&CC_030000",
+                              L"PCI\\VEN_1002&CC_0300", L"PCI\\VEN_1002", L"PCI\\CC_030000", L"PCI\\CC_0300" });
+    DeviceInfo root = Device(L"ROOT\\DISPLAY\\0000", { L"ROOT\\BASICDISPLAY" }, { L"PCI\\CC_0300" });
+
+    ok(WantsCatalogDriver(gpu), "GPU without a driver: not a catalog target\n");
+    gpu.Inf = L"basicdisplay.inf";
+    gpu.Service = L"BasicDisplay";
+    gpu.MatchingId = L"PCI\\CC_0300";
+    ok(!NeedsDriver(gpu), "GPU on the class-code driver: needs a driver\n");
+    ok(GenericDriver(gpu), "GPU on the class-code driver: not generic\n");
+    ok(WantsCatalogDriver(gpu), "GPU on the class-code driver: not a catalog target\n");
+    gpu.Inf = L"oem7.inf";
+    gpu.Service = L"amdkmdag";
+    gpu.MatchingId = L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2";
+    ok(!WantsCatalogDriver(gpu), "GPU on its vendor driver: catalog target\n");
+    gpu.MatchingId = L"PCI\\VEN_1002&DEV_15D8";
+    ok(WantsCatalogDriver(gpu), "GPU on a compatible-ID vendor driver: not a catalog target\n");
+    root.Inf = L"basicdisplay.inf";
+    root.Service = L"BasicDisplay";
+    root.MatchingId = L"PCI\\CC_0300";
+    ok(!WantsCatalogDriver(root), "root-enumerated device on a generic driver: catalog target\n");
+    gpu.Inf = L"basicdisplay.inf";
+    gpu.Service = L"BasicDisplay";
+    gpu.MatchingId = L"PCI\\CC_0300";
+    CheckQueries(gpu,
+                 { L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2", L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002",
+                   L"PCI\\VEN_1002&DEV_15D8&CC_030000", L"PCI\\VEN_1002&DEV_15D8&CC_0300",
+                   L"PCI\\VEN_1002&DEV_15D8&REV_C2", L"PCI\\VEN_1002&DEV_15D8" },
+                 false);
 }
 
 static void CheckInfClass(const char *klass, const char *guid, bool function)
@@ -108,8 +186,47 @@ static void CheckInfClass(const char *klass, const char *guid, bool function)
     DeleteFileW(path);
 }
 
+static void CheckNullDriver(const wchar_t *inf, const wchar_t *service, bool expected)
+{
+    DeviceInfo device = Device(L"PCI\\VEN_1022&DEV_14EC&SUBSYS_14EC1022&REV_00\\4&6FF89C89&0&0042",
+                               { L"PCI\\VEN_1022&DEV_14EC&SUBSYS_14EC1022&REV_00" }, {});
+
+    device.Inf = inf;
+    device.Service = service;
+    ok(NullDriver(device) == expected, "inf '%ls', service '%ls': null driver %d, expected %d\n", inf, service,
+       NullDriver(device), expected);
+}
+
+static void CheckInstallAllSelection()
+{
+    DeviceInfo generic = Device(L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2\\5&975E6B9D&0&00",
+                                { L"PCI\\VEN_1002&DEV_15D8&SUBSYS_01231002&REV_C2" },
+                                { L"PCI\\VEN_1002&DEV_15D8&REV_C2", L"PCI\\CC_0300" });
+    std::vector<std::vector<DeviceInfo>> groups;
+
+    generic.Inf = L"basicdisplay.inf";
+    generic.Service = L"BasicDisplay";
+    generic.MatchingId = L"PCI\\CC_0300";
+    ok(GenericDriver(generic), "the test device is not on a generic driver\n");
+
+    groups = MissingInstallAllGroups({ generic });
+    ok(groups.empty(), "a working device on a generic driver is selected for /installall\n");
+
+    groups = MissingGroups({ generic }, true, true);
+    ok(groups.size() == 1 && groups[0].size() == 1,
+       "the interactive generic selection dropped the device\n");
+
+    generic.Problem = CM_PROB_FAILED_INSTALL;
+    groups = MissingInstallAllGroups({ generic });
+    ok(groups.size() == 1 && groups[0].size() == 1,
+       "a device that needs a driver is not selected for /installall\n");
+}
+
 START_TEST(DeviceRules)
 {
+    CheckNullDriver(L"oem27.inf", L"", true);
+    CheckNullDriver(L"oem27.inf", L"amdgpio2", false);
+    CheckNullDriver(L"", L"", false);
     CheckInfClass("System", "{4d36e97d-e325-11ce-bfc1-08002be10318}", true);
     CheckInfClass("Extension", "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}", false);
     CheckInfClass("SoftwareComponent", "{5c4c3332-344d-483c-8739-259e934c9cc8}", false);
@@ -150,6 +267,21 @@ START_TEST(DeviceRules)
                        L"PCI\\VEN_1AF4&DEV_1000&CC_020000", L"PCI\\VEN_1AF4&DEV_1000&CC_0200" },
                      false);
     }
+    {
+        DeviceInfo debugger = Device(L"PCI\\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00\\3&A5C7842&0&08",
+                                     { L"PCI\\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00", L"PCI\\VEN_8086&DEV_10D3&SUBSYS_00008086",
+                                       L"PCI\\VEN_8086&DEV_10D3&CC_020000", L"PCI\\VEN_8086&DEV_10D3&CC_0200" },
+                                     { L"PCI\\VEN_8086&DEV_10D3&REV_00", L"PCI\\VEN_8086&DEV_10D3", L"PCI\\VEN_8086&CC_020000",
+                                       L"PCI\\VEN_8086&CC_0200", L"PCI\\VEN_8086", L"PCI\\CC_020000", L"PCI\\CC_0200" });
+
+        debugger.Problem = CM_PROB_USED_BY_DEBUGGER;
+        CheckQueries(debugger,
+                     { L"PCI\\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00", L"PCI\\VEN_8086&DEV_10D3&SUBSYS_00008086",
+                       L"PCI\\VEN_8086&DEV_10D3&CC_020000", L"PCI\\VEN_8086&DEV_10D3&CC_0200",
+                       L"PCI\\VEN_8086&DEV_10D3&REV_00", L"PCI\\VEN_8086&DEV_10D3", L"PCI\\VEN_8086&CC_020000",
+                       L"PCI\\VEN_8086&CC_0200" },
+                     false);
+    }
 
     CheckVersion(L"10.1.13.2", L"10.1.13.3", DriverOrder::Newer);
     CheckVersion(L"10.1.13.2", L"10.1.13.2", DriverOrder::Same);
@@ -157,5 +289,8 @@ START_TEST(DeviceRules)
     CheckVersion(L"31.0.101.2140", L"32.0.101.2140", DriverOrder::Newer);
     CheckVersion(L"65535.0.0.0", L"1.0.0.0", DriverOrder::Older);
     CheckVersion(L"1.65535.0.0", L"2.0.0.0", DriverOrder::Newer);
+    CheckOfferedRank();
     CheckCatalogSource();
+    CheckCatalogTarget();
+    CheckInstallAllSelection();
 }

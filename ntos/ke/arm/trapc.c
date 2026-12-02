@@ -1,604 +1,325 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         BSD - See COPYING.ARM in the top level directory
- * FILE:            ntoskrnl/ke/arm/trapc.c
- * PURPOSE:         Implements the various trap handlers for ARM exceptions
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     ARMv7 trap dispatch: aborts, undefined instructions and debug services
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
-/* INCLUDES *******************************************************************/
-
 #include <ntoskrnl.h>
+#include "kiarm.h"
 #define NDEBUG
 #include <debug.h>
 
-/* FUNCTIONS ******************************************************************/
+/* Long-descriptor fault status (ARM ARM B3.13.6, TTBCR.EAE = 1). */
+#define FSR_STATUS_MASK      0x3F
+#define FSR_WNR              0x800
+#define FSR_TRANSLATION(s)   (((s) & 0x3C) == 0x04)
+#define FSR_ACCESS_FLAG(s)   (((s) & 0x3C) == 0x08)
+#define FSR_PERMISSION(s)    (((s) & 0x3C) == 0x0C)
+#define FSR_ALIGNMENT        0x21
+#define FSR_DEBUG            0x22
 
-#if 0
-DECLSPEC_NORETURN
+/* Thumb UDF #imm8 encodings Windows on ARM uses for its traps. */
+#define THUMB_UDF_MASK       0xFF00
+#define THUMB_UDF            0xDE00
+#define UDF_FASTFAIL         0xFB
+#define UDF_ASSERT           0xFC
+#define UDF_DEBUG_SERVICE    0xFD
+#define UDF_BREAKPOINT       0xFE
+
+static
 VOID
-KiIdleLoop(VOID)
+KiArmRaiseException(
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ NTSTATUS Code,
+    _In_ ULONG Parameters,
+    _In_ ULONG_PTR Parameter0,
+    _In_ ULONG_PTR Parameter1,
+    _In_ ULONG_PTR Parameter2)
 {
-    PKPCR Pcr = (PKPCR)KeGetPcr();
-    PKPRCB Prcb = Pcr->Prcb;
-    PKTHREAD OldThread, NewThread;
+    EXCEPTION_RECORD Record;
+    KPROCESSOR_MODE Mode = KiIsUserModeTrap(TrapFrame) ? UserMode : KernelMode;
 
-    //
-    // Loop forever... that's why this is an idle loop
-    //
-    DPRINT1("[IDLE LOOP]\n");
-    while (TRUE);
-
-    while (TRUE)
-    {
-        //
-        // Cycle interrupts
-        //
-        _disable();
-        _enable();
-
-        //
-        // Check if there's DPC work to do
-        //
-        if ((Prcb->DpcData[0].DpcQueueDepth) ||
-            (Prcb->TimerRequest) ||
-            (Prcb->DeferredReadyListHead.Next))
-        {
-            //
-            // Clear the pending interrupt
-            //
-            HalClearSoftwareInterrupt(DISPATCH_LEVEL);
-
-            //
-            // Retire DPCs
-            //
-            KiRetireDpcList(Prcb);
-        }
-
-        //
-        // Check if there's a thread to schedule
-        //
-        if (Prcb->NextThread)
-        {
-            //
-            // Out with the old, in with the new...
-            //
-            OldThread = Prcb->CurrentThread;
-            NewThread = Prcb->NextThread;
-            Prcb->CurrentThread = NewThread;
-            Prcb->NextThread = NULL;
-
-            //
-            // Update thread state
-            //
-            NewThread->State = Running;
-
-            //
-            // Swap to the new thread
-            // On ARM we call KiSwapContext instead of KiSwapContextInternal,
-            // because we're calling this from C code and not assembly.
-            // This is similar to how it gets called for unwaiting, on x86
-            //
-            KiSwapContext(OldThread, NewThread);
-        }
-        else
-        {
-            //
-            // Go into WFI (sleep more)
-            //
-            KeArmWaitForInterrupt();
-        }
-    }
-}
-#endif
-
-VOID
-NTAPI
-KiSwapProcess(IN PKPROCESS NewProcess,
-              IN PKPROCESS OldProcess)
-{
-    ARM_TTB_REGISTER TtbRegister;
-    DPRINT1("Swapping from: %p (%16s) to %p (%16s)\n",
-            OldProcess, ((PEPROCESS)OldProcess)->ImageFileName,
-            NewProcess, ((PEPROCESS)NewProcess)->ImageFileName);
-
-    //
-    // Update the page directory base
-    //
-    TtbRegister.AsUlong = NewProcess->DirectoryTableBase[0];
-    ASSERT(TtbRegister.Reserved == 0);
-    KeArmTranslationTableRegisterSet(TtbRegister);
-
-    //
-    // FIXME: Flush the TLB
-    //
-
-
-    DPRINT1("Survived!\n");
-    while (TRUE);
+    RtlZeroMemory(&Record, sizeof(Record));
+    Record.ExceptionCode = Code;
+    Record.ExceptionAddress = (PVOID)(ULONG_PTR)TrapFrame->Pc;
+    Record.NumberParameters = Parameters;
+    Record.ExceptionInformation[0] = Parameter0;
+    Record.ExceptionInformation[1] = Parameter1;
+    Record.ExceptionInformation[2] = Parameter2;
+    KiDispatchException(&Record, &KI_ARM_TRAP_RECORD(TrapFrame)->ExceptionFrame, TrapFrame, Mode, TRUE);
 }
 
-#if 0
-BOOLEAN
-KiSwapContextInternal(IN PKTHREAD OldThread,
-                      IN PKTHREAD NewThread)
-{
-    PKIPCR Pcr = (PKIPCR)KeGetPcr();
-    PKPRCB Prcb = Pcr->Prcb;
-    PKPROCESS OldProcess, NewProcess;
-
-    DPRINT1("SWAP\n");
-    while (TRUE);
-
-    //
-    // Increase context switch count
-    //
-    Pcr->ContextSwitches++;
-
-    //
-    // Check if WMI tracing is enabled
-    //
-    if (Pcr->PerfGlobalGroupMask)
-    {
-        //
-        // We don't support this yet on x86 either
-        //
-        DPRINT1("WMI Tracing not supported\n");
-        ASSERT(FALSE);
-    }
-
-    //
-    // Check if the processes are also different
-    //
-    OldProcess = OldThread->ApcState.Process;
-    NewProcess = NewThread->ApcState.Process;
-    if (OldProcess != NewProcess)
-    {
-        //
-        // Check if address space switch is needed
-        //
-        if (OldProcess->DirectoryTableBase[0] !=
-            NewProcess->DirectoryTableBase[0])
-        {
-            //
-            // FIXME-USER: Support address space switch
-            //
-            DPRINT1("Address space switch not implemented\n");
-            ASSERT(FALSE);
-        }
-    }
-
-    //
-    // Increase thread context switches
-    //
-    NewThread->ContextSwitches++;
-#if 0 // I don't buy this
-    //
-    // Set us as the current thread
-    // NOTE: On RISC Platforms, there is both a KPCR CurrentThread, and a
-    // KPRCB CurrentThread.
-    // The latter is set just like on x86-based builds, the former is only set
-    // when actually doing the context switch (here).
-    // Recall that the reason for the latter is due to the fact that the KPCR
-    // is shared with user-mode (read-only), so that information is exposed
-    // there as well.
-    //
-    Pcr->CurrentThread = NewThread;
-#endif
-    //
-    // DPCs shouldn't be active
-    //
-    if (Prcb->DpcRoutineActive)
-    {
-        //
-        // Crash the machine
-        //
-        KeBugCheckEx(ATTEMPTED_SWITCH_FROM_DPC,
-                     (ULONG_PTR)OldThread,
-                     (ULONG_PTR)NewThread,
-                     (ULONG_PTR)OldThread->InitialStack,
-                     0);
-    }
-
-    //
-    // Kernel APCs may be pending
-    //
-    if (NewThread->ApcState.KernelApcPending)
-    {
-        //
-        // Are APCs enabled?
-        //
-        if (NewThread->SpecialApcDisable == 0)
-        {
-            //
-            // Request APC delivery
-            //
-            HalRequestSoftwareInterrupt(APC_LEVEL);
-            return TRUE;
-        }
-    }
-
-    //
-    // Return
-    //
-    return FALSE;
-}
-#endif
-
+static
 VOID
-KiApcInterrupt(VOID)
+KiArmHandleAbort(
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG Address,
+    _In_ ULONG Status,
+    _In_ BOOLEAN Instruction)
 {
-    KPROCESSOR_MODE PreviousMode;
-    KEXCEPTION_FRAME ExceptionFrame;
-    PKTRAP_FRAME TrapFrame = KeGetCurrentThread()->TrapFrame;
+    KPROCESSOR_MODE Mode = KiIsUserModeTrap(TrapFrame) ? UserMode : KernelMode;
+    ULONG Fsr = Status & FSR_STATUS_MASK;
+    BOOLEAN Write = !Instruction && (Status & FSR_WNR);
+    KIRQL Irql = KeGetCurrentIrql();
+    ULONG FaultCode;
+    NTSTATUS Result;
 
-    DPRINT1("[APC TRAP]\n");
-    while (TRUE);
+    TrapFrame->FaultStatus = Status;
+    TrapFrame->FaultAddress = Address;
 
-    //
-    // Isolate previous mode
-    //
-    PreviousMode = KiGetPreviousMode(TrapFrame);
-
-    //
-    // FIXME-USER: Handle APC interrupt while in user-mode
-    //
-    if (PreviousMode == UserMode) ASSERT(FALSE);
-
-    //
-    // Disable interrupts
-    //
-    _disable();
-
-    //
-    // Clear APC interrupt
-    //
-    HalClearSoftwareInterrupt(APC_LEVEL);
-
-    //
-    // Re-enable interrupts
-    //
-    _enable();
-
-    //
-    // Deliver APCs
-    //
-    KiDeliverApc(PreviousMode, &ExceptionFrame, TrapFrame);
-}
-
-#if 0
-VOID
-KiDispatchInterrupt(VOID)
-{
-    PKIPCR Pcr;
-    PKPRCB Prcb;
-    PKTHREAD NewThread, OldThread;
-
-    DPRINT1("[DPC TRAP]\n");
-    while (TRUE);
-
-    //
-    // Get the PCR and disable interrupts
-    //
-    Pcr = (PKIPCR)KeGetPcr();
-    Prcb = Pcr->Prcb;
-    _disable();
-
-    //
-    //Check if we have to deliver DPCs, timers, or deferred threads
-    //
-    if ((Prcb->DpcData[0].DpcQueueDepth) ||
-        (Prcb->TimerRequest) ||
-        (Prcb->DeferredReadyListHead.Next))
+    if (Fsr == FSR_ALIGNMENT)
     {
-        //
-        // Retire DPCs
-        //
-        KiRetireDpcList(Prcb);
-    }
+        if (!Instruction)
+        {
+            if (!(TrapFrame->Cpsr & CPSR_IRQ_DISABLE))
+                _enable();
 
-    //
-    // Re-enable interrupts
-    //
-    _enable();
-
-    //
-    // Check for quantum end
-    //
-    if (Prcb->QuantumEnd)
-    {
-        //
-        // Handle quantum end
-        //
-        Prcb->QuantumEnd = FALSE;
-        KiQuantumEnd();
+            Result = KiArmEmulateUnalignedAccess(TrapFrame, &Address, &Write);
+            if (NT_SUCCESS(Result))
+                return;
+            if ((Result != STATUS_NOT_SUPPORTED) && (Result != STATUS_DATATYPE_MISALIGNMENT))
+            {
+                KiArmRaiseException(TrapFrame, Result, 2, Write ? 1 : 0, Address, 0);
+                return;
+            }
+        }
+        KiArmRaiseException(TrapFrame, STATUS_DATATYPE_MISALIGNMENT, 0, 0, 0, 0);
         return;
     }
 
-    //
-    // Check if we have a thread to swap to
-    //
-    if (Prcb->NextThread)
+    if (!FSR_TRANSLATION(Fsr) && !FSR_ACCESS_FLAG(Fsr) && !FSR_PERMISSION(Fsr))
     {
-        //
-        // Next is now current
-        //
-        OldThread = Prcb->CurrentThread;
-        NewThread = Prcb->NextThread;
-        Prcb->CurrentThread = NewThread;
-        Prcb->NextThread = NULL;
-
-        //
-        // Update thread states
-        //
-        NewThread->State = Running;
-        OldThread->WaitReason = WrDispatchInt;
-
-        //
-        // Make the old thread ready
-        //
-        KxQueueReadyThread(OldThread, Prcb);
-
-        //
-        // Swap to the new thread
-        // On ARM we call KiSwapContext instead of KiSwapContextInternal,
-        // because we're calling this from C code and not assembly.
-        // This is similar to how it gets called for unwaiting, on x86
-        //
-        KiSwapContext(OldThread, NewThread);
+        KeBugCheckEx(KERNEL_DATA_INPAGE_ERROR, Status, Address, TrapFrame->Pc, Instruction);
     }
-}
-#endif
 
-VOID
-KiInterruptHandler(IN PKTRAP_FRAME TrapFrame,
-                   IN ULONG Reserved)
-{
-    KIRQL OldIrql, Irql;
-    ULONG InterruptCause;//, InterruptMask;
-    PKIPCR Pcr;
-    PKTRAP_FRAME OldTrapFrame;
-    ASSERT(TrapFrame->Reserved == 0xBADB0D00);
+    FaultCode = (FSR_TRANSLATION(Fsr) ? 0 : MI_ARM_FAULT_PRESENT) |
+                (Write ? MI_ARM_FAULT_WRITE : 0) |
+                (Instruction ? MI_ARM_FAULT_EXECUTE : 0);
 
-    //
-    // Increment interrupt count
-    //
-    Pcr = (PKIPCR)KeGetPcr();
-    Pcr->Prcb.InterruptCount++;
+    if (!(TrapFrame->Cpsr & CPSR_IRQ_DISABLE))
+        _enable();
 
-    //
-    // Get the old IRQL
-    //
-    OldIrql = KeGetCurrentIrql();
-    TrapFrame->PreviousIrql = OldIrql;
-
-    //
-    // Get the interrupt source
-    //
-    InterruptCause = HalGetInterruptSource();
-    //DPRINT1("[INT] (%x) @ %p %p\n", InterruptCause, TrapFrame->SvcLr, TrapFrame->Pc);
-
-    //
-    // Get the new IRQL and Interrupt Mask
-    //
-    /// FIXME: use a global table in ntoskrnl instead of HAL?
-    //Irql = Pcr->IrqlMask[InterruptCause];
-    //InterruptMask = Pcr->IrqlTable[Irql];
-    Irql = 0;
-    __debugbreak();
-
-    //
-    // Raise to the new IRQL
-    //
-    KfRaiseIrql(Irql);
-
-    //
-    // The clock ISR wants the trap frame as a parameter
-    //
-    OldTrapFrame = KeGetCurrentThread()->TrapFrame;
-    KeGetCurrentThread()->TrapFrame = TrapFrame;
-
-    //
-    // Check if this interrupt is at DISPATCH or higher
-    //
-    if (Irql > DISPATCH_LEVEL)
+    Result = MmAccessFault(FaultCode, (PVOID)(ULONG_PTR)Address, Mode, TrapFrame);
+    if (NT_SUCCESS(Result))
     {
-        //
-        // FIXME-TODO: Switch to interrupt stack
-        //
-        //DPRINT1("[ISR]\n");
+        KeInvalidateTlbEntry((PVOID)(ULONG_PTR)Address);
+        return;
+    }
+
+    if (Irql > APC_LEVEL)
+        KeBugCheckEx(IRQL_NOT_LESS_OR_EQUAL, Address, Irql, Write, TrapFrame->Pc);
+
+    if ((Result == STATUS_ACCESS_VIOLATION) || (Result == STATUS_GUARD_PAGE_VIOLATION) ||
+        (Result == STATUS_STACK_OVERFLOW))
+    {
+        KiArmRaiseException(TrapFrame, Result, 2, Write ? 1 : (Instruction ? 8 : 0), Address, 0);
     }
     else
     {
-        //
-        // We know this is APC or DPC.
-        //
-        //DPRINT1("[DPC/APC]\n");
-        HalClearSoftwareInterrupt(Irql);
+        KiArmRaiseException(TrapFrame, STATUS_IN_PAGE_ERROR, 3, Write ? 1 : 0, Address, (ULONG_PTR)Result);
     }
-
-    //
-    // Call the registered interrupt routine
-    //
-    /// FIXME: this should probably go into a table in ntoskrnl
-    //Pcr->InterruptRoutine[Irql]();
-    __debugbreak();
-    ASSERT(KeGetCurrentThread()->TrapFrame == TrapFrame);
-    KeGetCurrentThread()->TrapFrame = OldTrapFrame;
-//    DPRINT1("[ISR RETURN]\n");
-
-    //
-    // Restore IRQL and interrupts
-    //
-    KeLowerIrql(OldIrql);
-    _enable();
 }
 
-NTSTATUS
-KiPrefetchAbortHandler(IN PKTRAP_FRAME TrapFrame)
+static
+BOOLEAN
+KiArmReadInstruction(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _Out_ PUSHORT Instruction)
 {
-    PVOID Address = (PVOID)KeArmFaultAddressRegisterGet();
-    ASSERT(TrapFrame->Reserved == 0xBADB0D00);
-    ULONG Instruction = *(PULONG)TrapFrame->Pc;
-    ULONG DebugType, Parameter0;
-    EXCEPTION_RECORD ExceptionRecord;
+    BOOLEAN Read = TRUE;
 
-    DPRINT1("[PREFETCH ABORT] (%x) @ %p/%p/%p\n",
-            KeArmInstructionFaultStatusRegisterGet(), Address, TrapFrame->Lr, TrapFrame->Pc);
-    while (TRUE);
-
-    //
-    // What we *SHOULD* do is look at the instruction fault status register
-    // and see if it's equal to 2 (debug trap). Unfortunately QEMU doesn't seem
-    // to emulate this behaviour properly, so we use a workaround.
-    //
-    //if (KeArmInstructionFaultStatusRegisterGet() == 2)
-    if (Instruction & 0xE1200070) // BKPT
+    _SEH2_TRY
     {
-        //
-        // Okay, we know this is a breakpoint, extract the index
-        //
-        DebugType = Instruction & 0xF;
-        if (DebugType == BREAKPOINT_PRINT)
-        {
-            //
-            // Debug Service
-            //
-            Parameter0 = TrapFrame->R0;
-            TrapFrame->Pc += sizeof(ULONG);
-        }
-        else
-        {
-            //
-            // Standard INT3 (emulate x86 behavior)
-            //
-            Parameter0 = STATUS_SUCCESS;
-        }
-
-        //
-        // Build the exception record
-        //
-        ExceptionRecord.ExceptionCode = STATUS_BREAKPOINT;
-        ExceptionRecord.ExceptionFlags = 0;
-        ExceptionRecord.ExceptionRecord = NULL;
-        ExceptionRecord.ExceptionAddress = (PVOID)TrapFrame->Pc;
-        ExceptionRecord.NumberParameters = 3;
-
-        //
-        // Build the parameters
-        //
-        ExceptionRecord.ExceptionInformation[0] = Parameter0;
-        ExceptionRecord.ExceptionInformation[1] = TrapFrame->R1;
-        ExceptionRecord.ExceptionInformation[2] = TrapFrame->R2;
-
-        //
-        // Dispatch the exception
-        //
-        KiDispatchException(&ExceptionRecord,
-                            NULL,
-                            TrapFrame,
-                            KiGetPreviousMode(TrapFrame),
-                            TRUE);
-
-        //
-        // We're done
-        //
-        return STATUS_SUCCESS;
+        if (KiIsUserModeTrap(TrapFrame))
+            ProbeForRead((PVOID)(ULONG_PTR)TrapFrame->Pc, sizeof(USHORT), sizeof(USHORT));
+        *Instruction = *(volatile USHORT *)(ULONG_PTR)TrapFrame->Pc;
     }
-
-    //
-    // Unhandled
-    //
-    UNIMPLEMENTED;
-    ASSERT(FALSE);
-    return STATUS_SUCCESS;
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Read = FALSE;
+    }
+    _SEH2_END;
+    return Read;
 }
 
-NTSTATUS
-KiDataAbortHandler(IN PKTRAP_FRAME TrapFrame)
-{
-    NTSTATUS Status;
-    PVOID Address = (PVOID)KeArmFaultAddressRegisterGet();
-    ASSERT(TrapFrame->Reserved == 0xBADB0D00);
-
-    DPRINT1("[ABORT] (%x) @ %p/%p/%p\n",
-            KeArmFaultStatusRegisterGet(), Address, TrapFrame->Lr, TrapFrame->Pc);
-    while (TRUE);
-
-    //
-    // Check if this is a page fault
-    //
-    if (KeArmFaultStatusRegisterGet() == 21 || KeArmFaultStatusRegisterGet() == 23)
-    {
-        Status = MmAccessFault(KeArmFaultStatusRegisterGet(),
-                               Address,
-                               KiGetPreviousMode(TrapFrame),
-                               TrapFrame);
-        if (NT_SUCCESS(Status)) return Status;
-    }
-
-    //
-    // Unhandled
-    //
-    UNIMPLEMENTED;
-    ASSERT(FALSE);
-    return STATUS_SUCCESS;
-}
-
+static
 VOID
-KiSoftwareInterruptHandler(IN PKTRAP_FRAME TrapFrame)
+KiArmHandleUndefined(
+    _Inout_ PKTRAP_FRAME TrapFrame)
 {
-    PKTHREAD Thread;
-    KPROCESSOR_MODE PreviousMode;
-    ULONG Instruction;
-    ASSERT(TrapFrame->Reserved == 0xBADB0D00);
+    USHORT Instruction;
 
-    DPRINT1("[SWI] @ %p/%p\n", TrapFrame->Lr, TrapFrame->Pc);
-    while (TRUE);
+    /* LR is the address after the instruction: back up to report it. */
+    TrapFrame->Pc -= (TrapFrame->Cpsr & CPSR_THUMB) ? 2 : 4;
 
-    //
-    // Get the current thread
-    //
-    Thread = KeGetCurrentThread();
+    if (!(TrapFrame->Cpsr & CPSR_IRQ_DISABLE))
+        _enable();
 
-    //
-    // Isolate previous mode
-    //
-    PreviousMode = KiGetPreviousMode(TrapFrame);
+    if (!(TrapFrame->Cpsr & CPSR_THUMB) || !KiArmReadInstruction(TrapFrame, &Instruction) ||
+        ((Instruction & THUMB_UDF_MASK) != THUMB_UDF))
+    {
+        KiArmRaiseException(TrapFrame, STATUS_ILLEGAL_INSTRUCTION, 0, 0, 0, 0);
+        return;
+    }
 
-    //
-    // Save old previous mode
-    //
-    TrapFrame->PreviousMode = PreviousMode;
-    TrapFrame->TrapFrame = (ULONG_PTR)Thread->TrapFrame;
+    switch (Instruction & 0xFF)
+    {
+        case UDF_BREAKPOINT:
+            KiArmRaiseException(TrapFrame, STATUS_BREAKPOINT, 1, BREAKPOINT_BREAK, 0, 0);
+            break;
 
-    //
-    // Save previous mode and trap frame
-    //
-    Thread->TrapFrame = TrapFrame;
-    Thread->PreviousMode = PreviousMode;
+        case UDF_DEBUG_SERVICE:
+            KiArmRaiseException(TrapFrame, STATUS_BREAKPOINT, 3, TrapFrame->R0, TrapFrame->R1, TrapFrame->R2);
+            break;
 
-    //
-    // Read the opcode
-    //
-    Instruction = *(PULONG)(TrapFrame->Pc - sizeof(ULONG));
+        case UDF_ASSERT:
+            KiArmRaiseException(TrapFrame, STATUS_ASSERTION_FAILURE, 0, 0, 0, 0);
+            break;
 
-    //
-    // Call the service call dispatcher
-    //
-    KiSystemService(Thread, TrapFrame, Instruction);
+        case UDF_FASTFAIL:
+            if (KiIsUserModeTrap(TrapFrame))
+                KiArmRaiseException(TrapFrame, STATUS_STACK_BUFFER_OVERRUN, 1, TrapFrame->R0, 0, 0);
+            else
+                KeBugCheckEx(KERNEL_SECURITY_CHECK_FAILURE, TrapFrame->R0, (ULONG_PTR)TrapFrame, 0, 0);
+            break;
+
+        default:
+            KiArmRaiseException(TrapFrame, STATUS_ILLEGAL_INSTRUCTION, 0, 0, 0, 0);
+            break;
+    }
 }
 
-NTSTATUS
-KiUndefinedExceptionHandler(IN PKTRAP_FRAME TrapFrame)
+/*
+ * Common C entry of every exception vector. Runs on the SVC stack with
+ * interrupts masked; the record below the trap frame holds the rest of the
+ * interrupted state and is restored by the caller on return.
+ */
+VOID
+NTAPI
+KiArmTrapDispatch(
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG Vector)
 {
-    ASSERT(TrapFrame->Reserved == 0xBADB0D00);
+    PKTHREAD Thread = KeGetCurrentThread();
+    BOOLEAN User = KiIsUserModeTrap(TrapFrame);
+    PKTRAP_FRAME PreviousTrapFrame = NULL;
+    KPROCESSOR_MODE PreviousMode = KernelMode;
 
-    //
-    // This should never happen
-    //
-    DPRINT1("[UNDEF] @ %p/%p\n", TrapFrame->Lr, TrapFrame->Pc);
-    UNIMPLEMENTED;
-    ASSERT(FALSE);
-    return STATUS_SUCCESS;
+    if (Vector == KI_VECTOR_IRQ)
+    {
+        KiArmInterruptDispatch(TrapFrame);
+    }
+    else
+    {
+        if (Thread)
+        {
+            PreviousMode = Thread->PreviousMode;
+            PreviousTrapFrame = Thread->TrapFrame;
+            TrapFrame->TrapFrame = (ULONG)(ULONG_PTR)PreviousTrapFrame;
+            TrapFrame->PreviousMode = PreviousMode;
+            if (User || (Vector == KI_VECTOR_SVC))
+            {
+                Thread->PreviousMode = User ? UserMode : KernelMode;
+                Thread->TrapFrame = TrapFrame;
+            }
+        }
+
+        switch (Vector)
+        {
+            case KI_VECTOR_SVC:
+                KiArmSystemServiceDispatch(TrapFrame);
+                break;
+
+            case KI_VECTOR_DABORT:
+                KiArmHandleAbort(TrapFrame, KiArmReadCp15(6, 0, 0, 0), KiArmReadCp15(5, 0, 0, 0), FALSE);
+                break;
+
+            case KI_VECTOR_PABORT:
+                KiArmHandleAbort(TrapFrame, KiArmReadCp15(6, 0, 0, 2), KiArmReadCp15(5, 0, 0, 1), TRUE);
+                break;
+
+            case KI_VECTOR_UNDEFINED:
+                KiArmHandleUndefined(TrapFrame);
+                break;
+
+            default:
+                KeBugCheckEx(UNEXPECTED_KERNEL_MODE_TRAP, Vector, (ULONG_PTR)TrapFrame, TrapFrame->Pc, 0);
+        }
+    }
+
+    if (User)
+        KiArmExitToUserMode(TrapFrame);
+
+    _disable();
+    if (Thread && (Vector != KI_VECTOR_IRQ))
+    {
+        Thread->PreviousMode = PreviousMode;
+        if (User || (Vector == KI_VECTOR_SVC))
+            Thread->TrapFrame = PreviousTrapFrame;
+    }
+}
+
+ULONG_PTR
+NTAPI
+KeGetTrapFramePc(
+    _In_ PKTRAP_FRAME TrapFrame)
+{
+    return TrapFrame->Pc;
+}
+
+BOOLEAN
+NTAPI
+KeGetTrapFrameInterruptState(
+    _In_ PKTRAP_FRAME TrapFrame)
+{
+    return (TrapFrame->Cpsr & CPSR_IRQ_DISABLE) == 0;
+}
+
+DECLSPEC_NORETURN
+VOID
+KiExceptionExit(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+
+    ASSERT(ExceptionFrame == &KI_ARM_TRAP_RECORD(TrapFrame)->ExceptionFrame);
+    UNREFERENCED_PARAMETER(ExceptionFrame);
+    if (KiIsUserModeTrap(TrapFrame))
+        KiArmExitToUserMode(TrapFrame);
+    _disable();
+    if (Thread->TrapFrame == TrapFrame)
+    {
+        Thread->PreviousMode = TrapFrame->PreviousMode;
+        Thread->TrapFrame = (PKTRAP_FRAME)(ULONG_PTR)TrapFrame->TrapFrame;
+    }
+    KiArmRestoreTrapFrame(TrapFrame);
+}
+
+DECLSPEC_NORETURN
+VOID
+NTAPI
+KiArmUnimplemented(
+    _In_ const CHAR *Routine)
+{
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "ARM: %s is not implemented\n", Routine);
+    KeBugCheckEx(UNEXPECTED_KERNEL_MODE_TRAP, 0x41524D00, (ULONG_PTR)Routine, 0, 0);
+}
+
+/* A resumed user breakpoint continues after its UDF, as after an x86 int3. */
+VOID
+NTAPI
+KiArmPrepareUserBreakpoint(
+    _Inout_ PEXCEPTION_RECORD ExceptionRecord,
+    _Inout_ PKTRAP_FRAME TrapFrame)
+{
+    ASSERT(ExceptionRecord->ExceptionCode == STATUS_BREAKPOINT);
+
+    if ((ExceptionRecord->NumberParameters == 1) &&
+        !(ExceptionRecord->ExceptionFlags & EXCEPTION_SOFTWARE_ORIGINATE) &&
+        ((ULONG_PTR)ExceptionRecord->ExceptionAddress == (ULONG_PTR)TrapFrame->Pc))
+    {
+        TrapFrame->Pc += KD_BREAKPOINT_SIZE;
+    }
 }

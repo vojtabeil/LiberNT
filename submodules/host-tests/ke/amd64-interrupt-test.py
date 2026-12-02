@@ -26,6 +26,16 @@ def body(name):
         b += 1
     return s[a + 1:b - 1]
 
+def static_function(name):
+    import re
+    match = re.search(r'(?ms)^static\n\w+\n' + name + r'\(.*?^\}\n', s)
+    if not match:
+        raise RuntimeError(name + ' not found')
+    return match.group(0)
+
+HELPERS = ['KiLockVectorOf', 'KiUnlockVector', 'KiIsUnexpectedHandler', 'KiChainHeadOf', 'KiClaimFreeVector',
+           'KiJoinChain', 'KiLeaveChain']
+
 fixture = r'''
 #define _XOPEN_SOURCE 700
 #include <assert.h>
@@ -40,6 +50,9 @@ typedef struct _KINTERRUPT {
     LIST_ENTRY InterruptListEntry; void (*DispatchAddress)(void); unsigned char DispatchCode[16];
 } KINTERRUPT, *PKINTERRUPT;
 #define ASSERT(x) assert(x)
+#define _In_
+#define _Inout_
+#define VOID void
 #define TRUE 1
 #define FALSE 0
 #define PASSIVE_LEVEL 0
@@ -52,16 +65,20 @@ typedef struct _KINTERRUPT {
 static struct { unsigned char _Op_push; unsigned char Pad[15]; } KiUnexpectedRange[256];
 #define KiUnexpectedRangeEnd (KiUnexpectedRange + 256)
 static PVOID Handlers[256];
-static int KeNumberProcessors = 4, Enable = 1, DisableCount, Race;
+static int KeProcessorCount = 4, Enable = 1, DisableCount, Race;
 static pthread_mutex_t Dispatcher = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t RaceBarrier;
 static void KiInterruptDispatch(void) {}
 static BOOLEAN KiConnectPassiveInterrupt(PKINTERRUPT I) { (void)I; abort(); }
 static BOOLEAN KiDisconnectPassiveInterrupt(PKINTERRUPT I) { (void)I; abort(); }
-static void KeSetSystemAffinityThread(uint64_t Affinity) { (void)Affinity; }
+typedef struct { uint64_t Mask; unsigned short Group; } GROUP_AFFINITY;
+static void KiSetSystemProcessorAffinityThread(unsigned Number, GROUP_AFFINITY *Previous) { assert(Number < (unsigned)KeProcessorCount); Previous->Mask = 0; Previous->Group = 0; }
 static void KeRevertToUserAffinityThread(void) {}
-static KIRQL KiAcquireDispatcherLock(void) { if (Race) pthread_barrier_wait(&RaceBarrier); assert(pthread_mutex_lock(&Dispatcher)==0); return 0; }
-static void KiReleaseDispatcherLock(KIRQL Old) { (void)Old; assert(pthread_mutex_unlock(&Dispatcher)==0); }
+static uint64_t KiVectorLock;
+static KIRQL KeRaiseIrqlToSynchLevel(void) { if (Race) pthread_barrier_wait(&RaceBarrier); return 0; }
+static void KeLowerIrql(KIRQL Old) { (void)Old; }
+static void KiAcquireFlagLock(volatile uint64_t *Lock) { assert(Lock == &KiVectorLock); assert(pthread_mutex_lock(&Dispatcher)==0); }
+static void KiReleaseFlagLock(volatile uint64_t *Lock) { assert(Lock == &KiVectorLock); assert(pthread_mutex_unlock(&Dispatcher)==0); }
 static PVOID KeQueryInterruptHandler(ULONG Vector) { return Handlers[Vector]; }
 static void KeRegisterInterruptHandler(ULONG Vector, PVOID Handler) { Handlers[Vector] = Handler; }
 static int HalEnableSystemInterrupt(ULONG Vector, KIRQL Irql, int Mode) { (void)Vector; (void)Irql; (void)Mode; return Enable; }
@@ -71,11 +88,14 @@ static int IsListEmpty(PLIST_ENTRY H) { return H->Flink == H; }
 static void InsertTailList(PLIST_ENTRY H, PLIST_ENTRY E) { E->Blink=H->Blink; E->Flink=H; H->Blink->Flink=E; H->Blink=E; }
 static void RemoveEntryList(PLIST_ENTRY E) { E->Blink->Flink=E->Flink; E->Flink->Blink=E->Blink; }
 static PLIST_ENTRY RemoveTailList(PLIST_ENTRY H) { PLIST_ENTRY E=H->Blink; RemoveEntryList(E); return E; }
+@HELPERS@
 static BOOLEAN KeConnectInterrupt(PKINTERRUPT Interrupt) { @CONNECT@ }
 static BOOLEAN KeDisconnectInterrupt(PKINTERRUPT Interrupt) { @DISCONNECT@ }
 static void *RaceConnect(void *Context) { return (void *)(uintptr_t)KeConnectInterrupt(Context); }
 static KINTERRUPT MakeInterrupt(int Share, int Mode) {
-    KINTERRUPT I = {0}; I.Vector=0x51; I.Irql=5; I.SynchronizeIrql=5; I.Number=0; I.ShareVector=Share; I.Mode=Mode; return I;
+    KINTERRUPT I = {0}; I.Vector=0x51; I.Irql=5; I.SynchronizeIrql=5; I.Number=0; I.ShareVector=Share; I.Mode=Mode;
+    I.DispatchAddress = KiInterruptDispatch;
+    return I;
 }
 int main(int argc, char **argv) {
     KINTERRUPT A=MakeInterrupt(1,0), B=MakeInterrupt(1,0), C=MakeInterrupt(1,0), D=MakeInterrupt(0,0), E=MakeInterrupt(1,1);
@@ -114,7 +134,7 @@ int main(int argc, char **argv) {
     }
     return 0;
 }
-'''.replace('@CONNECT@', body('KeConnectInterrupt')).replace('@DISCONNECT@', body('KeDisconnectInterrupt'))
+'''.replace('@HELPERS@', ''.join(static_function(name) for name in HELPERS)).replace('@CONNECT@', body('KeConnectInterrupt')).replace('@DISCONNECT@', body('KeDisconnectInterrupt'))
 with tempfile.TemporaryDirectory(prefix='ke-interrupt-') as d:
     path = pathlib.Path(d)
     (path / 'test.c').write_text(fixture)

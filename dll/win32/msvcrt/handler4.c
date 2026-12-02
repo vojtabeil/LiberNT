@@ -18,19 +18,38 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#include <corecrt.h>
+#include "include/corecrt.h"
 
-#if defined(__x86_64__) && _MSVCR_VER>=140
+#if defined(__x86_64__) && (_MSVCR_VER>=140 || (_MSVCR_VER==0 && !defined(__UCRTSUPPORT__)))
 
 #include <stdarg.h>
 #include "include/stdlib.h"
 
+#include "windef.h"
+#include "winbase.h"
+#include "winternl.h"
 #include "wine/exception.h"
 #include "wine/debug.h"
 #include "cppexcept.h"
 #include "msvcrt.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(seh);
+
+#if _MSVCR_VER == 0
+/* msvcrt.dll exports __CxxFrameHandler4 (as on Windows 10) but not the ucrt accessors it uses */
+static inline void **msvcrt_current_exception(void)
+{
+    return (void **)&msvcrt_get_thread_data()->exc_record;
+}
+
+static inline int *msvcrt_processing_throw(void)
+{
+    return &msvcrt_get_thread_data()->processing_throw;
+}
+
+#define __current_exception msvcrt_current_exception
+#define __processing_throw msvcrt_processing_throw
+#endif
 
 static DWORD fls_index;
 

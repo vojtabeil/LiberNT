@@ -46,7 +46,7 @@ MDEVOBJ_bDisable(
         /* Failed to disable all PDEVs. Reenable those we have disabled */
         for (j = 0; j < i; j++)
         {
-            PDEVOBJ_vEnableDisplay(pmdev->dev[i].ppdev);
+            PDEVOBJ_vEnableDisplay(pmdev->dev[j].ppdev);
         }
     }
 
@@ -97,6 +97,9 @@ MDEVOBJ_Create(
             break;
         }
 
+        if (!pustrDeviceName && !EngpIsDisplayAttached(pGraphicsDevice))
+            continue;
+
         if (!pdm)
         {
             /* No settings requested. Provide nothing and LDEVOBJ_bProbeAndCaptureDevmode
@@ -111,6 +114,7 @@ MDEVOBJ_Create(
         if (LDEVOBJ_bProbeAndCaptureDevmode(pGraphicsDevice, pdm ? pdm : &dmDefault, &localPdm, !pdm))
         {
             ppdev = PDEVOBJ_Create(pGraphicsDevice, localPdm, dwAccelerationLevel, LDEV_DEVICE_DISPLAY);
+            ExFreePoolWithTag(localPdm, GDITAG_DEVMODE);
         }
         else
         {
@@ -127,6 +131,7 @@ MDEVOBJ_Create(
                 if (!pmdevBigger)
                 {
                     WARN("Failed to allocate memory for MDEV. Skipping display '%S'\n", pGraphicsDevice->szWinDeviceName);
+                    PDEVOBJ_vRelease(ppdev);
                     continue;
                 }
                 else
@@ -139,7 +144,6 @@ MDEVOBJ_Create(
             }
 
             TRACE("Adding '%S' to MDEV %p\n", pGraphicsDevice->szWinDeviceName, pmdev);
-            PDEVOBJ_vReference(ppdev);
             pmdev->dev[pmdev->cDev].ppdev = ppdev;
             pmdev->cDev++;
         }

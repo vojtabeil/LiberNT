@@ -15,6 +15,9 @@
 #include <datagram.h>
 #include <pseh/pseh2.h>
 #include <tcpip_undoc.h>
+#include <libernt/drivers/qosmark.h>
+
+C_ASSERT(TCP_SOCKET_QOS_DSCP == AO_OPTION_QOS_DSCP);
 
 typedef struct _QUERY_HW_WORK_ITEM {
     PIO_WORKITEM WorkItem;
@@ -393,10 +396,10 @@ NTSTATUS DispTdiAssociateAddress(
   }
 
   if (FileObject->FsContext2 != (PVOID)TDI_TRANSPORT_ADDRESS_FILE) {
-    ObDereferenceObject(FileObject);
-    UnlockObject(Connection);
     TI_DbgPrint(MID_TRACE, ("Bad address file object. Magic (0x%X).\n",
       FileObject->FsContext2));
+    ObDereferenceObject(FileObject);
+    UnlockObject(Connection);
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -431,6 +434,12 @@ NTSTATUS DispTdiAssociateAddress(
 
       if (AddrFile->PendingKeepAliveSet)
           TCPSetKeepAlive(Connection, AddrFile->PendingKeepAlive);
+
+      if (AddrFile->PendingKeepAliveValuesSet)
+          TCPSetKeepAliveValues(Connection, AddrFile->PendingKeepAliveTime, AddrFile->PendingKeepAliveInterval);
+
+      if (AddrFile->PendingKeepAliveCountSet)
+          TCPSetKeepAliveCount(Connection, AddrFile->PendingKeepAliveCount);
 
       if (AddrFile->PendingNoDelaySet)
           TCPSetNoDelay(Connection, AddrFile->PendingNoDelay);
@@ -1707,6 +1716,11 @@ NTSTATUS DispTdiQueryInformationEx(
                 IoFreeMdl(OutputMdl);
             }
 
+            if (QueryContext->KernelInputBuffer)
+                ExFreePoolWithTag(QueryContext->KernelInputBuffer, QUERY_CONTEXT_TAG);
+            if (QueryContext->KernelOutputBuffer)
+                ExFreePoolWithTag(QueryContext->KernelOutputBuffer, QUERY_CONTEXT_TAG);
+
             ExFreePoolWithTag(QueryContext, QUERY_CONTEXT_TAG);
         } else
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1771,6 +1785,13 @@ NTSTATUS DispTdiSetInformationEx(
     Request.RequestNotifyObject = NULL;
     Request.RequestContext      = NULL;
 
+    if (Irp->RequestorMode != KernelMode && Info->ID.toi_class == INFO_CLASS_PROTOCOL &&
+        Info->ID.toi_id == AO_OPTION_QOS_DSCP &&
+        (Info->ID.toi_type == INFO_TYPE_ADDRESS_OBJECT || Info->ID.toi_type == INFO_TYPE_CONNECTION))
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+
     if ((ULONG_PTR)IrpSp->FileObject->FsContext2 == TDI_TRANSPORT_ADDRESS_FILE &&
         Info->ID.toi_class == INFO_CLASS_PROTOCOL)
     {
@@ -1779,6 +1800,13 @@ NTSTATUS DispTdiSetInformationEx(
 
         if (Info->ID.toi_type == INFO_TYPE_CONNECTION)
             return SetConnectionInfo(&Info->ID, Request.Handle.AddressHandle, &Info->Buffer, Info->BufferSize);
+    }
+
+    if ((ULONG_PTR)IrpSp->FileObject->FsContext2 == TDI_CONNECTION_FILE &&
+        Info->ID.toi_class == INFO_CLASS_PROTOCOL &&
+        Info->ID.toi_type == INFO_TYPE_CONNECTION)
+    {
+        return SetConnectionEndpointInfo(&Info->ID, Request.Handle.ConnectionContext, &Info->Buffer, Info->BufferSize);
     }
 
     if (Irp->RequestorMode == UserMode &&

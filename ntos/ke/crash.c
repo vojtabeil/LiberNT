@@ -11,6 +11,34 @@
 #define NDEBUG
 #include <debug.h>
 
+typedef struct _KNMI_HANDLER_CALLBACK
+{
+    struct _KNMI_HANDLER_CALLBACK* Next;
+    PNMI_CALLBACK Callback;
+    PVOID Context;
+    PVOID Handle;
+} KNMI_HANDLER_CALLBACK, *PKNMI_HANDLER_CALLBACK;
+
+extern PKNMI_HANDLER_CALLBACK KiNmiCallbackListHead;
+
+extern KSPIN_LOCK KiNmiCallbackListLock;
+
+static
+VOID
+KiAcquireNmiListLock(
+    _Out_ PKIRQL OldIrql)
+{
+    KeAcquireSpinLock(&KiNmiCallbackListLock, OldIrql);
+}
+
+static
+VOID
+KiReleaseNmiListLock(
+    _In_ KIRQL OldIrql)
+{
+    KeReleaseSpinLock(&KiNmiCallbackListLock, OldIrql);
+}
+
 /* GLOBALS ********************************************************************/
 
 /* What the system stopped for: the code and its four parameters, in the order
@@ -39,8 +67,8 @@ ULONG KiHardwareTrigger;
 PMESSAGE_RESOURCE_DATA KiBugCodeMessages;
 
 /* Callbacks registered to save state when the system stops. */
-LIST_ENTRY KeBugcheckCallbackListHead;
-LIST_ENTRY KeBugcheckReasonCallbackListHead;
+LIST_ENTRY KeBugcheckCallbackListHead = {&KeBugcheckCallbackListHead, &KeBugcheckCallbackListHead};
+LIST_ENTRY KeBugcheckReasonCallbackListHead = {&KeBugcheckReasonCallbackListHead, &KeBugcheckReasonCallbackListHead};
 KSPIN_LOCK BugCheckCallbackLock;
 
 /* Callbacks registered for the unmaskable interrupt. */
@@ -74,11 +102,12 @@ FORCEINLINE
 BOOLEAN
 KiAddressInImage(
     _In_ ULONG_PTR Address,
-    _In_ PLDR_DATA_TABLE_ENTRY Entry)
+    _In_ PVOID DllBase,
+    _In_ ULONG SizeOfImage)
 {
-    ULONG_PTR Base = (ULONG_PTR)Entry->DllBase;
+    ULONG_PTR Base = (ULONG_PTR)DllBase;
 
-    return (Address >= Base) && (Address < (Base + Entry->SizeOfImage));
+    return (Address >= Base) && (Address < (Base + SizeOfImage));
 }
 
 /*
@@ -90,7 +119,7 @@ VOID
 KiDisplayAndLogBugCheckString(
     _In_z_ PCSTR String)
 {
-    DbgPrint("%s", String);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", String);
 }
 
 /*
@@ -150,7 +179,7 @@ KeGetBugMessageText(
         return;
     }
 
-    DbgPrint("%.*s\n", Length, Text);
+    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%.*s\n", Length, Text);
 }
 
 /*
@@ -238,11 +267,11 @@ PVOID
 NTAPI
 KiPcToFileHeader(
     _In_ PVOID Pc,
-    _Out_ PLDR_DATA_TABLE_ENTRY *LdrEntry,
+    _Out_ PKLDR_DATA_TABLE_ENTRY *LdrEntry,
     _In_ BOOLEAN DriversOnly,
     _Out_ PBOOLEAN InKernel)
 {
-    PLDR_DATA_TABLE_ENTRY Entry;
+    PKLDR_DATA_TABLE_ENTRY Entry;
     PLIST_ENTRY ListEntry;
     ULONG_PTR Address = (ULONG_PTR)Pc;
     BOOLEAN First = TRUE;
@@ -258,7 +287,7 @@ KiPcToFileHeader(
          ListEntry = ListEntry->Flink)
     {
         Entry = CONTAINING_RECORD(ListEntry,
-                                  LDR_DATA_TABLE_ENTRY,
+                                  KLDR_DATA_TABLE_ENTRY,
                                   InLoadOrderLinks);
 
         /*
@@ -272,7 +301,7 @@ KiPcToFileHeader(
                 continue;
         }
 
-        if (!KiAddressInImage(Address, Entry))
+        if (!KiAddressInImage(Address, Entry->DllBase, Entry->SizeOfImage))
             continue;
 
         *LdrEntry = Entry;
@@ -320,7 +349,7 @@ KiRosPcToUserFileHeader(
                                       LDR_DATA_TABLE_ENTRY,
                                       InLoadOrderLinks);
 
-            if (KiAddressInImage(Address, Entry))
+            if (KiAddressInImage(Address, Entry->DllBase, Entry->SizeOfImage))
             {
                 *LdrEntry = Entry;
                 _SEH2_YIELD(return Entry->DllBase);
@@ -349,7 +378,7 @@ KiDumpParameterImages(
     _In_ ULONG ParameterCount,
     _In_ PKE_BUGCHECK_UNICODE_TO_ANSI Converter)
 {
-    PLDR_DATA_TABLE_ENTRY LdrEntry;
+    PKLDR_DATA_TABLE_ENTRY LdrEntry;
     BOOLEAN InKernel, Any = FALSE;
     CHAR AnsiName[32];
     ULONG Index;
@@ -372,11 +401,11 @@ KiDumpParameterImages(
             Any = TRUE;
         }
 
-        DbgPrint("%s%s", (Index > 0) ? ", " : "", AnsiName);
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s%s", (Index > 0) ? ", " : "", AnsiName);
     }
 
     if (Any)
-        DbgPrint("\n");
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "\n");
 }
 
 /*
@@ -486,7 +515,7 @@ KeRosDumpStackFrameArray(
     _In_ PULONG_PTR Frames,
     _In_ ULONG FrameCount)
 {
-    PLDR_DATA_TABLE_ENTRY LdrEntry;
+    PKLDR_DATA_TABLE_ENTRY LdrEntry;
     BOOLEAN InKernel;
     CHAR AnsiName[32];
     ULONG Index;
@@ -507,14 +536,14 @@ KeRosDumpStackFrameArray(
             KeBugCheckUnicodeToAnsi(&LdrEntry->BaseDllName,
                                     AnsiName,
                                     sizeof(AnsiName));
-            DbgPrint("    %p  %s+0x%Ix\n",
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "    %p  %s+0x%Ix\n",
                      (PVOID)Frames[Index],
                      AnsiName,
                      Frames[Index] - (ULONG_PTR)Base);
         }
         else
         {
-            DbgPrint("    %p\n", (PVOID)Frames[Index]);
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "    %p\n", (PVOID)Frames[Index]);
         }
     }
 }
@@ -657,7 +686,7 @@ KiReportBugCheckBackTrace(
     _In_ BOOLEAN Display)
 {
     static CONTEXT Walk;
-    PLDR_DATA_TABLE_ENTRY LdrEntry;
+    PKLDR_DATA_TABLE_ENTRY LdrEntry;
     CHAR Line[128];
     CHAR AnsiName[32];
     BOOLEAN InKernel;
@@ -669,7 +698,7 @@ KiReportBugCheckBackTrace(
     if (Display)
         KiDisplayAndLogBugCheckString(Title);
     else
-        DbgPrint("%s", Title);
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", Title);
 
     for (Index = 0; Index < KI_BUGCHECK_FRAMES; Index++)
     {
@@ -691,7 +720,7 @@ KiReportBugCheckBackTrace(
         if (Display)
             KiDisplayAndLogBugCheckString(Line);
         else
-            DbgPrint("%s", Line);
+            DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%s", Line);
     }
 }
 
@@ -699,11 +728,11 @@ static
 VOID
 KiReportFrozenProcessors(VOID)
 {
-    ULONG Current = KeGetCurrentProcessorNumber();
+    ULONG Current = KeGetCurrentPrcb()->Number;
     ULONG Processor;
     CHAR Title[48];
 
-    for (Processor = 0; Processor < (ULONG)(UCHAR)KeNumberProcessors; Processor++)
+    for (Processor = 0; Processor < KeProcessorCount; Processor++)
     {
         PKPRCB Prcb = KiProcessorBlock[Processor];
 
@@ -728,7 +757,7 @@ KiReportBugCheck(
 {
     ANSI_STRING Message;
     CHAR Line[128];
-    PLDR_DATA_TABLE_ENTRY LdrEntry;
+    PKLDR_DATA_TABLE_ENTRY LdrEntry;
     BOOLEAN InKernel;
     CHAR AnsiName[32];
     ULONG Index;
@@ -738,7 +767,7 @@ KiReportBugCheck(
 
     KeGetBugMessageText(BugCheckCode, &Message);
     if (Message.Length != 0)
-        DbgPrint("%.*s\r\n", Message.Length, Message.Buffer);
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%.*s\r\n", Message.Length, Message.Buffer);
 
     _snprintf(Line,
               sizeof(Line),
@@ -791,7 +820,7 @@ KiReportBugCheck(
               SharedUserData->NtMajorVersion,
               SharedUserData->NtMinorVersion,
               NtBuildNumber & 0xFFFF,
-              (int)(CCHAR)KeNumberProcessors);
+              (int)KeProcessorCount);
     KiDisplayAndLogBugCheckString(Line);
 
     /* The architecture layer knows how to say what its registers held */
@@ -1482,7 +1511,7 @@ KeInitializeCrashDumpHeader(
             Header->MachineImageType = 0;
             break;
     }
-    Header->NumberProcessors = (ULONG)(CCHAR)KeNumberProcessors;
+    Header->NumberProcessors = KeProcessorCount;
 
     Header->BugCheckCode = (ULONG)KiBugCheckData[0];
     Header->BugCheckParameter1 = KiBugCheckData[1];

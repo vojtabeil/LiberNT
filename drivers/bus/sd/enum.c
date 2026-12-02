@@ -227,7 +227,7 @@ SdBusSendAppCommandPrefix(
                               &AppCmdResp);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("SdBusSendAppCommand: CMD55 failed (0x%08lx)\n", Status);
+        DPRINT("SdBusSendAppCommand: CMD55 failed (0x%08lx)\n", Status);
         return Status;
     }
 
@@ -676,7 +676,6 @@ SdBusEnableSdHighSpeed(
     ULONG SwitchStatusWords[16];
     PUCHAR SwitchStatus;
     NTSTATUS Status;
-    UCHAR HostCtrl;
     BOOLEAN HsSupported;
 
     if ((FdoExtension->HostCapabilities & SDHCI_CAP_HIGH_SPEED) == 0)
@@ -732,13 +731,7 @@ SdBusEnableSdHighSpeed(
         return STATUS_NOT_SUPPORTED;
     }
 
-    if (FdoExtension->HostType == SdBusHostSdhci)
-    {
-        HostCtrl = SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL);
-        HostCtrl |= SDHCI_HC_HIGH_SPEED;
-        SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostCtrl);
-    }
-
+    SdBusSetHostHighSpeed(FdoExtension, TRUE);
     DPRINT1("SdBusEnableSdHighSpeed: SD high-speed mode enabled\n");
     return STATUS_SUCCESS;
 }
@@ -1358,6 +1351,7 @@ SdBusEnumerateCard(
     LARGE_INTEGER Delay;
 
     RtlZeroMemory(Response, sizeof(Response));
+    FdoExtension->HostHighSpeed = FALSE;
     Delay.QuadPart = -10000LL;
     IsEmbeddedSlot =
         ((FdoExtension->HostCapabilities & SDHCI_CAP_SLOT_TYPE_MASK) ==
@@ -1408,7 +1402,7 @@ SdBusEnumerateCard(
     else
     {
         /* CMD8 timeout is expected for SD v1.x, MMC, and SDIO cards */
-        DPRINT1("SdBusEnumerateCard: CMD8 not supported (SD v1.x, MMC, or SDIO)\n");
+        DPRINT("SdBusEnumerateCard: CMD8 not supported (SD v1.x, MMC, or SDIO)\n");
     }
 
     /*
@@ -1426,7 +1420,7 @@ SdBusEnumerateCard(
     {
         HasSdio = TRUE;
         HasMemory = (Response[0] & SDIO_OCR_MEMORY_PRESENT) ? TRUE : FALSE;
-        DPRINT1("SdBusEnumerateCard: CMD5 detected SDIO funcs=%lu memory=%u OCR=0x%08lx\n",
+        DPRINT("SdBusEnumerateCard: CMD5 detected SDIO funcs=%lu memory=%u OCR=0x%08lx\n",
                 (Response[0] & SDIO_OCR_NUM_FUNCTIONS_MASK) >> SDIO_OCR_NUM_FUNCTIONS_SHIFT,
                 HasMemory,
                 Response[0]);
@@ -1467,7 +1461,7 @@ SdBusEnumerateCard(
         if (!HasMemory)
         {
             CardType = SdCardTypeSdio;
-            DPRINT1("SdBusEnumerateCard: SDIO card ready, OCR=0x%08lx funcs=%lu\n",
+            DPRINT("SdBusEnumerateCard: SDIO card ready, OCR=0x%08lx funcs=%lu\n",
                     SdioOcr, NumSdioFunctions);
         }
     }
@@ -1615,7 +1609,7 @@ SdBusEnumerateCard(
                 return Status;
             }
 
-            DPRINT1("SdBusEnumerateCard: ACMD41 failed, trying CMD1 (MMC)\n");
+            DPRINT("SdBusEnumerateCard: ACMD41 failed, trying CMD1 (MMC)\n");
 
             /* Send CMD0 again to reset after failed ACMD41 */
             SdBusSendCommand(FdoExtension,
@@ -1633,7 +1627,7 @@ SdBusEnumerateCard(
             }
             if (!NT_SUCCESS(Status))
             {
-                DPRINT1("SdBusEnumerateCard: CMD1 failed (0x%08lx)\n", Status);
+                DPRINT("SdBusEnumerateCard: CMD1 failed (0x%08lx)\n", Status);
                 return STATUS_SD_CARD_NOT_DETECTED;
             }
 
@@ -1804,7 +1798,7 @@ SdBusEnumerateCard(
     }
 
     PdoExtension->RelativeAddress = Rca;
-    DPRINT1("SdBusEnumerateCard: RCA = 0x%04lX\n", Rca);
+    DPRINT("SdBusEnumerateCard: RCA = 0x%04lX\n", Rca);
 
     /*
      * Step 7: CMD7 -- SELECT_CARD
@@ -2025,11 +2019,7 @@ SdBusEnumerateCard(
                                               0);
                 if (NT_SUCCESS(Status))
                 {
-                    UCHAR HostCtrl;
-
-                    HostCtrl = SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL);
-                    HostCtrl |= SDHCI_HC_HIGH_SPEED;
-                    SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostCtrl);
+                    SdBusSetHostHighSpeed(FdoExtension, TRUE);
                     PdoExtension->ExtCsd[EMMC_EXT_CSD_HS_TIMING] =
                         EMMC_TIMING_HIGH_SPEED;
                     DPRINT1("SdBusEnumerateCard: eMMC high-speed mode enabled\n");
@@ -2124,7 +2114,7 @@ SdBusEnumerateCard(
         }
     }
 
-    DPRINT1("SdBusEnumerateCard: Enumeration complete, CardType=%d, HighCapacity=%u, TotalSectors=%I64u\n",
+    DPRINT("SdBusEnumerateCard: Enumeration complete, CardType=%d, HighCapacity=%u, TotalSectors=%I64u\n",
             CardType, IsHighCapacity, PdoExtension->TotalSectors);
 
     return STATUS_SUCCESS;
@@ -2180,7 +2170,7 @@ SdBusProgramClock(
         TargetClockKhz = FdoExtension->MaxClockFrequency;
     }
 
-    DPRINT1("SdBusProgramClock: Setting transfer clock to %lu kHz\n",
+    DPRINT("SdBusProgramClock: Setting transfer clock to %lu kHz\n",
             TargetClockKhz);
 
     /* Disable SD clock output */
@@ -2432,10 +2422,11 @@ SdBusSetTransferClock(
 {
     ULONG TargetClockKhz;
     BOOLEAN HighSpeed = FALSE;
-    UCHAR HostCtrl;
+    BOOLEAN HostHighSpeed;
     NTSTATUS Status;
 
-    if (PdoExtension->CardType != SdCardTypeEmmc &&
+    if (FdoExtension->HostType == SdBusHostSdhci &&
+        PdoExtension->CardType != SdCardTypeEmmc &&
         PdoExtension->CardType != SdCardTypeMmc &&
         PdoExtension->CardType != SdCardTypeSdio)
     {
@@ -2469,7 +2460,7 @@ SdBusSetTransferClock(
     }
 
     /* Pick target clock based on card type and host speed mode */
-    HostCtrl = SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL);
+    HostHighSpeed = SdBusHostIsHighSpeed(FdoExtension);
     if (PdoExtension->CardType == SdCardTypeEmmc ||
         PdoExtension->CardType == SdCardTypeMmc)
     {
@@ -2478,7 +2469,7 @@ SdBusSetTransferClock(
         {
             return STATUS_SUCCESS;
         }
-        if ((HostCtrl & SDHCI_HC_HIGH_SPEED) &&
+        if (HostHighSpeed &&
             PdoExtension->ExtCsd[EMMC_EXT_CSD_HS_TIMING] == EMMC_TIMING_HIGH_SPEED)
         {
             TargetClockKhz = MMC_HIGH_SPEED_KHZ;   /* 52 MHz */
@@ -2491,7 +2482,7 @@ SdBusSetTransferClock(
     }
     else
     {
-        if (HostCtrl & SDHCI_HC_HIGH_SPEED)
+        if (HostHighSpeed)
         {
             TargetClockKhz = SD_HIGH_SPEED_KHZ;     /* 50 MHz */
             HighSpeed = TRUE;
@@ -2535,9 +2526,7 @@ SdBusSetTransferClock(
     /* Drop out of High Speed timing down to Default Speed (25 MHz). */
     if (HighSpeed)
     {
-        HostCtrl = SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL);
-        HostCtrl &= ~SDHCI_HC_HIGH_SPEED;
-        SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostCtrl);
+        SdBusSetHostHighSpeed(FdoExtension, FALSE);
 
         DPRINT1("SdBusSetTransferClock: High Speed failed, falling back to "
                 "Default Speed (%lu kHz)\n", (ULONG)SD_DEFAULT_SPEED_KHZ);

@@ -193,9 +193,15 @@ static NTSTATUS open_file( LPCWSTR name, DWORD access, HANDLE *file )
 
     if ((status = RtlDosPathNameToNtPathName_U_WithStatus( name, &file_nameW, NULL, NULL ))) return status;
     InitializeObjectAttributes( &attr, &file_nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
+#ifdef __REACTOS__
+    status = NtCreateFile( file, access, &attr, &io, NULL, 0,
+                           FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, FILE_OPEN,
+                           FILE_OPEN_FOR_BACKUP_INTENT, NULL, 0 );
+#else
     status = NtCreateFile( file, access|SYNCHRONIZE, &attr, &io, NULL, 0,
                            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, FILE_OPEN,
                            FILE_OPEN_FOR_BACKUP_INTENT, NULL, 0 );
+#endif
     RtlFreeUnicodeString( &file_nameW );
     return status;
 }
@@ -609,85 +615,6 @@ BOOL WINAPI AdjustTokenPrivileges( HANDLE token, BOOL disable, PTOKEN_PRIVILEGES
     status = NtAdjustPrivilegesToken( token, disable, new, len, prev, ret_len );
     SetLastError( RtlNtStatusToDosError( status ));
     return (status == STATUS_SUCCESS) || (status == STATUS_NOT_ALL_ASSIGNED);
-}
-
-/******************************************************************************
- * CheckTokenMembership    (kernelbase.@)
- */
-BOOL WINAPI CheckTokenMembership( HANDLE token, PSID sid_to_check, PBOOL is_member )
-{
-    PTOKEN_GROUPS token_groups = NULL;
-    HANDLE thread_token = NULL;
-    DWORD size, i;
-    BOOL ret;
-
-    TRACE("(%p %s %p)\n", token, debugstr_sid(sid_to_check), is_member);
-
-    *is_member = FALSE;
-
-    if (!token)
-    {
-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token))
-        {
-            HANDLE process_token;
-            ret = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &process_token);
-            if (!ret)
-                goto exit;
-            ret = DuplicateTokenEx(process_token, TOKEN_QUERY, NULL, SecurityImpersonation,
-                                   TokenImpersonation, &thread_token);
-            CloseHandle(process_token);
-            if (!ret)
-                goto exit;
-        }
-        token = thread_token;
-    }
-    else
-    {
-        TOKEN_TYPE type;
-
-        ret = GetTokenInformation(token, TokenType, &type, sizeof(TOKEN_TYPE), &size);
-        if (!ret) goto exit;
-
-        if (type == TokenPrimary)
-        {
-            SetLastError(ERROR_NO_IMPERSONATION_TOKEN);
-            return FALSE;
-        }
-    }
-
-    ret = GetTokenInformation(token, TokenGroups, NULL, 0, &size);
-    if (!ret && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
-        goto exit;
-
-    token_groups = HeapAlloc(GetProcessHeap(), 0, size);
-    if (!token_groups)
-    {
-        ret = FALSE;
-        goto exit;
-    }
-
-    ret = GetTokenInformation(token, TokenGroups, token_groups, size, &size);
-    if (!ret)
-        goto exit;
-
-    for (i = 0; i < token_groups->GroupCount; i++)
-    {
-        TRACE("Groups[%ld]: {0x%lx, %s}\n", i,
-            token_groups->Groups[i].Attributes,
-            debugstr_sid(token_groups->Groups[i].Sid));
-        if ((token_groups->Groups[i].Attributes & SE_GROUP_ENABLED) &&
-            EqualSid(sid_to_check, token_groups->Groups[i].Sid))
-        {
-            *is_member = TRUE;
-            TRACE("sid enabled and found in token\n");
-            break;
-        }
-    }
-
-exit:
-    HeapFree(GetProcessHeap(), 0, token_groups);
-    if (thread_token != NULL) CloseHandle(thread_token);
-    return ret;
 }
 
 /*************************************************************************

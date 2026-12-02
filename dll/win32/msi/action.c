@@ -1677,7 +1677,12 @@ static void disable_children( MSIFEATURE *feature, int level )
 
     LIST_FOR_EACH_ENTRY( fl, &feature->Children, FeatureList, entry )
     {
-        if (!is_feature_selected( feature, level ))
+        /* A parent above INSTALLLEVEL that is explicitly requested (ADDLOCAL and friends) is
+         * installed, so its children keep their own requests. SQL Server installs its
+         * Replication feature, a child of SQL_Engine_Core_Inst (level 100, INSTALLLEVEL 80),
+         * this way. */
+        if (!is_feature_selected( feature, level ) &&
+            (feature->ActionRequest == INSTALLSTATE_UNKNOWN || feature->ActionRequest == INSTALLSTATE_ABSENT))
         {
             TRACE("child %s (level %d request %d) follows disabled parent %s (level %d request %d)\n",
                   debugstr_w(fl->feature->Feature), fl->feature->Level, fl->feature->ActionRequest,
@@ -3221,7 +3226,12 @@ static UINT ACTION_InstallValidate(MSIPACKAGE *package)
     LIST_FOR_EACH_ENTRY( file, &package->files, MSIFILE, entry )
         total += file->FileSize;
 
+#ifdef __REACTOS__
+    /* FIXME: Windows sends a second reset with the total of the script when it starts running it */
+    msi_ui_progress( package, 0, total, 0, 1 );
+#else
     msi_ui_progress( package, 0, total, 0, 0 );
+#endif
 
     LIST_FOR_EACH_ENTRY( feature, &package->features, MSIFEATURE, entry )
     {
@@ -4198,7 +4208,14 @@ static UINT publish_product_properties(MSIPACKAGE *package, HKEY hkey)
 
     msi_reg_set_val_dword(hkey, L"Assignment", 0);
     msi_reg_set_val_dword(hkey, L"AdvertiseFlags", 0x184);
-    msi_reg_set_val_dword(hkey, INSTALLPROPERTY_INSTANCETYPEW, 0);
+    /* A multiple-instance install (MSINEWINSTANCE with an instance transform) is published with
+     * InstanceType 1 and its transforms, as on Windows. SQL Server setup reads them to find the
+     * instance transform slots already in use; without them a second instance reused slot 01. */
+    msi_reg_set_val_dword(hkey, INSTALLPROPERTY_INSTANCETYPEW,
+                          msi_get_property_int(package->db, L"MSINEWINSTANCE", 0) ? 1 : 0);
+    buffer = msi_dup_property(package->db, L"TRANSFORMS");
+    if (buffer && *buffer) msi_reg_set_val_str(hkey, INSTALLPROPERTY_TRANSFORMSW, buffer);
+    free(buffer);
     msi_reg_set_val_multi_str(hkey, L"Clients", L":\0");
 
     if (!(guids = msi_get_package_code(package->db))) return ERROR_OUTOFMEMORY;
@@ -8281,6 +8298,9 @@ UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
         msi_set_property( package->db, L"RollbackDisabled", L"1", -1 );
     }
 
+#ifdef __REACTOS__
+    msi_basic_ui_start( package );
+#endif
     rc = ACTION_PerformAction(package, action);
 #ifdef __REACTOS__
     if (rc == ERROR_FUNCTION_NOT_CALLED)
@@ -8337,7 +8357,9 @@ UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
 #endif
 
 #ifdef __REACTOS__
-    return restart_after_install( package, rc );
+    rc = restart_after_install( package, rc );
+    msi_basic_ui_end( package );
+    return rc;
 #else
     if (rc == ERROR_SUCCESS && package->need_reboot_at_end)
         return ERROR_SUCCESS_REBOOT_REQUIRED;

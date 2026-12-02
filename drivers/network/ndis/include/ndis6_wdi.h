@@ -90,6 +90,7 @@
 #define WDI_TLV_DISASSOCIATION_INDICATION_PARAMETERS 0xBC
 #define WDI_TLV_DISCONNECT_DEAUTH_FRAME 0x37
 #define WDI_TLV_DISCONNECT_DISASSOCIATION_FRAME 0x38
+#define WDI_TLV_IHV_DATA                            0xBD
 #define WDI_TLV_ACTION_FRAME_BODY                   0xBE
 #define WDI_TLV_ALLOWED_BSSIDS_LIST                 0xC2
 #define WDI_TLV_LINK_QUALITY_BAR_MAP                0xD8
@@ -395,6 +396,9 @@ struct _NDIS6_WDI_ADAPTER
     KEVENT IndicationEvent;
     PKTHREAD IndicationThread;
     volatile LONG IndicationStop;
+    LONG64 IndicationsQueued;
+    volatile LONG64 IndicationsProcessed;
+    KEVENT IndicationProcessedEvent;
 
     UCHAR PermanentAddress[6];
     UCHAR CurrentAddress[6];
@@ -405,6 +409,9 @@ struct _NDIS6_WDI_ADAPTER
     ULONG MaxRxRateKbps;
     BOOLEAN HardwareRadioOn;
     BOOLEAN SoftwareRadioOn;
+    BOOLEAN BssListCached;
+    BOOLEAN HaveExtStaCapability;
+    DOT11_EXTSTA_CAPABILITY ExtStaCapability;
     BOOLEAN BssTransitionSupported;
     WDI_TXRX_CAPABILITIES TxRxCaps;
     UCHAR MaxNumPeers;
@@ -492,6 +499,7 @@ Ndis6WdiTask(
     _In_opt_ PVOID Context);
 
 BOOLEAN Ndis6WdiAbortTask(_In_ PNDIS6_WDI_ADAPTER Wdi, _In_ ULONG MessageId);
+VOID Ndis6WdiWaitForQueuedIndications(_In_ PNDIS6_WDI_ADAPTER Wdi);
 
 VOID Ndis6WdiIndicateStatusUp(_In_ PNDIS6_WDI_ADAPTER Wdi, _In_ NDIS_STATUS Code, _In_reads_bytes_(Length) PVOID Buffer, _In_ ULONG Length);
 VOID Ndis6WdiIndicateLinkState(_In_ PNDIS6_WDI_ADAPTER Wdi, _In_ BOOLEAN Connected);

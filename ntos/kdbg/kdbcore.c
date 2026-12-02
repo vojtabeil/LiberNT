@@ -27,6 +27,9 @@ BOOLEAN KdbCurrentExceptionRecordValid = FALSE;
 /* Whether the machine is stopped inside the debugger */
 BOOLEAN KdbActive = FALSE;
 
+/* The bugcheck command's crash, raised once the debugger has let go of the machine */
+BOOLEAN KdbBugCheckRequested = FALSE;
+
 /* The breakpoint the machine last stopped at, or -1 */
 LONG KdbLastBreakPointNr = -1;
 PKTHREAD KdbBreakRequestThread = NULL;
@@ -50,6 +53,10 @@ static KDB_BREAKPOINT KdbpBreakPoints[KDB_MAXIMUM_BREAKPOINT_COUNT];
  * breakpoints are set with the machine stopped, where nothing may allocate.
  */
 static CHAR KdbpConditionText[KDB_MAXIMUM_BREAKPOINT_COUNT][KDB_CONDITION_LENGTH];
+static CHAR KdbpCommandText[KDB_MAXIMUM_BREAKPOINT_COUNT][KDB_BREAKPOINT_COMMANDS_MAX];
+
+/* The commands of the breakpoint the machine stopped at, kept for the prompt: a one-shot breakpoint is gone by then */
+static CHAR KdbpStopCommands[KDB_BREAKPOINT_COMMANDS_MAX];
 
 /* Which of this architecture's watchpoint registers is taken by which breakpoint */
 static LONG KdbpHardwareOwner[8];
@@ -57,11 +64,38 @@ static LONG KdbpHardwareOwner[8];
 /* When to stop, per exception and per chance */
 static KDB_ENTER_CONDITION KdbpEnterCondition[KDB_MAXIMUM_EXCEPTION_NR + 1][2];
 
+#ifndef EXCEPTION_SOFTWARE_ORIGINATE
+#define EXCEPTION_SOFTWARE_ORIGINATE 0x80
+#endif
+
 /* What the person at the prompt decided to do on the way out */
 static KD_CONTINUE_TYPE KdbpContinueType = kdHandleException;
 
-/* The breakpoint whose instruction has to go back before the machine runs on */
-static LONG KdbpStepOverBreakPoint = -1;
+/* The breakpoints taken out of memory for one instruction, each until its thread's step is done */
+typedef struct _KDB_STEP_OVER
+{
+    PKTHREAD Thread;
+    LONG BreakPointNr;
+    BOOLEAN InUse;
+} KDB_STEP_OVER;
+
+static KDB_STEP_OVER KdbpStepOvers[MAXIMUM_PROCESSORS];
+
+/* Software breakpoints recently taken out of memory, so only our own traps can be treated as stale */
+typedef struct _KDB_REMOVED_BREAKPOINT
+{
+    ULONG_PTR Address;
+    PEPROCESS Process;
+    BOOLEAN Global;
+    BOOLEAN Valid;
+} KDB_REMOVED_BREAKPOINT, *PKDB_REMOVED_BREAKPOINT;
+
+static KDB_REMOVED_BREAKPOINT KdbpRemovedBreakPoints[KDB_MAXIMUM_BREAKPOINT_COUNT];
+static ULONG KdbpRemovedBreakPointNext;
+static BOOLEAN KdbpHasRemovedBreakPoints;
+
+/* The thread the person at the prompt is stepping */
+static PKTHREAD KdbpStepThread;
 
 static BOOLEAN KdbpEnterConditionsInitialised = FALSE;
 
@@ -173,24 +207,56 @@ KdbpApplySoftwareBreakPoint(
     _In_ BOOLEAN Enable)
 {
     KD_BREAKPOINT_TYPE Instruction = KD_BREAKPOINT_VALUE;
+    PEPROCESS Process = BreakPoint->Global ? NULL : BreakPoint->Process;
     NTSTATUS Status;
+
+    /* A breakpoint of a process is written in that process, wherever the machine stopped */
+    if (Process == PsGetCurrentProcess())
+        Process = NULL;
 
     if (Enable)
     {
-        Status = KdbpSafeReadMemory(&BreakPoint->Data.SavedInstruction,
-                                    (PVOID)BreakPoint->Address,
-                                    sizeof(KD_BREAKPOINT_TYPE));
+        Status = KdpCopyProcessMemoryChunks(Process,
+                                            (ULONG64)BreakPoint->Address,
+                                            &BreakPoint->Data.SavedInstruction,
+                                            sizeof(KD_BREAKPOINT_TYPE),
+                                            0,
+                                            MMDBG_COPY_UNSAFE,
+                                            NULL);
         if (!NT_SUCCESS(Status))
             return Status;
-
-        return KdbpSafeWriteMemory((PVOID)BreakPoint->Address,
-                                   &Instruction,
-                                   sizeof(KD_BREAKPOINT_TYPE));
     }
 
-    return KdbpSafeWriteMemory((PVOID)BreakPoint->Address,
-                               &BreakPoint->Data.SavedInstruction,
-                               sizeof(KD_BREAKPOINT_TYPE));
+    Status = KdpCopyProcessMemoryChunks(Process,
+                                        (ULONG64)BreakPoint->Address,
+                                        Enable ? &Instruction : &BreakPoint->Data.SavedInstruction,
+                                        sizeof(KD_BREAKPOINT_TYPE),
+                                        0,
+                                        MMDBG_COPY_UNSAFE | MMDBG_COPY_WRITE,
+                                        NULL);
+
+    /* The instruction fetch path does not see a store to code until it is told to */
+    if (NT_SUCCESS(Status))
+    {
+        if (!Enable)
+        {
+            PKDB_REMOVED_BREAKPOINT Removed = &KdbpRemovedBreakPoints[KdbpRemovedBreakPointNext];
+
+            Removed->Address = BreakPoint->Address;
+            Removed->Process = BreakPoint->Global ? NULL : BreakPoint->Process;
+            Removed->Global = BreakPoint->Global;
+            Removed->Valid = TRUE;
+            KdbpRemovedBreakPointNext = (KdbpRemovedBreakPointNext + 1) % RTL_NUMBER_OF(KdbpRemovedBreakPoints);
+            KdbpHasRemovedBreakPoints = TRUE;
+        }
+
+        if (Process == NULL)
+            KeSweepICache((PVOID)BreakPoint->Address, sizeof(KD_BREAKPOINT_TYPE));
+        else
+            KeSweepICache(NULL, 0);
+    }
+
+    return Status;
 }
 
 static
@@ -244,6 +310,131 @@ KdbpFindBreakPointAt(
     return -1;
 }
 
+static
+LONG
+KdbpFindStepOver(
+    _In_opt_ PKTHREAD Thread)
+{
+    LONG Index;
+
+    for (Index = 0; Index < (LONG)RTL_NUMBER_OF(KdbpStepOvers); Index++)
+    {
+        if (KdbpStepOvers[Index].InUse && (KdbpStepOvers[Index].Thread == Thread))
+            return Index;
+    }
+
+    return -1;
+}
+
+/* Whether some step still has this breakpoint's instruction out of memory */
+static
+BOOLEAN
+KdbpBreakPointSteppedOver(
+    _In_ LONG BreakPointNr)
+{
+    ULONG Index;
+
+    if (BreakPointNr < 0)
+        return FALSE;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(KdbpStepOvers); Index++)
+    {
+        if (KdbpStepOvers[Index].InUse && (KdbpStepOvers[Index].BreakPointNr == BreakPointNr))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static
+VOID
+KdbpEndStepOverAt(
+    _In_ LONG Index)
+{
+    PKDB_BREAKPOINT BreakPoint;
+    LONG BreakPointNr;
+
+    ASSERT((Index >= 0) && (Index < (LONG)RTL_NUMBER_OF(KdbpStepOvers)));
+    ASSERT(KdbpStepOvers[Index].InUse);
+
+    BreakPointNr = KdbpStepOvers[Index].BreakPointNr;
+    KdbpStepOvers[Index].InUse = FALSE;
+    KdbpStepOvers[Index].Thread = NULL;
+    KdbpStepOvers[Index].BreakPointNr = -1;
+
+    if (KdbpBreakPointSteppedOver(BreakPointNr))
+        return;
+
+    BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+    if ((BreakPoint != NULL) && BreakPoint->Enabled)
+        KdbpApplyBreakPoint(BreakPoint, TRUE);
+}
+
+/* The thread's step past a breakpoint is done: the breakpoint goes back once no other step needs it out */
+static
+VOID
+KdbpEndStepOver(
+    _In_opt_ PKTHREAD Thread)
+{
+    LONG Index = KdbpFindStepOver(Thread);
+
+    if (Index >= 0)
+        KdbpEndStepOverAt(Index);
+}
+
+/*
+ * Takes a breakpoint's instruction out of memory so the current thread can run
+ * it, and steps the thread over it. Other threads that reach the address in the
+ * meantime run the instruction as written.
+ */
+static
+VOID
+KdbpBeginStepOver(
+    _In_ LONG BreakPointNr,
+    _Inout_ PCONTEXT Context)
+{
+    PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+    PKTHREAD Thread = KeGetCurrentThread();
+    LONG Index;
+
+    ASSERT(BreakPoint != NULL);
+    KdbpEndStepOver(Thread);
+
+    for (Index = 0; Index < (LONG)RTL_NUMBER_OF(KdbpStepOvers); Index++)
+    {
+        if (!KdbpStepOvers[Index].InUse)
+            break;
+    }
+
+    /* More steps in flight than processors: the breakpoint stays and fires again */
+    if (Index == (LONG)RTL_NUMBER_OF(KdbpStepOvers))
+        return;
+
+    if (!KdbpBreakPointSteppedOver(BreakPointNr))
+        KdbpApplyBreakPoint(BreakPoint, FALSE);
+
+    KdbpStepOvers[Index].InUse = TRUE;
+    KdbpStepOvers[Index].BreakPointNr = BreakPointNr;
+
+    /* A step that cannot be taken leaves the breakpoint out until the machine next stops */
+    KdbpStepOvers[Index].Thread = NT_SUCCESS(KdbpArchSetSingleStep(Context, TRUE)) ? Thread : NULL;
+}
+
+/* Every step past a breakpoint is given up, and every breakpoint goes back */
+static
+VOID
+KdbpEndAllStepOvers(
+    _In_ BOOLEAN OnlyWithoutStep)
+{
+    LONG Index;
+
+    for (Index = 0; Index < (LONG)RTL_NUMBER_OF(KdbpStepOvers); Index++)
+    {
+        if (KdbpStepOvers[Index].InUse && (!OnlyWithoutStep || (KdbpStepOvers[Index].Thread == NULL)))
+            KdbpEndStepOverAt(Index);
+    }
+}
+
 /* PUBLIC FUNCTIONS ***********************************************************/
 
 /*
@@ -267,9 +458,34 @@ KdbpSafeReadMemory(
     _In_ PVOID Src,
     _In_ ULONG Bytes)
 {
+    PUCHAR Destination = Dest;
+    PUCHAR Source = Src;
+
+    /*
+     * The copy below walks the page tables and maps the frame for every eight
+     * bytes. System memory wider than one access is copied a page at a time
+     * instead, once the page is known to be there; one access of a device
+     * register still goes through the copy at its own width.
+     */
+    while ((Bytes > sizeof(ULONG64)) &&
+           KdbpIsSystemAddress((ULONG_PTR)Source) &&
+           ((ULONG_PTR)Source + Bytes > (ULONG_PTR)Source) &&
+           MmIsAddressValid(Source))
+    {
+        ULONG Piece = min(Bytes, PAGE_SIZE - (ULONG)BYTE_OFFSET(Source));
+
+        RtlCopyMemory(Destination, Source, Piece);
+        Destination += Piece;
+        Source += Piece;
+        Bytes -= Piece;
+    }
+
+    if (Bytes == 0)
+        return STATUS_SUCCESS;
+
     return KdpCopyProcessMemoryChunks(KdbpMemoryProcess(),
-                                      (ULONG64)(ULONG_PTR)Src,
-                                      Dest,
+                                      (ULONG64)(ULONG_PTR)Source,
+                                      Destination,
                                       Bytes,
                                       0,
                                       MMDBG_COPY_UNSAFE,
@@ -394,6 +610,10 @@ KdbpInsertBreakPoint(
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* An instruction starts at a multiple of the breakpoint's size: an address marked as Thumb code names the one below it */
+    if (Type != KdbBreakPointHardware)
+        Address &= ~(ULONG_PTR)(KD_BREAKPOINT_SIZE - 1);
+
     /* The same address is not watched twice */
     if (KdbpFindBreakPointAt(Address) >= 0)
         return STATUS_OBJECT_NAME_COLLISION;
@@ -441,8 +661,8 @@ KdbpInsertBreakPoint(
 
     BreakPoint->Type = Type;
     BreakPoint->Address = Address;
-    BreakPoint->Global = Global;
-    BreakPoint->Process = Global ? NULL : KdbCurrentProcess;
+    BreakPoint->Global = Global || (KdbCurrentProcess == NULL);
+    BreakPoint->Process = BreakPoint->Global ? NULL : KdbCurrentProcess;
     BreakPoint->Enabled = TRUE;
 
     if (Type == KdbBreakPointHardware)
@@ -492,6 +712,10 @@ KdbpInsertBreakPoint(
     if (Register >= 0)
         KdbpHardwareOwner[Register] = Index;
 
+    /* The process has to outlive the breakpoint that writes into it */
+    if (BreakPoint->Process != NULL)
+        ObReferenceObject(BreakPoint->Process);
+
     if (BreakPointNr != NULL)
         *BreakPointNr = Index;
 
@@ -508,6 +732,8 @@ KdbpDeleteBreakPoint(
     _In_ LONG BreakPointNr,
     _Inout_opt_ PKDB_BREAKPOINT BreakPoint)
 {
+    ULONG Index;
+
     if (BreakPoint == NULL)
         BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
     else
@@ -516,8 +742,15 @@ KdbpDeleteBreakPoint(
     if ((BreakPoint == NULL) || (BreakPointNr < 0))
         return FALSE;
 
-    if (BreakPoint->Enabled)
+    if (BreakPoint->Enabled && !KdbpBreakPointSteppedOver(BreakPointNr))
         KdbpApplyBreakPoint(BreakPoint, FALSE);
+
+    /* A step in flight past it still ends silently, with nothing to write back */
+    for (Index = 0; Index < RTL_NUMBER_OF(KdbpStepOvers); Index++)
+    {
+        if (KdbpStepOvers[Index].InUse && (KdbpStepOvers[Index].BreakPointNr == BreakPointNr))
+            KdbpStepOvers[Index].BreakPointNr = -1;
+    }
 
     if (BreakPoint->Type == KdbBreakPointHardware)
     {
@@ -527,6 +760,10 @@ KdbpDeleteBreakPoint(
             KdbpHardwareOwner[Register] = -1;
     }
 
+    /* The machine is stopped: the last reference may only be dropped by a deferred delete */
+    if (BreakPoint->Process != NULL)
+        ObDereferenceObjectDeferDelete(BreakPoint->Process);
+
     RtlZeroMemory(BreakPoint, sizeof(*BreakPoint));
     BreakPoint->Type = KdbBreakPointNone;
 
@@ -534,6 +771,177 @@ KdbpDeleteBreakPoint(
         KdbLastBreakPointNr = -1;
 
     return TRUE;
+}
+
+/*
+ * Marks a breakpoint as one a step or a run to an address set for itself. It
+ * goes at the next stop, whatever the machine stops for.
+ */
+BOOLEAN
+KdbpSetBreakPointInternal(
+    _In_ LONG BreakPointNr)
+{
+    PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+
+    if (BreakPoint == NULL)
+        return FALSE;
+
+    BreakPoint->Internal = TRUE;
+    return TRUE;
+}
+
+/* Whether the machine stands on the instruction of the breakpoint that has this number now: the number may have gone to another one since the stop */
+BOOLEAN
+KdbpStandsOnBreakPoint(
+    _In_ LONG BreakPointNr,
+    _In_ PCONTEXT Context)
+{
+    PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+
+    if ((BreakPoint == NULL) || !BreakPoint->Enabled)
+        return FALSE;
+
+    if ((BreakPoint->Type == KdbBreakPointHardware) && (BreakPoint->Data.Hw.AccessType != KdbAccessExec))
+        return FALSE;
+
+    return BreakPoint->Address == (ULONG_PTR)KeGetContextPc(Context);
+}
+
+/* A breakpoint on such an address belongs to every process; any other one to the process it was set in */
+BOOLEAN
+KdbpIsSystemAddress(
+    _In_ ULONG_PTR Address)
+{
+    return (Address >= (ULONG_PTR)MmSystemRangeStart);
+}
+
+static
+VOID
+KdbpDeleteInternalBreakPoints(VOID)
+{
+    LONG Index;
+
+    for (Index = 0; Index < KDB_MAXIMUM_BREAKPOINT_COUNT; Index++)
+    {
+        if ((KdbpBreakPoints[Index].Type != KdbBreakPointNone) && KdbpBreakPoints[Index].Internal)
+            KdbpDeleteBreakPoint(Index, NULL);
+    }
+}
+
+BOOLEAN
+KdbpSetBreakPointCommands(
+    _In_ LONG BreakPointNr,
+    _In_opt_ PCSTR Commands)
+{
+    PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+    SIZE_T Length;
+
+    if (BreakPoint == NULL)
+        return FALSE;
+
+    if ((Commands == NULL) || (*Commands == ANSI_NULL))
+    {
+        BreakPoint->Commands = NULL;
+        return TRUE;
+    }
+
+    Length = strlen(Commands);
+    if (Length >= KDB_BREAKPOINT_COMMANDS_MAX)
+        return FALSE;
+
+    RtlCopyMemory(KdbpCommandText[BreakPointNr], Commands, Length + 1);
+    BreakPoint->Commands = KdbpCommandText[BreakPointNr];
+    return TRUE;
+}
+
+BOOLEAN
+KdbpSetBreakPointIgnoreCount(
+    _In_ LONG BreakPointNr,
+    _In_ ULONG Count)
+{
+    PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+
+    if (BreakPoint == NULL)
+        return FALSE;
+
+    BreakPoint->IgnoreCount = Count;
+    return TRUE;
+}
+
+BOOLEAN
+KdbpGetBreakPointCounts(
+    _In_ LONG BreakPointNr,
+    _Out_ PULONG HitCount,
+    _Out_ PULONG IgnoreCount,
+    _Out_ PCSTR *Commands)
+{
+    PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
+
+    if (BreakPoint == NULL)
+        return FALSE;
+
+    *HitCount = BreakPoint->HitCount;
+    *IgnoreCount = BreakPoint->IgnoreCount;
+    *Commands = BreakPoint->Commands;
+    return TRUE;
+}
+
+BOOLEAN
+KdbpTakeStopCommands(
+    _Out_writes_(Length) PCHAR Buffer,
+    _In_ ULONG Length)
+{
+    if ((KdbpStopCommands[0] == ANSI_NULL) || (Length == 0))
+        return FALSE;
+
+    RtlStringCbCopyA(Buffer, Length, KdbpStopCommands);
+    KdbpStopCommands[0] = ANSI_NULL;
+    return TRUE;
+}
+
+/*
+ * Whether a breakpoint that was reached stops the machine this time: it has
+ * to be on, its condition has to hold, and the hits it was told to let pass
+ * have to be used up. Every hit with the condition holding is counted.
+ */
+static
+BOOLEAN
+KdbpBreakPointStops(
+    _Inout_ PKDB_BREAKPOINT BreakPoint)
+{
+    if (!BreakPoint->Enabled || !KdbpCheckBreakPointCondition(BreakPoint))
+        return FALSE;
+
+    BreakPoint->HitCount++;
+
+    if (BreakPoint->IgnoreCount != 0)
+    {
+        BreakPoint->IgnoreCount--;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* The machine stops at this breakpoint: what the prompt needs of it is kept before a one-shot one goes */
+static
+VOID
+KdbpTakeBreakPointStop(
+    _In_ LONG BreakPointNr,
+    _Out_ PBOOLEAN Internal)
+{
+    PKDB_BREAKPOINT BreakPoint = &KdbpBreakPoints[BreakPointNr];
+
+    *Internal = BreakPoint->Internal;
+
+    if (BreakPoint->Commands != NULL)
+        RtlStringCbCopyA(KdbpStopCommands, sizeof(KdbpStopCommands), BreakPoint->Commands);
+
+    if (BreakPoint->Type == KdbBreakPointTemporary)
+        KdbpDeleteBreakPoint(BreakPointNr, NULL);
+
+    /* After the deletion, which forgets the number of a breakpoint that is gone */
+    KdbLastBreakPointNr = BreakPointNr;
 }
 
 BOOLEAN
@@ -550,8 +958,12 @@ KdbpEnableBreakPoint(
     if (BreakPoint->Enabled)
         return TRUE;
 
-    if (!NT_SUCCESS(KdbpApplyBreakPoint(BreakPoint, TRUE)))
+    /* Out of memory for a step in flight: it is written when that step is done */
+    if (!KdbpBreakPointSteppedOver(KdbpBreakPointNr(BreakPoint)) &&
+        !NT_SUCCESS(KdbpApplyBreakPoint(BreakPoint, TRUE)))
+    {
         return FALSE;
+    }
 
     BreakPoint->Enabled = TRUE;
     return TRUE;
@@ -571,8 +983,11 @@ KdbpDisableBreakPoint(
     if (!BreakPoint->Enabled)
         return TRUE;
 
-    if (!NT_SUCCESS(KdbpApplyBreakPoint(BreakPoint, FALSE)))
+    if (!KdbpBreakPointSteppedOver(KdbpBreakPointNr(BreakPoint)) &&
+        !NT_SUCCESS(KdbpApplyBreakPoint(BreakPoint, FALSE)))
+    {
         return FALSE;
+    }
 
     BreakPoint->Enabled = FALSE;
     return TRUE;
@@ -649,41 +1064,151 @@ KdbpSetEnterCondition(
  * The thread or the process with a given identifier, without trusting the
  * tables: a debugger is often looking at a system whose tables are wrong.
  */
+/*
+ * Walks a list the way the debugger reads anything, through guarded reads. A
+ * link that cannot be read ends the walk, and so does a list longer than
+ * Maximum, which is what a list that has lost its head looks like. Each entry
+ * is handed over as the address of its link.
+ */
+KDB_WALK_RESULT
+KdbpWalkList(
+    _In_ PLIST_ENTRY Head,
+    _In_ ULONG Maximum,
+    _In_ PKDB_WALK_ROUTINE Routine,
+    _In_opt_ PVOID Context,
+    _Out_opt_ PULONG Count,
+    _Out_opt_ PLIST_ENTRY *Broken)
+{
+    KDB_WALK_RESULT Result = KdbWalkComplete;
+    LIST_ENTRY Link;
+    PLIST_ENTRY Current;
+    ULONG Visited = 0;
+
+    if (Broken != NULL)
+        *Broken = NULL;
+
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Link, Head, sizeof(Link))))
+    {
+        Result = KdbWalkUnreadable;
+        if (Broken != NULL)
+            *Broken = Head;
+    }
+
+    for (Current = Link.Flink; (Result == KdbWalkComplete) && (Current != Head); Current = Link.Flink)
+    {
+        if (Visited >= Maximum)
+        {
+            Result = KdbWalkTooLong;
+            break;
+        }
+
+        if (!NT_SUCCESS(KdbpSafeReadMemory(&Link, Current, sizeof(Link))))
+        {
+            Result = KdbWalkUnreadable;
+            if (Broken != NULL)
+                *Broken = Current;
+            break;
+        }
+
+        Visited++;
+        if (!Routine(Current, Context))
+            Result = KdbWalkStopped;
+    }
+
+    if (Count != NULL)
+        *Count = Visited;
+
+    return Result;
+}
+
+/* Says why a walk ended early, if it did */
+VOID
+KdbpReportWalk(
+    _In_ KDB_WALK_RESULT Result,
+    _In_opt_ PLIST_ENTRY Broken,
+    _In_ ULONG Maximum)
+{
+    if (Result == KdbWalkUnreadable)
+        KdbpPrint("The list cannot be read at %p\n", Broken);
+    else if (Result == KdbWalkTooLong)
+        KdbpPrint("The list goes on past %lu entries without coming back to its head\n", Maximum);
+}
+
+typedef struct _KDB_FIND_CONTEXT
+{
+    PVOID Id;
+    PEPROCESS Process;
+    PETHREAD Thread;
+} KDB_FIND_CONTEXT, *PKDB_FIND_CONTEXT;
+
+static
+BOOLEAN
+NTAPI
+KdbpFindThreadInList(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    PKDB_FIND_CONTEXT Find = Context;
+    PETHREAD Thread = CONTAINING_RECORD(Link, ETHREAD, ThreadListEntry);
+    HANDLE Id = NULL;
+
+    if (NT_SUCCESS(KdbpSafeReadMemory(&Id, &Thread->Cid.UniqueThread, sizeof(Id))) && (Id == Find->Id))
+    {
+        Find->Thread = Thread;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static
+BOOLEAN
+NTAPI
+KdbpFindThreadInProcess(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    PEPROCESS Process = CONTAINING_RECORD(Link, EPROCESS, ActiveProcessLinks);
+
+    KdbpWalkList(&Process->ThreadListHead, KDB_MAXIMUM_LIST_WALK, KdbpFindThreadInList, Context, NULL, NULL);
+    return (((PKDB_FIND_CONTEXT)Context)->Thread == NULL);
+}
+
+/*
+ * The thread or the process with a given identifier, without trusting the
+ * tables: a debugger is often looking at a system whose tables are wrong.
+ */
 BOOLEAN
 KdbpFindThreadById(
     _In_ PVOID ThreadId,
     _Out_ PETHREAD *Thread)
 {
-    PLIST_ENTRY ProcessEntry;
+    KDB_FIND_CONTEXT Find = {ThreadId, NULL, NULL};
 
-    *Thread = NULL;
+    KdbpWalkList(&PsActiveProcessHead, KDB_MAXIMUM_LIST_WALK, KdbpFindThreadInProcess, &Find, NULL, NULL);
 
-    for (ProcessEntry = PsActiveProcessHead.Flink;
-         ProcessEntry != &PsActiveProcessHead;
-         ProcessEntry = ProcessEntry->Flink)
+    *Thread = Find.Thread;
+    return (Find.Thread != NULL);
+}
+
+static
+BOOLEAN
+NTAPI
+KdbpFindProcessInList(
+    _In_ PLIST_ENTRY Link,
+    _In_opt_ PVOID Context)
+{
+    PKDB_FIND_CONTEXT Find = Context;
+    PEPROCESS Process = CONTAINING_RECORD(Link, EPROCESS, ActiveProcessLinks);
+    HANDLE Id = NULL;
+
+    if (NT_SUCCESS(KdbpSafeReadMemory(&Id, &Process->UniqueProcessId, sizeof(Id))) && (Id == Find->Id))
     {
-        PEPROCESS Process;
-        PLIST_ENTRY ThreadEntry;
-
-        Process = CONTAINING_RECORD(ProcessEntry, EPROCESS, ActiveProcessLinks);
-
-        for (ThreadEntry = Process->ThreadListHead.Flink;
-             ThreadEntry != &Process->ThreadListHead;
-             ThreadEntry = ThreadEntry->Flink)
-        {
-            PETHREAD Candidate;
-
-            Candidate = CONTAINING_RECORD(ThreadEntry, ETHREAD, ThreadListEntry);
-
-            if (Candidate->Cid.UniqueThread == ThreadId)
-            {
-                *Thread = Candidate;
-                return TRUE;
-            }
-        }
+        Find->Process = Process;
+        return FALSE;
     }
 
-    return FALSE;
+    return TRUE;
 }
 
 BOOLEAN
@@ -691,26 +1216,12 @@ KdbpFindProcessById(
     _In_ PVOID ProcessId,
     _Out_ PEPROCESS *Process)
 {
-    PLIST_ENTRY Entry;
+    KDB_FIND_CONTEXT Find = {ProcessId, NULL, NULL};
 
-    *Process = NULL;
+    KdbpWalkList(&PsActiveProcessHead, KDB_MAXIMUM_LIST_WALK, KdbpFindProcessInList, &Find, NULL, NULL);
 
-    for (Entry = PsActiveProcessHead.Flink;
-         Entry != &PsActiveProcessHead;
-         Entry = Entry->Flink)
-    {
-        PEPROCESS Candidate;
-
-        Candidate = CONTAINING_RECORD(Entry, EPROCESS, ActiveProcessLinks);
-
-        if (Candidate->UniqueProcessId == ProcessId)
-        {
-            *Process = Candidate;
-            return TRUE;
-        }
-    }
-
-    return FALSE;
+    *Process = Find.Process;
+    return (Find.Process != NULL);
 }
 
 /*
@@ -737,6 +1248,7 @@ KdbpAttachToThread(
     _In_ PVOID ThreadId)
 {
     PETHREAD Thread = NULL;
+    PEPROCESS Process = NULL;
 
     if (!KdbpFindThreadById(ThreadId, &Thread))
         return FALSE;
@@ -749,8 +1261,14 @@ KdbpAttachToThread(
         return TRUE;
     }
 
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Process, &Thread->Tcb.ApcState.Process, sizeof(Process))) ||
+        (Process == NULL))
+    {
+        return FALSE;
+    }
+
     KdbCurrentThread = Thread;
-    KdbCurrentProcess = (PEPROCESS)Thread->Tcb.ApcState.Process;
+    KdbCurrentProcess = Process;
 
     return TRUE;
 }
@@ -760,19 +1278,24 @@ KdbpAttachToProcess(
     _In_ PVOID ProcessId)
 {
     PEPROCESS Process = NULL;
-    PLIST_ENTRY Entry;
+    LIST_ENTRY Threads;
+    HANDLE ThreadId = NULL;
 
     if (!KdbpFindProcessById(ProcessId, &Process))
         return FALSE;
 
-    Entry = Process->ThreadListHead.Flink;
-    if (Entry == &Process->ThreadListHead)
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Threads, &Process->ThreadListHead, sizeof(Threads))) ||
+        (Threads.Flink == &Process->ThreadListHead) ||
+        !NT_SUCCESS(KdbpSafeReadMemory(&ThreadId,
+                                       &CONTAINING_RECORD(Threads.Flink, ETHREAD, ThreadListEntry)->Cid.UniqueThread,
+                                       sizeof(ThreadId))))
+    {
         return FALSE;
+    }
 
     KdbCurrentProcess = Process;
 
-    return KdbpAttachToThread(
-        CONTAINING_RECORD(Entry, ETHREAD, ThreadListEntry)->Cid.UniqueThread);
+    return KdbpAttachToThread(ThreadId);
 }
 
 /*
@@ -820,17 +1343,55 @@ KdbpStepPastBreakInstruction(
 
 static
 BOOLEAN
-KdbpHardwareBreakPointArmed(VOID)
+KdbpWasBreakPointRemoved(
+    _In_ ULONG_PTR Address)
 {
+    PEPROCESS Process;
     ULONG Index;
 
-    for (Index = 0; Index < RTL_NUMBER_OF(KdbpHardwareOwner); Index++)
+    if (!KdbpHasRemovedBreakPoints)
+        return FALSE;
+
+    Process = PsGetCurrentProcess();
+    for (Index = 0; Index < RTL_NUMBER_OF(KdbpRemovedBreakPoints); Index++)
     {
-        if (KdbpHardwareOwner[Index] >= 0)
+        PKDB_REMOVED_BREAKPOINT Removed = &KdbpRemovedBreakPoints[Index];
+
+        if (!Removed->Valid || (Removed->Address != Address))
+            continue;
+
+        if (Removed->Global || (Removed->Process == Process))
             return TRUE;
     }
 
     return FALSE;
+}
+
+static
+BOOLEAN
+KdbpIsStaleBreak(
+    _In_opt_ PEXCEPTION_RECORD64 ExceptionRecord,
+    _In_ PCONTEXT Context)
+{
+    ULONG_PTR Address;
+    ULONG_PTR Pc = (ULONG_PTR)KeGetContextPc(Context);
+
+    if ((ExceptionRecord == NULL) ||
+        (ExceptionRecord->ExceptionCode != (NTSTATUS)STATUS_BREAKPOINT) ||
+        (ExceptionRecord->NumberParameters < 1) ||
+        (ExceptionRecord->ExceptionInformation[0] != BREAKPOINT_BREAK) ||
+        (ExceptionRecord->ExceptionFlags & EXCEPTION_SOFTWARE_ORIGINATE))
+    {
+        return FALSE;
+    }
+
+    Address = (ULONG_PTR)ExceptionRecord->ExceptionAddress;
+    if ((Pc != Address) && (Pc != Address + KD_BREAKPOINT_SIZE))
+        return FALSE;
+
+    return KdbpWasBreakPointRemoved(Address) &&
+           (KdbpFindBreakPointAt(Address) < 0) &&
+           !KdbpArchIsBreakInstruction(Address);
 }
 
 /*
@@ -847,7 +1408,10 @@ KdbEnterDebuggerException(
     KDB_ENTER_CONDITION EnterCondition = KdbEnterAlways;
     LONG ExceptionNr;
     LONG BreakPointNr = -1;
+    EXCEPTION_RECORD64 StepRecord;
+    KDB_STEP_HIT StepHit;
     BOOLEAN EnteredOnSingleStep = FALSE;
+    BOOLEAN StoppedAtInternal = FALSE;
     BOOLEAN SteppedOverBreakPoint;
     BOOLEAN DisplayAcquired;
 
@@ -856,6 +1420,38 @@ KdbEnterDebuggerException(
     /* Already inside: a fault in the debugger itself is not the debugger's */
     if (KdbActive)
         return kdHandleException;
+
+    KdbpStopCommands[0] = ANSI_NULL;
+    KdbCurrentThread = NULL;
+    KdbCurrentProcess = NULL;
+
+    /* A step the processor could not take by itself ends as a breakpoint, and is reported as the step it was */
+    StepHit = KdbpArchTranslateStep(ExceptionRecord, Context);
+    if (StepHit == KdbStepDone)
+    {
+        ASSERT(ExceptionRecord != NULL);
+        StepRecord = *ExceptionRecord;
+        StepRecord.ExceptionCode = STATUS_SINGLE_STEP;
+        ExceptionRecord = &StepRecord;
+    }
+
+    /* Code moved past the debugger's own breakpoints stops nothing, and leaves the step it ran into pending */
+    if (StepHit == KdbStepForeignHit)
+        return kdContinue;
+
+    /* A step whose stepping the debugger has given up since ends here, unseen */
+    if ((StepHit == KdbStepDone) && (KdbpFindStepOver(KeGetCurrentThread()) < 0) &&
+        ((KdbNumSingleSteps == 0) || (KdbpStepThread != KeGetCurrentThread())))
+    {
+        return kdContinue;
+    }
+
+    /* A breakpoint taken out after its trap and before the trap reached the debugger: the code runs on as written */
+    if (KdbpIsStaleBreak(ExceptionRecord, Context))
+    {
+        KeSetContextPc(Context, (ULONG_PTR)ExceptionRecord->ExceptionAddress);
+        return kdContinue;
+    }
 
     ExceptionNr = (ExceptionRecord != NULL)
                   ? KdbpExceptionNumber(ExceptionRecord->ExceptionCode) : 3;
@@ -876,34 +1472,26 @@ KdbEnterDebuggerException(
         KdbCurrentExceptionRecordValid = FALSE;
     }
 
-    /*
-     * The instruction a breakpoint displaced has to be back in memory before
-     * anything reads the code around the stop.
-     */
-    SteppedOverBreakPoint = (KdbpStepOverBreakPoint >= 0);
+    /* Whether this thread is in the middle of a step past a breakpoint; an entry from elsewhere leaves that step alone */
+    SteppedOverBreakPoint = (KdbpFindStepOver(KeGetCurrentThread()) >= 0);
 
-    if (SteppedOverBreakPoint)
+    /* Other code reached a step's breakpoint and the step was given up: it runs the instruction as written and nothing stops */
+    if (StepHit == KdbStepAbandoned)
     {
-        PKDB_BREAKPOINT Pending = KdbpBreakPointFromNr(KdbpStepOverBreakPoint);
-
-        if ((Pending != NULL) && Pending->Enabled)
-            KdbpApplyBreakPoint(Pending, TRUE);
-
-        KdbpStepOverBreakPoint = -1;
+        KdbpEndAllStepOvers(FALSE);
+        KdbCurrentExceptionRecordValid = FALSE;
+        KdbCurrentTrapFrame = NULL;
+        return kdContinue;
     }
 
     if ((ExceptionRecord != NULL) &&
         (ExceptionRecord->ExceptionCode == (NTSTATUS)STATUS_BREAKPOINT))
     {
-        ULONG_PTR Pc = (ULONG_PTR)KeGetContextPc(Context);
-
         /*
-         * The program counter is past the breakpoint instruction by the time
-         * the fault is reported, so the breakpoint is looked for behind it.
+         * The exception is reported at the breakpoint instruction on every
+         * processor, wherever each leaves the program counter.
          */
-        BreakPointNr = KdbpFindBreakPointAt(Pc - KD_BREAKPOINT_SIZE);
-        if (BreakPointNr < 0)
-            BreakPointNr = KdbpFindBreakPointAt(Pc);
+        BreakPointNr = KdbpFindBreakPointAt((ULONG_PTR)ExceptionRecord->ExceptionAddress);
 
         if (BreakPointNr >= 0)
         {
@@ -912,40 +1500,79 @@ KdbEnterDebuggerException(
             /* Back onto the instruction the breakpoint stands in for */
             KeSetContextPc(Context, BreakPoint->Address);
 
-            if (!BreakPoint->Enabled || !KdbpCheckBreakPointCondition(BreakPoint))
+            if (!KdbpBreakPointStops(BreakPoint))
             {
                 /*
-                 * Not this time. The instruction goes back, the machine steps
-                 * over it, and the breakpoint is written again at the next stop.
+                 * Not this time. The instruction goes back, the thread steps
+                 * over it, and the breakpoint is written again after that step.
                  */
-                KdbpApplyBreakPoint(BreakPoint, FALSE);
-                KdbpStepOverBreakPoint = BreakPointNr;
-                KdbpArchSetSingleStep(Context, TRUE);
+                KdbpBeginStepOver(BreakPointNr, Context);
 
                 KdbCurrentExceptionRecordValid = FALSE;
                 KdbCurrentTrapFrame = NULL;
                 return kdContinue;
             }
 
-            KdbLastBreakPointNr = BreakPointNr;
+            KdbpTakeBreakPointStop(BreakPointNr, &StoppedAtInternal);
+        }
+    }
 
-            if (BreakPoint->Type == KdbBreakPointTemporary)
-                KdbpDeleteBreakPoint(BreakPointNr, NULL);
+    /* A watch register that fired makes this a breakpoint, not a step */
+    if ((ExceptionRecord != NULL) &&
+        (ExceptionRecord->ExceptionCode == (NTSTATUS)STATUS_SINGLE_STEP))
+    {
+        LONG Register = KdbpArchHardwareBreakPointHit(Context);
+
+        if ((Register >= 0) &&
+            (Register < (LONG)RTL_NUMBER_OF(KdbpHardwareOwner)) &&
+            (KdbpHardwareOwner[Register] >= 0))
+        {
+            PKDB_BREAKPOINT BreakPoint = &KdbpBreakPoints[KdbpHardwareOwner[Register]];
+
+            if (KdbpBreakPointStops(BreakPoint))
+            {
+                KdbpTakeBreakPointStop(KdbpHardwareOwner[Register], &StoppedAtInternal);
+                BreakPointNr = KdbLastBreakPointNr;
+
+                /* A breakpoint ends whatever stepping was going on */
+                KdbNumSingleSteps = 0;
+                KdbpArchSetSingleStep(Context, FALSE);
+            }
+            else if (BreakPoint->Data.Hw.AccessType == KdbAccessExec)
+            {
+                /* An instruction breakpoint fires before its instruction: it is stepped over with the watch off */
+                KdbpBeginStepOver(KdbpHardwareOwner[Register], Context);
+
+                if (KdbNumSingleSteps == 0)
+                {
+                    KdbCurrentExceptionRecordValid = FALSE;
+                    KdbCurrentTrapFrame = NULL;
+                    return kdContinue;
+                }
+            }
+            else if (!SteppedOverBreakPoint && (KdbNumSingleSteps == 0))
+            {
+                KdbCurrentExceptionRecordValid = FALSE;
+                KdbCurrentTrapFrame = NULL;
+                return kdContinue;
+            }
         }
     }
 
     /* A step the debugger did not take is an exception like any other */
     if ((ExceptionRecord != NULL) &&
         (ExceptionRecord->ExceptionCode == (NTSTATUS)STATUS_SINGLE_STEP) &&
-        (SteppedOverBreakPoint || (KdbNumSingleSteps != 0) || KdbpHardwareBreakPointArmed()))
+        (BreakPointNr < 0) &&
+        (SteppedOverBreakPoint || ((KdbNumSingleSteps != 0) && (KdbpStepThread == KeGetCurrentThread()))))
     {
         EnteredOnSingleStep = TRUE;
+        KdbpEndStepOver(KeGetCurrentThread());
 
         /*
          * A step the debugger took itself, to get off a breakpoint's own
          * instruction, is nothing for the person at the prompt to see.
          */
-        if (SteppedOverBreakPoint && (KdbNumSingleSteps == 0))
+        if ((KdbNumSingleSteps == 0) || (KdbpStepThread != KeGetCurrentThread()))
         {
             KdbpArchSetSingleStep(Context, FALSE);
             KdbCurrentExceptionRecordValid = FALSE;
@@ -960,9 +1587,14 @@ KdbEnterDebuggerException(
             if (KdbNumSingleSteps != 0)
             {
                 /* Still stepping: nothing to show yet */
-                KdbpArchSetSingleStep(Context, TRUE);
-                KdbCurrentTrapFrame = NULL;
-                return kdContinue;
+                if (NT_SUCCESS(KdbpArchSetSingleStep(Context, TRUE)))
+                {
+                    KdbCurrentTrapFrame = NULL;
+                    return kdContinue;
+                }
+
+                /* The next instruction cannot be stepped to, so the steps end here */
+                KdbNumSingleSteps = 0;
             }
         }
 
@@ -993,6 +1625,17 @@ KdbEnterDebuggerException(
         }
     }
 
+    /* A step's own breakpoints mean nothing once the machine has stopped, wherever that was */
+    if (StoppedAtInternal)
+    {
+        BreakPointNr = -1;
+        KdbLastBreakPointNr = -1;
+        EnteredOnSingleStep = TRUE;
+    }
+
+    KdbpDeleteInternalBreakPoints();
+    KdbpEndAllStepOvers(TRUE);
+
     /* From here the machine belongs to whoever is at the prompt */
     KdbActive = TRUE;
     KdbpContinueType = kdHandleException;
@@ -1008,6 +1651,13 @@ KdbEnterDebuggerException(
     KbdEnableMouse();
 
     KdbActive = FALSE;
+    KdbpStepThread = (KdbNumSingleSteps != 0) ? KeGetCurrentThread() : NULL;
+
+    if (KdbBugCheckRequested)
+    {
+        KdbBugCheckRequested = FALSE;
+        KeBugCheckEx(MANUALLY_INITIATED_CRASH, 0, 0, 0, 0);
+    }
 
     /*
      * A breakpoint the machine is standing on has to be taken out of memory
@@ -1015,15 +1665,9 @@ KdbEnterDebuggerException(
      */
     if ((BreakPointNr >= 0) && (KdbpContinueType == kdContinue))
     {
-        PKDB_BREAKPOINT BreakPoint = KdbpBreakPointFromNr(BreakPointNr);
-
-        if ((BreakPoint != NULL) && BreakPoint->Enabled &&
-            (BreakPoint->Type != KdbBreakPointHardware))
-        {
-            KdbpApplyBreakPoint(BreakPoint, FALSE);
-            KdbpStepOverBreakPoint = BreakPointNr;
-            KdbpArchSetSingleStep(Context, TRUE);
-        }
+        /* A watch on data fires after the access; one on an instruction would fire again at once */
+        if (KdbpStandsOnBreakPoint(BreakPointNr, Context))
+            KdbpBeginStepOver(BreakPointNr, Context);
     }
     else if ((BreakPointNr < 0) &&
              (KdbpContinueType == kdContinue) &&

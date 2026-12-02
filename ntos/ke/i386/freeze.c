@@ -346,7 +346,7 @@ KiPublishActiveProcessor(
                                               NULL,
                                               NULL) == NULL)
         {
-            InterlockedOr((PLONG)&KeActiveProcessors, (LONG)Prcb->SetMember);
+            KiActivateProcessor(Prcb);
             KiReleaseFreezeActiveSet(Prcb, Acquired);
             break;
         }
@@ -372,7 +372,7 @@ KiFreezeTargetSet(
         if (TargetPrcb == NULL || TargetPrcb == CurrentPrcb)
             continue;
 
-        if ((KeActiveProcessors & TargetPrcb->SetMember) == 0)
+        if ((KeActiveProcessors.Bitmap[0] & TargetPrcb->SetMember) == 0)
             continue;
 
         Targets |= TargetPrcb->SetMember;

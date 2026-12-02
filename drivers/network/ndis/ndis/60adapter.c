@@ -400,13 +400,16 @@ Ndis6ReadExportName(
         LinkageKeyName, sizeof(LinkageKeyName));
 
     RtlZeroMemory(QueryTable, sizeof(QueryTable));
-    QueryTable[0].Flags        = RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_DIRECT;
+    QueryTable[0].Flags        = RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_DIRECT |
+                                 RTL_QUERY_REGISTRY_NOEXPAND;
     QueryTable[0].Name         = L"Export";
     QueryTable[0].EntryContext = ExportName;
 
     Status = RtlQueryRegistryValues(RTL_REGISTRY_CONTROL, LinkageKeyBuffer,
                                     QueryTable, NULL, NULL);
     ExFreePoolWithTag(LinkageKeyBuffer, NDIS6_ADAPTER_TAG);
+    if (NT_SUCCESS(Status))
+        NdisKeepFirstMultiSzString(ExportName);
     return Status;
 }
 
@@ -601,6 +604,16 @@ Ndis6RegisterNetInterface(
         DbgPrint("NDIS6: IoRegisterDeviceInterface(%wZ) failed 0x%08lx\n", Name, (ULONG)Status);
         RtlInitEmptyUnicodeString(&Adapter->NdisMiniportBlock.SymbolicLinkName, NULL, 0);
     }
+
+    Status = IoRegisterDeviceInterface(Adapter->NdisMiniportBlock.PhysicalDeviceObject,
+                                       &GUID_NDIS_LAN_CLASS,
+                                       ReferenceString.Length ? &ReferenceString : NULL,
+                                       &Adapter->LanSymbolicLinkName);
+    if (!NT_SUCCESS(Status))
+    {
+        DbgPrint("NDIS6: IoRegisterDeviceInterface(%wZ, LAN) failed 0x%08lx\n", Name, (ULONG)Status);
+        RtlInitEmptyUnicodeString(&Adapter->LanSymbolicLinkName, NULL, 0);
+    }
 }
 
 VOID
@@ -608,16 +621,21 @@ Ndis6SetNetInterfaceState(
     _In_ PLOGICAL_ADAPTER Adapter,
     _In_ BOOLEAN Enable)
 {
+    PUNICODE_STRING Links[] = { &Adapter->NdisMiniportBlock.SymbolicLinkName, &Adapter->LanSymbolicLinkName };
+    ULONG Index;
     NTSTATUS Status;
 
-    if (Adapter->NdisMiniportBlock.SymbolicLinkName.Buffer == NULL)
-        return;
-
-    Status = IoSetDeviceInterfaceState(&Adapter->NdisMiniportBlock.SymbolicLinkName, Enable);
-    if (!NT_SUCCESS(Status))
+    for (Index = 0; Index < RTL_NUMBER_OF(Links); Index++)
     {
-        DbgPrint("NDIS6: IoSetDeviceInterfaceState(%wZ, %u) failed 0x%08lx\n",
-                 &Adapter->NdisMiniportBlock.SymbolicLinkName, Enable, (ULONG)Status);
+        if (Links[Index]->Buffer == NULL)
+            continue;
+
+        Status = IoSetDeviceInterfaceState(Links[Index], Enable);
+        if (!NT_SUCCESS(Status))
+        {
+            DbgPrint("NDIS6: IoSetDeviceInterfaceState(%wZ, %u) failed 0x%08lx\n",
+                     Links[Index], Enable, (ULONG)Status);
+        }
     }
 }
 
@@ -1678,6 +1696,7 @@ Ndis6DestroyLogicalAdapter(
 
     Ndis6FreeAdapterName(&Adapter->NdisMiniportBlock.MiniportName);
     RtlFreeUnicodeString(&Adapter->NdisMiniportBlock.SymbolicLinkName);
+    RtlFreeUnicodeString(&Adapter->LanSymbolicLinkName);
     if (Ext != NULL)
     {
         RtlFreeUnicodeString(&Ext->LwmConfigurationPath);

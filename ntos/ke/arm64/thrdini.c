@@ -8,11 +8,11 @@
 
 #include <ntoskrnl.h>
 #if defined(_M_ARM64)
-#include <reactos/cpuaudit.h>
+#include <libernt/cpuaudit.h>
 #endif
 #define NDEBUG
 #include <debug.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 
 /*
  * Stack layout used during context acquisition:
@@ -215,7 +215,7 @@ KiArm64IdleDispatchNextThread(_In_ PKPRCB Prcb, _In_ BOOLEAN AdvertiseIdle)
     if (!Prcb->NextThread)
     {
         if (AdvertiseIdle)
-            InterlockedOr64((PLONG64)&KiIdleSummary, (LONG64)Prcb->SetMember);
+            InterlockedOr64((PLONG64)&KiIdleSummary[0], (LONG64)Prcb->SetMember);
         KiReleasePrcbLock(Prcb);
         return FALSE;
     }
@@ -226,7 +226,13 @@ KiArm64IdleDispatchNextThread(_In_ PKPRCB Prcb, _In_ BOOLEAN AdvertiseIdle)
     /* (diag) idle-switch trace removed: serial print here perturbs the SMP race. */
 
     Prcb->Sleeping = FALSE;
-    InterlockedAnd64((PLONG64)&KiIdleSummary, (LONG64)~Prcb->SetMember);
+    ARM64_DMB(ISH);
+    if (InterlockedAnd((PLONG)&Prcb->RequestSummary, ~IPI_DPC) & IPI_DPC)
+    {
+        KiSetDpcInterruptRequested(Prcb);
+        HalRequestSoftwareInterrupt(DISPATCH_LEVEL);
+    }
+    InterlockedAnd64((PLONG64)&KiIdleSummary[0], (LONG64)~Prcb->SetMember);
 
     Prcb->NextThread = NULL;
     Prcb->CurrentThread = NewThread;
@@ -239,6 +245,48 @@ KiArm64IdleDispatchNextThread(_In_ PKPRCB Prcb, _In_ BOOLEAN AdvertiseIdle)
     KiSwapContext(APC_LEVEL, OldThread);
     if (KeGetCurrentIrql() > DISPATCH_LEVEL) KeLowerIrql(DISPATCH_LEVEL);
     return TRUE;
+}
+
+ULONG KiArm64IdlePollMicroseconds = 100;
+
+static
+BOOLEAN
+KiArm64IdleWorkPending(_In_ PKPRCB Prcb)
+{
+    return Prcb->NextThread || Prcb->DpcData[0].DpcQueueDepth || Prcb->TimerRequest ||
+           Prcb->DeferredReadyListHead.Next || KiIsDpcInterruptRequested(Prcb);
+}
+
+static
+BOOLEAN
+KiArm64IdlePoll(_In_ PKPRCB Prcb)
+{
+    ULONG64 Start, Ticks;
+    BOOLEAN Work = FALSE;
+
+    ASSERT(Prcb->Sleeping == KI_ARM64_IDLE_POLLING);
+    if (KiArm64IdlePollMicroseconds != 0)
+    {
+        Ticks = (ARM64_READ_SYSREG(CNTFRQ_EL0) * KiArm64IdlePollMicroseconds) / 1000000;
+        Start = ARM64_READ_SYSREG(CNTVCT_EL0);
+        _enable();
+        while (!(Work = (KiArm64IdleWorkPending(Prcb) || (ReadNoFence((PLONG)&Prcb->RequestSummary) & IPI_DPC))) &&
+               (ARM64_READ_SYSREG(CNTVCT_EL0) - Start < Ticks))
+        {
+            YieldProcessor();
+        }
+        _disable();
+    }
+    WriteNoFence(&Prcb->Sleeping, TRUE);
+    ARM64_DMB(ISH);
+
+    /* A sender that saw this processor polling raised no interrupt for its dispatch request */
+    if (InterlockedAnd((PLONG)&Prcb->RequestSummary, ~IPI_DPC) & IPI_DPC)
+    {
+        KiSetDpcInterruptRequested(Prcb);
+        Work = TRUE;
+    }
+    return Work || KiArm64IdleWorkPending(Prcb);
 }
 
 DECLSPEC_NORETURN
@@ -280,14 +328,12 @@ KiIdleLoop(VOID)
         /* Close the interrupt window so the work check and wfi are atomic */
         _disable();
 
-        Prcb->Sleeping = TRUE;
+        WriteNoFence(&Prcb->Sleeping, KI_ARM64_IDLE_POLLING);
         ARM64_DMB(ISH);
 
         if (Prcb->DpcData[0].DpcQueueDepth || Prcb->TimerRequest || Prcb->DeferredReadyListHead.Next ||
             KiIsDpcInterruptRequested(Prcb))
         {
-            Prcb->Sleeping = FALSE;
-
             HalClearSoftwareInterrupt(DISPATCH_LEVEL);
             KiClearDpcInterruptRequested(Prcb);
 
@@ -331,6 +377,12 @@ KiIdleLoop(VOID)
             Prcb->TimerRequest ||
             Prcb->DeferredReadyListHead.Next ||
             KiIsDpcInterruptRequested(Prcb))
+        {
+            _enable();
+            continue;
+        }
+
+        if (KiArm64IdlePoll(Prcb))
         {
             _enable();
             continue;
@@ -443,21 +495,17 @@ KiSwapContextResume(
     /* KiSwapContext saves and restores the complete eager per-thread VFP image. */
 
     /*
-     * ARM64 ABI: Do NOT set x18=TEB or tpidr_el0=TEB here.
+     * ARM64 ABI: Do NOT set x18=TEB here.
      *
      * Per Microsoft's ARM64 Windows ABI conventions:
      *   - In kernel mode (EL1): x18 = KPCR  (platform register)
      *   - In user mode  (EL0): x18 = TEB
-     *   - TPIDR_EL0: reserved (not part of the ABI contract)
+     *   - TPIDR_EL0: user-mode thread state, saved and restored per thread
      *
      * Setting x18=TEB while still executing in EL1 violates the ABI and
      * corrupts the kernel's platform register.  The correct location for
-     * x18=TEB and tpidr_el0=TEB is KiTrapReturn (trapret.S), which sets
-     * them immediately before ERET to EL0.
-     *
-     * TPIDR_EL0 is written in trapret.S as an internal convenience for
-     * user-mode NtCurrentTeb() implementations, but it is NOT backed by
-     * Microsoft's ABI contract (they mark it as "reserved").
+     * x18=TEB is KiTrapReturn (trapret.S), which loads it from the trap
+     * frame immediately before ERET to EL0.
      */
 
     if (NewThread->ApcState.KernelApcPending &&
@@ -528,7 +576,7 @@ KiDispatchInterrupt(VOID)
         {
             /* Idle thread is never on a ready list; abandon it instead of queueing
              * it through KxQueueReadyThread, which would corrupt the lists. */
-            InterlockedAnd64((PLONG64)&KiIdleSummary, (LONG64)~Prcb->SetMember);
+            InterlockedAnd64((PLONG64)&KiIdleSummary[0], (LONG64)~Prcb->SetMember);
             Prcb->NextThread = NULL;
             Prcb->CurrentThread = NewThread;
             NewThread->State = Running;

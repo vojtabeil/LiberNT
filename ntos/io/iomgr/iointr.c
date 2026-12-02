@@ -8,7 +8,7 @@
 #include <ntoskrnl.h>
 #include "../ioint.h"
 #include "../pnpio.h"
-#include <reactos/hal/msi.h>
+#include <libernt/hal/msi.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -324,8 +324,10 @@ IopConnectInterruptMessage(
     Status = HalpGetMessageRoutingInfo(&RoutingInfo);
     if (!NT_SUCCESS(Status)) return Status;
 
+    ASSERT(RoutingInfo.TargetProcessors != 0);
     Entry->MessageAddress = RoutingInfo.MessageAddress;
     Entry->MessageData = RoutingInfo.MessageData;
+    Entry->TargetProcessorSet = RoutingInfo.TargetProcessors;
 
     if (Parameters->SpinLock != NULL)
     {
@@ -571,6 +573,7 @@ IoConnectInterruptEx(
         case CONNECT_MESSAGE_BASED:
             return IopConnectInterruptExMessageBased(Parameters);
 
+        /* TODO: CONNECT_MESSAGE_BASED_PASSIVE (passive-level message-based ISRs) is not implemented; it is rejected */
         default:
             return STATUS_INVALID_PARAMETER;
     }

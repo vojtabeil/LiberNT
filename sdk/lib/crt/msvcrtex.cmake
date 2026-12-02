@@ -15,15 +15,6 @@ list(APPEND MSVCRTEX_SOURCE
     stdlib/_recalloc.c
     startup/tlsatexit.c)
 
-if(DLL_EXPORT_VERSION LESS 0x600)
-    list(APPEND MSVCRTEX_SOURCE
-        misc/dbgrpt.cpp
-        stdlib/_invalid_parameter.c
-        stdlib/rand_s.c
-        wstring/mbrtowc.c
-        wstring/wcrtomb.c
-    )
-endif()
 
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
     # Clang performs some optimizations requiring those funtions
@@ -70,53 +61,21 @@ if(ARCH STREQUAL "i386")
             math/i386/aullshr_asm.s
             math/i386/ftoul2_legacy_asm.s)
     endif()
-    if (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+    if(NOT MSVC)
         list(APPEND MSVCRTEX_ASM_SOURCE
             math/i386/ceilf.S
             math/i386/floorf.S)
         list(APPEND MSVCRTEX_SOURCE
             math/i386/sqrtf.c)
     endif()
-    if(MSVC AND DLL_EXPORT_VERSION LESS 0x600)
-        list(APPEND MSVCRTEX_ASM_SOURCE
-            except/i386/__CxxFrameHandler3.s
-            math/i386/ftol2_asm.s
-            math/i386/ftol2_sse_asm.s)
-        list(APPEND MSVCRTEX_SOURCE
-            except/i386/CxxHandleV8Frame.c)
-    endif()
 elseif(ARCH STREQUAL "amd64")
     list(APPEND MSVCRTEX_ASM_SOURCE
         except/amd64/chkstk_ms.s)
-    if(MSVC AND DLL_EXPORT_VERSION LESS 0x600)
-        list(APPEND MSVCRTEX_ASM_SOURCE
-            except/amd64/__CxxFrameHandler3.s
-        )
-    endif()
 elseif(ARCH STREQUAL "arm")
     list(APPEND MSVCRTEX_SOURCE
-        math/arm/__rt_sdiv.c
-        math/arm/__rt_sdiv64_worker.c
-        math/arm/__rt_udiv.c
-        math/arm/__rt_udiv64_worker.c
-        math/arm/__rt_div_worker.h
-        math/arm/__dtoi64.c
-        math/arm/__dtou64.c
-        math/arm/__stoi64.c
-        math/arm/__stou64.c
-        math/arm/__fto64.h
-        math/arm/__i64tod.c
-        math/arm/__u64tod.c
-        math/arm/__i64tos.c
-        math/arm/__u64tos.c
-        math/arm/__64tof.h
-    )
+        math/arm/rt_srsh.c)
     list(APPEND MSVCRTEX_ASM_SOURCE
-        except/arm/chkstk_asm.s
-        math/arm/__rt_sdiv64.s
-        math/arm/__rt_srsh.s
-        math/arm/__rt_udiv64.s
-    )
+        except/arm/chkstk_asm.s)
 endif()
 
 set_source_files_properties(${MSVCRTEX_ASM_SOURCE} PROPERTIES COMPILE_DEFINITIONS "_DLL;_MSVCRTEX_")

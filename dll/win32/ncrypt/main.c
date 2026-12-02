@@ -29,6 +29,13 @@
 #include "winbase.h"
 #include "ncrypt.h"
 #include "bcrypt.h"
+#ifdef __REACTOS__
+#include "wincrypt.h"
+#endif
+#ifdef __REACTOS__
+/* The key spec given at creation, for the copy in the legacy (CryptoAPI) store */
+#define LEGACY_KEYSPEC_PROPERTY L"LiberNT Legacy Key Spec"
+#endif
 #include "ncrypt_internal.h"
 #ifdef __REACTOS__
 #include "keystore.h"
@@ -209,6 +216,12 @@ static struct object *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE pro
         if (!(object = allocate_object(KEY))) return NULL;
 
         object->key.algid = ECDSA_P256;
+#ifdef __REACTOS__
+        set_object_property(object, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)NCRYPT_ECDSA_P256_ALGORITHM,
+                            sizeof(NCRYPT_ECDSA_P256_ALGORITHM));
+        set_object_property(object, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)NCRYPT_ECDSA_ALGORITHM_GROUP,
+                            sizeof(NCRYPT_ECDSA_ALGORITHM_GROUP));
+#endif
         break;
 
 #ifdef __REACTOS__
@@ -438,6 +451,8 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
     }
 
 #ifdef __REACTOS__
+    if (keyspec)
+        set_object_property(object, LEGACY_KEYSPEC_PROPERTY, (BYTE *)&keyspec, sizeof(keyspec));
     if (name && keystore_set_identity(object, name, flags))
     {
         NCryptFreeObject((NCRYPT_HANDLE)object);
@@ -593,6 +608,39 @@ SECURITY_STATUS WINAPI NCryptEnumAlgorithms(NCRYPT_PROV_HANDLE provider, DWORD a
 #endif
 }
 
+SECURITY_STATUS WINAPI NCryptEnumStorageProviders(DWORD *count, NCryptProviderName **list, DWORD flags)
+{
+    static const WCHAR *const providers[] =
+    {
+        MS_KEY_STORAGE_PROVIDER,
+        MS_PLATFORM_KEY_STORAGE_PROVIDER,
+        MS_SMART_CARD_KEY_STORAGE_PROVIDER,
+    };
+    const DWORD total = sizeof(providers) / sizeof(providers[0]);
+    NCryptProviderName *names;
+    DWORD size = 0, i;
+    WCHAR *strings;
+
+    TRACE("(%p, %p, %#lx)\n", count, list, flags);
+
+    if (!count || !list) return NTE_INVALID_PARAMETER;
+    if (flags & ~NCRYPT_SILENT_FLAG) return NTE_BAD_FLAGS;
+    for (i = 0; i < total; i++)
+        size += (lstrlenW(providers[i]) + 1) * sizeof(WCHAR);
+    if (!(names = malloc(total * sizeof(*names) + size))) return NTE_NO_MEMORY;
+    strings = (WCHAR *)(names + total);
+    for (i = 0; i < total; i++)
+    {
+        names[i].pszName = strings;
+        names[i].pszComment = NULL;
+        lstrcpyW(strings, providers[i]);
+        strings += lstrlenW(providers[i]) + 1;
+    }
+    *count = total;
+    *list = names;
+    return ERROR_SUCCESS;
+}
+
 SECURITY_STATUS WINAPI NCryptEnumKeys(NCRYPT_PROV_HANDLE provider, const WCHAR *scope,
                                       NCryptKeyName **key_name, PVOID *enum_state, DWORD flags)
 {
@@ -607,6 +655,110 @@ SECURITY_STATUS WINAPI NCryptEnumKeys(NCRYPT_PROV_HANDLE provider, const WCHAR *
     return NTE_NOT_SUPPORTED;
 #endif
 }
+
+
+#ifdef __REACTOS__
+/*
+ * The legacy (CryptoAPI) key store. NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG puts a copy of an RSA
+ * key into the CryptoAPI container of the same name, and the Microsoft Software Key Storage
+ * Provider opens such a container when it has no CNG key of that name, as Windows' does.
+ */
+
+static SECURITY_STATUS legacy_store_write(struct object *object, DWORD flags)
+{
+    struct object_property *prop = get_object_property(object, LEGACY_KEYSPEC_PROPERTY);
+    DWORD keyspec = prop && prop->value_size == sizeof(DWORD) ? *(DWORD *)prop->value : AT_KEYEXCHANGE;
+    DWORD machine = (object->key.flags & NCRYPT_MACHINE_KEY_FLAG) ? CRYPT_MACHINE_KEYSET : 0;
+    HCRYPTPROV prov;
+    HCRYPTKEY key;
+    ULONG size = 0;
+    BYTE *blob;
+    BOOL ret;
+
+    /* An ephemeral (unnamed) key has no container to mirror; Windows accepts the flag and
+     * writes nothing. SQL Server finalizes its certificate keys this way. */
+    if (!object->key.name) return ERROR_SUCCESS;
+    if (object->key.algid != RSA) return NTE_NOT_SUPPORTED;
+    if (BCryptExportKey(object->key.bcrypt_key, NULL, LEGACY_RSAPRIVATE_BLOB, NULL, 0, &size, 0) ||
+        !(blob = malloc(size)))
+        return NTE_INTERNAL_ERROR;
+    if (BCryptExportKey(object->key.bcrypt_key, NULL, LEGACY_RSAPRIVATE_BLOB, blob, size, &size, 0))
+    {
+        free(blob);
+        return NTE_INTERNAL_ERROR;
+    }
+    if (keyspec == AT_SIGNATURE) ((BLOBHEADER *)blob)->aiKeyAlg = CALG_RSA_SIGN;
+    ret = CryptAcquireContextW(&prov, object->key.name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES,
+                               machine | CRYPT_SILENT | CRYPT_NEWKEYSET);
+    if (!ret && GetLastError() == NTE_EXISTS)
+        ret = CryptAcquireContextW(&prov, object->key.name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES,
+                                   machine | CRYPT_SILENT);
+    if (ret)
+    {
+        ret = CryptImportKey(prov, blob, size, 0, CRYPT_EXPORTABLE, &key);
+        if (ret) CryptDestroyKey(key);
+        CryptReleaseContext(prov, 0);
+    }
+    SecureZeroMemory(blob, size);
+    free(blob);
+    return ret ? ERROR_SUCCESS : NTE_INTERNAL_ERROR;
+}
+
+static SECURITY_STATUS legacy_store_open(NCRYPT_PROV_HANDLE provider, const WCHAR *name, DWORD keyspec, DWORD flags,
+                                         struct object **result)
+{
+    DWORD machine = (flags & NCRYPT_MACHINE_KEY_FLAG) ? CRYPT_MACHINE_KEYSET : 0, len = 0, bitlen, policy;
+    DWORD specs[2] = { keyspec ? keyspec : AT_KEYEXCHANGE, keyspec ? 0 : AT_SIGNATURE };
+    struct object *object;
+    HCRYPTPROV prov;
+    HCRYPTKEY key = 0;
+    BYTE *blob = NULL;
+    NTSTATUS status;
+    unsigned int i;
+
+    if (!CryptAcquireContextW(&prov, name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, machine | CRYPT_SILENT))
+        return NTE_BAD_KEYSET;
+    for (i = 0; i < 2 && !key; i++)
+        if (specs[i] && !CryptGetUserKey(prov, specs[i], &key)) key = 0;
+    if (key && CryptExportKey(key, 0, PRIVATEKEYBLOB, 0, NULL, &len) && (blob = malloc(len)) &&
+        !CryptExportKey(key, 0, PRIVATEKEYBLOB, 0, blob, &len))
+    {
+        free(blob);
+        blob = NULL;
+    }
+    if (key) CryptDestroyKey(key);
+    CryptReleaseContext(prov, 0);
+    if (!blob) return NTE_BAD_KEYSET;
+
+    if (!(object = create_key_object(RSA, provider)))
+    {
+        free(blob);
+        return NTE_NO_MEMORY;
+    }
+    status = BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, NULL, LEGACY_RSAPRIVATE_BLOB, &object->key.bcrypt_key,
+                                 blob, len, 0);
+    bitlen = ((RSAPUBKEY *)(blob + sizeof(BLOBHEADER)))->bitlen;
+    SecureZeroMemory(blob, len);
+    free(blob);
+    if (status)
+    {
+        NCryptFreeObject((NCRYPT_HANDLE)object);
+        return map_ntstatus(status);
+    }
+    policy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+    set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
+    set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
+    set_object_property(object, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&policy, sizeof(policy));
+    if (keystore_set_identity(object, name, flags & NCRYPT_MACHINE_KEY_FLAG))
+    {
+        NCryptFreeObject((NCRYPT_HANDLE)object);
+        return NTE_NO_MEMORY;
+    }
+    object->key.finalized = TRUE;
+    *result = object;
+    return ERROR_SUCCESS;
+}
+#endif
 
 SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
 {
@@ -636,6 +788,15 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
         return ERROR_SUCCESS;
     }
 #endif
+    if (object->key.imported)
+    {
+        /* Imported with NCRYPT_DO_NOT_FINALIZE_FLAG: the key pair already exists. */
+        if (object->key.finalized) return NTE_BAD_KEY_STATE;
+        if (object->key.name && (ret = keystore_save(object))) return ret;
+        if ((flags & NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG) && (ret = legacy_store_write(object, flags))) return ret;
+        object->key.finalized = TRUE;
+        return ERROR_SUCCESS;
+    }
     if (!(prop = get_object_property(object, NCRYPT_LENGTH_PROPERTY))) return NTE_INVALID_HANDLE;
     key_length = *(DWORD *)prop->value;
     status = BCryptSetProperty(object->key.bcrypt_key, BCRYPT_KEY_LENGTH, (UCHAR *)&key_length, sizeof(key_length), 0);
@@ -654,6 +815,7 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
 
 #ifdef __REACTOS__
     if (object->key.name && (ret = keystore_save(object))) return ret;
+    if ((flags & NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG) && (ret = legacy_store_write(object, flags))) return ret;
     object->key.finalized = TRUE;
 #endif
     return ERROR_SUCCESS;
@@ -807,16 +969,42 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
         FIXME("Parameter information not implemented\n");
         return NTE_NOT_SUPPORTED;
     }
-    if (flags == NCRYPT_SILENT_FLAG)
-    {
-        FIXME("Silent flag not implemented\n");
-    }
-    else if (flags)
+    /* NCRYPT_DO_NOT_FINALIZE_FLAG: the caller sets properties and calls NCryptFinalizeKey. */
+    if (flags & ~(NCRYPT_SILENT_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG | NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG))
     {
         WARN("Invalid flags %#lx\n", flags);
         return NTE_BAD_FLAGS;
     }
     if (!header) return NTE_INVALID_PARAMETER;
+
+    /* CryptoAPI PUBLICKEYBLOB / PRIVATEKEYBLOB (BLOBHEADER + RSAPUBKEY): the blob type says what it
+     * is, the first bytes are not a BCRYPT_KEY_BLOB magic. SQL Server imports certificate public
+     * keys this way to verify module signatures. */
+    if (type && (!wcscmp(type, LEGACY_RSAPUBLIC_BLOB) || !wcscmp(type, LEGACY_RSAPRIVATE_BLOB)))
+    {
+        const RSAPUBKEY *rsa = (const RSAPUBKEY *)(data + sizeof(BLOBHEADER));
+        DWORD bits;
+        NTSTATUS status;
+
+        if (datasize < sizeof(BLOBHEADER) + sizeof(RSAPUBKEY)) return NTE_BAD_DATA;
+        bits = rsa->bitlen;
+        if (!(object = create_key_object(RSA, provider))) return NTE_NO_MEMORY;
+        status = BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, NULL, type, &object->key.bcrypt_key, data, datasize, 0);
+        if (status != STATUS_SUCCESS)
+        {
+            WARN("Error importing legacy key blob %#lx\n", status);
+            free(object);
+            return map_ntstatus(status);
+        }
+        set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bits, sizeof(bits));
+        set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bits, sizeof(bits));
+#ifdef __REACTOS__
+        object->key.imported = TRUE;
+        object->key.finalized = !(flags & NCRYPT_DO_NOT_FINALIZE_FLAG);
+#endif
+        *handle = (NCRYPT_KEY_HANDLE)object;
+        return ERROR_SUCCESS;
+    }
 
     switch(header->Magic)
     {
@@ -844,7 +1032,8 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
         set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
         set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
 #ifdef __REACTOS__
-        object->key.finalized = TRUE;
+        object->key.imported = TRUE;
+        object->key.finalized = !(flags & NCRYPT_DO_NOT_FINALIZE_FLAG);
 #endif
         break;
     }
@@ -965,7 +1154,15 @@ SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HAN
     if (!key || !name) return NTE_INVALID_PARAMETER;
     if (flags & ~(NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG)) return NTE_BAD_FLAGS;
     *key = 0;
-    if ((ret = keystore_read(name, !!(flags & NCRYPT_MACHINE_KEY_FLAG), &record))) return ret;
+    if ((ret = keystore_read(name, !!(flags & NCRYPT_MACHINE_KEY_FLAG), &record)))
+    {
+        if (ret == NTE_BAD_KEYSET && !legacy_store_open(provider, name, keyspec, flags, &object))
+        {
+            *key = (NCRYPT_KEY_HANDLE)object;
+            return ERROR_SUCCESS;
+        }
+        return ret;
+    }
     if (!lstrcmpiW(record.algorithm, NCRYPT_RSA_ALGORITHM)) algid = RSA;
     else if (!lstrcmpiW(record.algorithm, NCRYPT_ECDSA_P256_ALGORITHM)) algid = ECDSA_P256;
     else if (symmetric_from_name(record.algorithm)) algid = symmetric_from_name(record.algorithm)->algid;

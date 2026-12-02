@@ -14,6 +14,12 @@
 LIST_ENTRY PopShutdownQueue;
 KGUARDED_MUTEX PopShutdownListMutex;
 BOOLEAN PopShutdownListAvailable = FALSE;
+typedef struct _POP_SHUTDOWN_WAIT_ENTRY
+{
+    struct _POP_SHUTDOWN_WAIT_ENTRY *NextEntry;
+    PETHREAD Thread;
+} POP_SHUTDOWN_WAIT_ENTRY, *PPOP_SHUTDOWN_WAIT_ENTRY;
+
 PPOP_SHUTDOWN_WAIT_ENTRY PopShutdownThreadList = NULL;
 ULONG PopShutdownPowerOffPolicy = 0;
 KEVENT PopShutdownEvent;
@@ -246,6 +252,67 @@ PoRequestShutdownWait(
     return Status;
 }
 
+VOID
+NTAPI
+PopRemoveShutdownWait(
+    _In_ PETHREAD Thread)
+{
+    PPOP_SHUTDOWN_WAIT_ENTRY *Link;
+    PPOP_SHUTDOWN_WAIT_ENTRY Removed = NULL;
+    PPOP_SHUTDOWN_WAIT_ENTRY Entry;
+
+    PAGED_CODE();
+
+    KeAcquireGuardedMutex(&PopShutdownListMutex);
+    Link = &PopShutdownThreadList;
+    while (*Link != NULL)
+    {
+        Entry = *Link;
+        if (Entry->Thread == Thread)
+        {
+            *Link = Entry->NextEntry;
+            Entry->NextEntry = Removed;
+            Removed = Entry;
+        }
+        else
+        {
+            Link = &Entry->NextEntry;
+        }
+    }
+    KeReleaseGuardedMutex(&PopShutdownListMutex);
+
+    while (Removed != NULL)
+    {
+        Entry = Removed;
+        Removed = Entry->NextEntry;
+        ObDereferenceObject(Entry->Thread);
+        ExFreePoolWithTag(Entry, 'wPoP');
+    }
+}
+
+static
+VOID
+PopHoldUserThreads(VOID)
+{
+    PETHREAD CurrentThread = PsGetCurrentThread();
+    PEPROCESS Process;
+    PETHREAD Thread;
+
+    PAGED_CODE();
+    ASSERT(PopShutdownStarted != FALSE);
+
+    for (Process = PsGetNextProcess(NULL); Process != NULL; Process = PsGetNextProcess(Process))
+    {
+        for (Thread = PsGetNextProcessThread(Process, NULL);
+             Thread != NULL;
+             Thread = PsGetNextProcessThread(Process, Thread))
+        {
+            if (Thread != CurrentThread && !Thread->SystemThread)
+                (VOID)PsSuspendThread(Thread, NULL);
+        }
+    }
+}
+
 /*
  * Stops the machine with everything in order: what asked to run runs, the
  * volumes are written out, the devices are told, and then it is over.
@@ -270,6 +337,8 @@ PopGracefulShutdown(
 
     DPRINT1("Shutdown: notifying the drivers registered for shutdown\n");
     IoShutdownSystem(0);
+    DPRINT1("Shutdown: holding the user-mode threads\n");
+    PopHoldUserThreads();
     DPRINT1("Shutdown: flushing the registry\n");
     PopRecordShutdownTime();
     CmShutdownSystem();

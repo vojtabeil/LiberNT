@@ -224,7 +224,9 @@ KiInsertQueueApc(
     if (Apc->ApcStateIndex != Thread->ApcStateIndex)
         return;
 
-    KiAcquireDispatcherLockAtSynchLevel();
+
+    /* A thread about to wait looks for this APC under the same lock before it commits, so one of the two sees the other */
+    KiAcquireThreadLock(Thread);
 
     if (ApcMode == KernelMode)
     {
@@ -247,7 +249,7 @@ KiInsertQueueApc(
         KiUnwaitThread(Thread, STATUS_USER_APC, PriorityBoost);
     }
 
-    KiReleaseDispatcherLockFromSynchLevel();
+    KiReleaseThreadLock(Thread);
 
     KiRequestApcInterrupt(RequestInterrupt, (UCHAR)Thread->NextProcessor);
 }
@@ -267,6 +269,7 @@ KeInsertQueueApc(
 {
     KLOCK_QUEUE_HANDLE ApcLock;
     PKTHREAD Thread = Apc->Thread;
+    KPROCESSOR_MODE ApcMode = Apc->ApcMode;
     BOOLEAN Inserted = FALSE;
 
     ASSERT_APC(Apc);
@@ -286,6 +289,17 @@ KeInsertQueueApc(
 
     /* Whatever the insertion readied is dispatched on the way out */
     KiExitDispatcher(ApcLock.OldIrql);
+
+    /* A kernel APC for the calling thread at PASSIVE_LEVEL runs before this returns, not when the interrupt it asked for arrives */
+    if (Inserted &&
+        (Thread == KeGetCurrentThread()) &&
+        (ApcLock.OldIrql == PASSIVE_LEVEL) &&
+        (ApcMode == KernelMode) &&
+        (Thread->SpecialApcDisable == 0) &&
+        Thread->ApcState.KernelApcPending)
+    {
+        KiCheckForKernelApcDelivery();
+    }
 
     return Inserted;
 }
@@ -307,7 +321,7 @@ KeRemoveQueueApc(
     ASSERT_APC(Apc);
 
     KiAcquireApcLockRaiseToSynch(Thread, &ApcLock);
-    KiAcquireDispatcherLockAtSynchLevel();
+    KiAcquireThreadLock(Thread);
 
     Inserted = Apc->Inserted;
     if (Inserted)
@@ -324,7 +338,7 @@ KeRemoveQueueApc(
         }
     }
 
-    KiReleaseDispatcherLockFromSynchLevel();
+    KiReleaseThreadLock(Thread);
     KiReleaseApcLockFromSynchLevel(&ApcLock);
     KiExitDispatcher(ApcLock.OldIrql);
 

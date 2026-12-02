@@ -16,6 +16,7 @@ PHANDLE_TABLE ObpKernelHandleTable = NULL;
 /* The handle database grows in steps so a popular object does not reallocate
  * on every open. */
 #define OBP_HANDLE_DATABASE_STEP 4
+#define OBP_RESERVED_ACCESS_BITS 0x0CE00000UL
 
 /* PROCESS HANDLE TABLES ******************************************************/
 
@@ -408,30 +409,30 @@ ObpChargeHandleCachedReferencesLocked(IN PHANDLE_TABLE HandleTable,
 }
 
 static
-VOID
+HANDLE
 NTAPI
-ObpChargeHandleCachedReferences(IN PHANDLE_TABLE HandleTable,
-                                IN HANDLE Handle,
-                                IN POBJECT_HEADER ObjectHeader)
+ObpInsertHandleEntry(IN PHANDLE_TABLE HandleTable,
+                     IN PHANDLE_TABLE_ENTRY NewEntry,
+                     IN POBJECT_HEADER ObjectHeader)
 {
-#if (NTDDI_VERSION >= NTDDI_WIN8)
     PHANDLE_TABLE_ENTRY HandleEntry;
+    HANDLE Handle;
 
     PAGED_CODE();
+    ASSERT(ObpGetHandleObject(NewEntry) == ObjectHeader);
+
+    /* The entry stays locked until its references are charged, or a close of the new value finds it uncharged */
     KeEnterCriticalRegion();
-    HandleEntry = ExMapHandleToPointer(HandleTable, Handle);
-    ASSERT(HandleEntry != NULL);
-    if (HandleEntry)
+    Handle = ExCreateLockedHandle(HandleTable, NewEntry, &HandleEntry);
+    if (Handle != NULL)
     {
+        ASSERT(HandleEntry != NULL);
         ObpChargeHandleCachedReferencesLocked(HandleTable, Handle, HandleEntry, ObjectHeader);
         ExUnlockHandleTableEntry(HandleTable, HandleEntry);
     }
     KeLeaveCriticalRegion();
-#else
-    UNREFERENCED_PARAMETER(HandleTable);
-    UNREFERENCED_PARAMETER(Handle);
-    UNREFERENCED_PARAMETER(ObjectHeader);
-#endif
+
+    return Handle;
 }
 
 VOID
@@ -741,9 +742,11 @@ ObpIncrementHandleCount(
         else if (AccessMode != KernelMode && CheckObjectAccess &&
                  OpenReason == ObOpenHandle &&
                  AccessState->RemainingDesiredAccess == 0 &&
-                 AccessState->PreviouslyGrantedAccess == 0)
+                 AccessState->PreviouslyGrantedAccess == 0 &&
+                 (ObjectType->TypeInfo.SecurityProcedure != SeDefaultObjectMethod ||
+                  ExGetObjectFastReference(*(PEX_FAST_REF)&Header->SecurityDescriptor) != NULL))
         {
-            /* An open for no access at all is refused, though a duplicate may carry none */
+            /* An open for no access at all is refused unless nothing secures the object; a duplicate may carry none */
             return STATUS_ACCESS_DENIED;
         }
         else if (AccessMode != KernelMode && CheckObjectAccess &&
@@ -1035,7 +1038,7 @@ ObpCreateHandleWorker(
         return STATUS_PROCESS_IS_TERMINATING;
     }
 
-    Handle = ExCreateHandle(Table, &NewEntry);
+    Handle = ObpInsertHandleEntry(Table, &NewEntry, Header);
     if (Handle == NULL)
     {
         InterlockedExchangeAddSizeT(&Header->PointerCount,
@@ -1043,8 +1046,6 @@ ObpCreateHandleWorker(
         ObpRollbackHandleCount(Header, FoundType, PsGetCurrentProcess());
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    ObpChargeHandleCachedReferences(Table, Handle, Header);
 
     if (KernelHandle) Handle = ObMarkHandleAsKernelHandle(Handle);
 
@@ -1169,7 +1170,7 @@ ObpCreateUnnamedHandleWorker(
     }
 
     Table = ObpTableForNewHandle(HandleAttributes, AccessMode, &KernelHandle);
-    Handle = (Table != NULL) ? ExCreateHandle(Table, &NewEntry) : NULL;
+    Handle = (Table != NULL) ? ObpInsertHandleEntry(Table, &NewEntry, Header) : NULL;
 
     if (Handle == NULL)
     {
@@ -1181,8 +1182,6 @@ ObpCreateUnnamedHandleWorker(
         return (Table != NULL) ? STATUS_INSUFFICIENT_RESOURCES :
                                  STATUS_PROCESS_IS_TERMINATING;
     }
-
-    ObpChargeHandleCachedReferences(Table, Handle, Header);
 
     if (KernelHandle) Handle = ObMarkHandleAsKernelHandle(Handle);
 
@@ -1588,6 +1587,35 @@ ObClearProcessHandleTable(
     ObDereferenceProcessHandleTable(Process);
 }
 
+static
+BOOLEAN
+ObpHandleListInheritable(
+    _In_ PHANDLE_TABLE ParentTable,
+    _In_reads_(HandleCount) const HANDLE *HandleList,
+    _In_ SIZE_T HandleCount)
+{
+    PHANDLE_TABLE_ENTRY HandleEntry;
+    BOOLEAN Inheritable = TRUE;
+    SIZE_T Index;
+
+    PAGED_CODE();
+
+    KeEnterCriticalRegion();
+    for (Index = 0; Inheritable && Index < HandleCount; Index++)
+    {
+        HandleEntry = ExMapHandleToPointer(ParentTable, HandleList[Index]);
+        Inheritable = FALSE;
+        if (HandleEntry != NULL)
+        {
+            Inheritable = (HandleEntry->ObAttributes & OBJ_INHERIT) != 0;
+            ExUnlockHandleTableEntry(ParentTable, HandleEntry);
+        }
+    }
+    KeLeaveCriticalRegion();
+
+    return Inheritable;
+}
+
 NTSTATUS
 NTAPI
 ObInitProcess(
@@ -1613,6 +1641,12 @@ ObInitProcess(
 
     ParentTable = ObReferenceProcessHandleTable(Parent);
     if (ParentTable == NULL) return STATUS_PROCESS_IS_TERMINATING;
+
+    if (HandleList != NULL && !ObpHandleListInheritable(ParentTable, HandleList, HandleCount))
+    {
+        ObDereferenceProcessHandleTable(Parent);
+        return STATUS_INVALID_PARAMETER;
+    }
 
     /* Every inheritable handle comes across first. The parent's table stays
      * referenced until the new one is finished with, because the filter and
@@ -2403,6 +2437,15 @@ ObDuplicateObject(
         return STATUS_SUCCESS;
     }
 
+    /* Reserved access bits refuse the duplicate before any type or privilege check */
+    if (!(Options & DUPLICATE_SAME_ACCESS) && (DesiredAccess & OBP_RESERVED_ACCESS_BITS) != 0)
+    {
+        if (Options & DUPLICATE_CLOSE_SOURCE)
+            ObpCloseSourceHandle(SourceProcess, SourceHandle, PreviousMode);
+        ObDereferenceObject(Object);
+        return STATUS_ACCESS_DENIED;
+    }
+
     /* A handle the kernel asks for of its own goes in the kernel's table,
      * wherever the target process is */
     TargetTable = ObpTableForNewHandle(HandleAttributes,
@@ -2545,14 +2588,12 @@ ObDuplicateObject(
             Attached = TRUE;
         }
 
-        NewHandle = ExCreateHandle(TargetTable, &NewEntry);
+        NewHandle = ObpInsertHandleEntry(TargetTable, &NewEntry, Header);
 
         if (Attached) KeUnstackDetachProcess(&ApcState);
 
         if (NewHandle != NULL)
         {
-            ObpChargeHandleCachedReferences(TargetTable, NewHandle, Header);
-
             if ((HandleAttributes & OBJ_KERNEL_HANDLE) &&
                 TargetTable == ObpKernelHandleTable)
             {

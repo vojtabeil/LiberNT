@@ -25,6 +25,37 @@ static VOID DxgkHotPlugWorkTestCoalescing(VOID)
     ok_eq_long(Active, 0);
 }
 
+static VOID DxgkHotPlugWorkTestDrainWithoutRebuild(VOID)
+{
+    volatile LONG64 Generation = 0;
+    volatile LONG Active = 0;
+    LONG64 Rebuilt = 0;
+
+    ok_bool_false(DxgkHotPlugWorkCoreNeedsRebuildLocked(&Generation, Rebuilt), "a connection-change drain alone needs no rebuild");
+    ok_bool_true(DxgkHotPlugWorkCoreTryActivateLocked(&Active), "a drain request activates the worker");
+    ok_bool_true(DxgkHotPlugWorkCoreCompleteLocked(&Generation, &Active, Generation, TRUE), "the drain retires without a new generation");
+    ok_eq_long(Active, 0);
+    { LONGLONG Observed = DxgkHotPlugWorkCorePublishLocked(&Generation); ok_eq_longlong(Observed, 1); }
+    ok_bool_true(DxgkHotPlugWorkCoreNeedsRebuildLocked(&Generation, Rebuilt), "a topology change needs a rebuild");
+    Rebuilt = Generation;
+    ok_bool_false(DxgkHotPlugWorkCoreNeedsRebuildLocked(&Generation, Rebuilt), "a rebuilt generation is not rebuilt again");
+}
+
+static VOID DxgkHotPlugWorkTestRebuildAwaitsEnumeration(VOID)
+{
+    volatile LONG64 Epoch = 0;
+    volatile LONG Enumerated = 0;
+    volatile LONG64 Generation = 0;
+    LONG64 ExpectedEpoch;
+
+    { LONGLONG Observed = DxgkHotPlugWorkCorePublishLocked(&Generation); ok_eq_longlong(Observed, 1); }
+    ok_bool_true(DxgkHotPlugWorkCoreAwaitsEnumerationLocked(&Enumerated), "a rebuild before the first child enumeration is left to it");
+    ExpectedEpoch = DxgkHotPlugWorkCoreBeginEnumerationEpochLocked(&Epoch, &Enumerated);
+    ok_bool_true(DxgkHotPlugWorkCoreAwaitsEnumerationLocked(&Enumerated), "a rebuild during a child enumeration is left to it");
+    ok_bool_true(DxgkHotPlugWorkCorePublishEnumerationLocked(&Epoch, &Enumerated, ExpectedEpoch), "the enumeration publishes its children");
+    ok_bool_false(DxgkHotPlugWorkCoreAwaitsEnumerationLocked(&Enumerated), "a rebuild after the enumeration runs");
+}
+
 static VOID DxgkHotPlugWorkTestLifecycleClose(VOID)
 {
     volatile LONG64 Generation = 7;
@@ -96,12 +127,77 @@ static VOID DxgkHotPlugWorkTestBoundedRetry(VOID)
     ok_bool_false(DxgkHotPlugWorkCoreShouldRetry(STATUS_NOT_SUPPORTED, 0), "permanent failures are not retried");
 }
 
+static VOID DxgkHotPlugWorkTestDesktopOutput(VOID)
+{
+    ok_bool_false(DxgkHotPlugWorkCorePrefersOutput(FALSE, TRUE, 9, TRUE, TRUE, 3), "a newly connected output does not take the desktop from the output showing it");
+    ok_bool_true(DxgkHotPlugWorkCorePrefersOutput(TRUE, FALSE, 1, FALSE, TRUE, 5), "the output the topology drives keeps the desktop");
+    ok_bool_true(DxgkHotPlugWorkCorePrefersOutput(FALSE, TRUE, 1, FALSE, FALSE, 5), "an output with an EDID wins among undriven outputs");
+    ok_bool_true(DxgkHotPlugWorkCorePrefersOutput(FALSE, TRUE, 7, FALSE, TRUE, 5), "the last connected output wins among equal undriven outputs");
+    ok_bool_false(DxgkHotPlugWorkCorePrefersOutput(TRUE, TRUE, 5, TRUE, TRUE, 5), "an equal output does not replace the chosen one");
+}
+
+static VOID DxgkHotPlugWorkTestPathImportance(VOID)
+{
+    ok_eq_ulong(DxgkHotPlugWorkCorePathImportance(0), 1UL);
+    ok_eq_ulong(DxgkHotPlugWorkCorePathImportance(1), 2UL);
+    ok_eq_ulong(DxgkHotPlugWorkCorePathImportance(15), 16UL);
+}
+
+static VOID DxgkHotPlugWorkTestExtendSource(VOID)
+{
+    ok_eq_ulong(DxgkHotPlugWorkCoreExtraPathSource(1, 4), 1UL);
+    ok_eq_ulong(DxgkHotPlugWorkCoreExtraPathSource(3, 4), 3UL);
+    ok_eq_ulong(DxgkHotPlugWorkCoreExtraPathSource(1, 1), 0UL);
+    ok_eq_ulong(DxgkHotPlugWorkCoreExtraPathSource(4, 4), 0UL);
+}
+
+static VOID DxgkHotPlugWorkTestSourcePrimary(VOID)
+{
+    ok_bool_true(DxgkHotPlugWorkCoreSourceHasOwnPrimary(1, 0, 4, 16), "a further source has a primary of its own");
+    ok_bool_true(DxgkHotPlugWorkCoreSourceHasOwnPrimary(3, 0, 4, 16), "every further source has one");
+    ok_bool_false(DxgkHotPlugWorkCoreSourceHasOwnPrimary(0, 0, 4, 16), "the desktop source keeps the shared primary");
+    ok_bool_false(DxgkHotPlugWorkCoreSourceHasOwnPrimary(2, 2, 4, 16), "the source holding the shared primary has no second one");
+    ok_bool_false(DxgkHotPlugWorkCoreSourceHasOwnPrimary(4, 0, 4, 16), "a source the adapter does not have gets none");
+    ok_bool_false(DxgkHotPlugWorkCoreSourceHasOwnPrimary(16, 0, 32, 16), "a source beyond the primary table gets none");
+}
+
+static VOID DxgkHotPlugWorkTestDisplayChangeNotice(VOID)
+{
+    ok_bool_false(DxgkHotPlugWorkCoreNotifiesDisplayChange(TRUE, FALSE, TRUE, FALSE, FALSE), "the same monitor on the same paths and size changes nothing for the session");
+    ok_bool_true(DxgkHotPlugWorkCoreNotifiesDisplayChange(TRUE, TRUE, TRUE, FALSE, FALSE), "a monitor connection is announced once");
+    ok_bool_true(DxgkHotPlugWorkCoreNotifiesDisplayChange(TRUE, TRUE, FALSE, FALSE, FALSE), "a monitor connection is announced even before the desktop has a size");
+    ok_bool_true(DxgkHotPlugWorkCoreNotifiesDisplayChange(TRUE, FALSE, TRUE, TRUE, FALSE), "a path joining or leaving the desktop is a display change");
+    ok_bool_true(DxgkHotPlugWorkCoreNotifiesDisplayChange(TRUE, FALSE, TRUE, FALSE, TRUE), "a new desktop size is a display change");
+    ok_bool_false(DxgkHotPlugWorkCoreNotifiesDisplayChange(TRUE, FALSE, FALSE, TRUE, TRUE), "an adapter with no output left keeps its desktop mode without a notice");
+    ok_bool_false(DxgkHotPlugWorkCoreNotifiesDisplayChange(FALSE, TRUE, TRUE, TRUE, TRUE), "nothing is announced without a committed VidPN");
+}
+
+static VOID DxgkHotPlugWorkTestConnectorChangeBeforeStart(VOID)
+{
+    volatile LONG Pending = 1;
+
+    ok_bool_false(DxgkHotPlugWorkCoreTakeConnectorChange(&Pending, FALSE), "a starting adapter does not take the change");
+    ok_eq_long(Pending, 1L);
+    ok_bool_true(DxgkHotPlugWorkCoreTakeConnectorChange(&Pending, TRUE), "a started adapter takes the change");
+    ok_eq_long(Pending, 0L);
+    ok_bool_false(DxgkHotPlugWorkCoreTakeConnectorChange(&Pending, TRUE), "nothing pending, nothing taken");
+    ok_eq_long(Pending, 0L);
+}
+
 START_TEST(DxgkHotPlugWork)
 {
     DxgkHotPlugWorkTestCoalescing();
+    DxgkHotPlugWorkTestDrainWithoutRebuild();
+    DxgkHotPlugWorkTestRebuildAwaitsEnumeration();
     DxgkHotPlugWorkTestLifecycleClose();
     DxgkHotPlugWorkTestEnumerationEpoch();
     DxgkHotPlugWorkTestZeroPresentEnumeration();
     DxgkHotPlugWorkTestStopRecoveryOrdering();
     DxgkHotPlugWorkTestBoundedRetry();
+    DxgkHotPlugWorkTestDesktopOutput();
+    DxgkHotPlugWorkTestPathImportance();
+    DxgkHotPlugWorkTestExtendSource();
+    DxgkHotPlugWorkTestSourcePrimary();
+    DxgkHotPlugWorkTestDisplayChangeNotice();
+    DxgkHotPlugWorkTestConnectorChangeBeforeStart();
 }

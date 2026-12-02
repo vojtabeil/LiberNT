@@ -133,42 +133,6 @@ const ULONG_PTR MmProtectToPteMaskKernel[32] =
     PTE_EXECUTE_KERNEL_WC     | PTE_WRITECOMBINED_CACHE,
 };
 
-const ULONG MmProtectToValue[32] =
-{
-    PAGE_NOACCESS,
-    PAGE_READONLY,
-    PAGE_EXECUTE,
-    PAGE_EXECUTE_READ,
-    PAGE_READWRITE,
-    PAGE_WRITECOPY,
-    PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY,
-    PAGE_NOACCESS,
-    PAGE_NOCACHE | PAGE_READONLY,
-    PAGE_NOCACHE | PAGE_EXECUTE,
-    PAGE_NOCACHE | PAGE_EXECUTE_READ,
-    PAGE_NOCACHE | PAGE_READWRITE,
-    PAGE_NOCACHE | PAGE_WRITECOPY,
-    PAGE_NOCACHE | PAGE_EXECUTE_READWRITE,
-    PAGE_NOCACHE | PAGE_EXECUTE_WRITECOPY,
-    PAGE_NOACCESS,
-    PAGE_GUARD | PAGE_READONLY,
-    PAGE_GUARD | PAGE_EXECUTE,
-    PAGE_GUARD | PAGE_EXECUTE_READ,
-    PAGE_GUARD | PAGE_READWRITE,
-    PAGE_GUARD | PAGE_WRITECOPY,
-    PAGE_GUARD | PAGE_EXECUTE_READWRITE,
-    PAGE_GUARD | PAGE_EXECUTE_WRITECOPY,
-    PAGE_NOACCESS,
-    PAGE_WRITECOMBINE | PAGE_READONLY,
-    PAGE_WRITECOMBINE | PAGE_EXECUTE,
-    PAGE_WRITECOMBINE | PAGE_EXECUTE_READ,
-    PAGE_WRITECOMBINE | PAGE_READWRITE,
-    PAGE_WRITECOMBINE | PAGE_WRITECOPY,
-    PAGE_WRITECOMBINE | PAGE_EXECUTE_READWRITE,
-    PAGE_WRITECOMBINE | PAGE_EXECUTE_WRITECOPY
-};
-
 ULONG_PTR MmGlobalKernelPageDirectory[4096];
 
 /*
@@ -695,6 +659,7 @@ KeStartAllProcessors(
     VOID)
 {
 #ifndef CONFIG_SMP
+    KiArm64EnableKvaShadow();
     return;
 #else
     PVOID KernelStack = NULL;
@@ -742,7 +707,7 @@ KeStartAllProcessors(
     if ((KeBootprocSpecified != 0) && (KeBootprocSpecified < MaximumProcessors))
         MaximumProcessors = KeBootprocSpecified;
 
-    DPRINT1("[arm64] KeStartAllProcessors: Max=%lu (numproc=%lu bootproc=%lu)\n",
+    DPRINT("[arm64] KeStartAllProcessors: Max=%lu (numproc=%lu bootproc=%lu)\n",
             MaximumProcessors, KeNumprocSpecified, KeBootprocSpecified);
 
     /* Start from processor 1 since BSP (processor 0) is already running */
@@ -853,7 +818,7 @@ KeStartAllProcessors(
             /* Call HAL to start the processor */
             if (!HalStartNextProcessor(KeLoaderBlock, ProcessorState))
             {
-                DPRINT1("[arm64] KeStartAllProcessors: HalStartNextProcessor failed for CPU %lu\n",
+                DPRINT("[arm64] KeStartAllProcessors: HalStartNextProcessor failed for CPU %lu\n",
                         ProcessorCount);
                 break;
             }
@@ -882,7 +847,7 @@ KeStartAllProcessors(
                 }
             }
 
-            DPRINT1("[arm64] KeStartAllProcessors: CPU %lu started successfully\n",
+            DPRINT("[arm64] KeStartAllProcessors: CPU %lu started successfully\n",
                     ProcessorCount);
 
             APInfo = NULL;
@@ -907,19 +872,20 @@ KeStartAllProcessors(
     if (PanicStack)
         MmDeleteKernelStack(PanicStack, FALSE);
 
-    DPRINT1("[arm64] KeStartAllProcessors: Successfully started %lu APs\n", ProcessorCount);
+    DPRINT("[arm64] KeStartAllProcessors: Successfully started %lu APs\n", ProcessorCount);
 
     KiArm64FinalizeNumaTopology();
     KiArm64FinalizeSmtTopology();
+    KiArm64EnableKvaShadow();
 
     {
         extern KSCHEDULER_SUBNODE KiNode0SubNode;
         ULONG HighestCpu;
-        KiNode0SubNode.Affinity = KeActiveProcessors;
-        KiNode0SubNode.SiblingMask = KeActiveProcessors;
-        KiNode0SubNode.NonParkedSet = KeActiveProcessors;
+        KiNode0SubNode.Affinity = KeActiveProcessors.Bitmap[0];
+        KiNode0SubNode.SiblingMask = KeActiveProcessors.Bitmap[0];
+        KiNode0SubNode.NonParkedSet = KeActiveProcessors.Bitmap[0];
         KiNode0SubNode.Lowest = 0;
-        if (BitScanReverseAffinity(&HighestCpu, KeActiveProcessors))
+        if (BitScanReverseAffinity(&HighestCpu, KeActiveProcessors.Bitmap[0]))
             KiNode0SubNode.Highest = HighestCpu;
     }
 

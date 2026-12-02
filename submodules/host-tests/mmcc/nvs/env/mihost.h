@@ -53,6 +53,7 @@ typedef struct _LOADER_PARAMETER_BLOCK_HOST *PLOADER_PARAMETER_BLOCK;
 #define STATUS_ACCESS_VIOLATION          ((NTSTATUS)0xC0000005)
 #define STATUS_IN_PAGE_ERROR             ((NTSTATUS)0xC0000006)
 #define STATUS_INVALID_PARAMETER         ((NTSTATUS)0xC000000D)
+#define STATUS_ACCESS_DENIED             ((NTSTATUS)0xC0000022)
 #define STATUS_INVALID_PARAMETER_4       ((NTSTATUS)0xC00000F2)
 #define STATUS_NO_MEMORY                 ((NTSTATUS)0xC0000017)
 #define STATUS_CONFLICTING_ADDRESSES     ((NTSTATUS)0xC0000018)
@@ -216,6 +217,7 @@ VOID MiHostWindowRelease(PVOID Window, ULONG Slot);
 #define MI_WINDOW_SLOT(w, p)            MiHostWindowSlot((w), (p))
 #define MI_WINDOW_RELEASE(w, s)         MiHostWindowRelease((w), (s))
 #define MI_ASSERT(e)                    do { if (!(e)) { fprintf(stderr, "MI_ASSERT %s:%d %s\n", __FILE__, __LINE__, #e); abort(); } } while (0)
+#define ASSERT(e)                       MI_ASSERT(e)
 #define MI_FAULT_READ_AHEAD()           MiHostReadClusterSize
 
 static inline void MiHostAcquireShared(PMI_RWLOCK Lock)

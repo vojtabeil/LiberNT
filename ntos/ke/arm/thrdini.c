@@ -1,259 +1,200 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         BSD - See COPYING.ARM in the top level directory
- * FILE:            ntoskrnl/ke/arm/thrdini.c
- * PURPOSE:         Implements thread context setup and startup for ARM machines
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     ARMv7 thread context creation and context switch
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
-/* INCLUDES *******************************************************************/
-
 #include <ntoskrnl.h>
+#include "kiarm.h"
 #define NDEBUG
 #include <debug.h>
 
-/* GLOBALS ********************************************************************/
-
-typedef struct _KSWITCHFRAME
+/*
+ * Kernel stack of a thread that has not run yet:
+ *
+ *   InitialStack -> [ KI_ARM_TRAP_RECORD ]   user threads only
+ *                   [ KI_ARM_START_FRAME ]   popped by KiThreadStartup
+ *   KernelStack  -> [ KI_ARM_SWITCH_FRAME ]  Lr = KiThreadStartup
+ */
+typedef struct _KI_ARM_SWITCH_FRAME
 {
-    PVOID ExceptionList;
-    BOOLEAN ApcBypassDisable;
-    PVOID RetAddr;
-} KSWITCHFRAME, *PKSWITCHFRAME;
+    ULONGLONG D[8];
+    ULONG ApcBypass;
+    ULONG R[8];
+    ULONG Lr;
+} KI_ARM_SWITCH_FRAME, *PKI_ARM_SWITCH_FRAME;
 
-typedef struct _KUINIT_FRAME
+typedef struct _KI_ARM_START_FRAME
 {
-    KEXCEPTION_FRAME CtxSwitchFrame;
-    KEXCEPTION_FRAME ExceptionFrame;
-    KTRAP_FRAME TrapFrame;
-} KUINIT_FRAME, *PKUINIT_FRAME;
+    ULONG SystemRoutine;
+    ULONG StartRoutine;
+    ULONG StartContext;
+    ULONG Reserved;
+} KI_ARM_START_FRAME, *PKI_ARM_START_FRAME;
 
-typedef struct _KKINIT_FRAME
+typedef struct _KI_ARM_INIT_FRAME
 {
-    KEXCEPTION_FRAME CtxSwitchFrame;
-} KKINIT_FRAME, *PKKINIT_FRAME;
+    KI_ARM_SWITCH_FRAME SwitchFrame;
+    KI_ARM_START_FRAME StartFrame;
+} KI_ARM_INIT_FRAME, *PKI_ARM_INIT_FRAME;
 
-/* FUNCTIONS ******************************************************************/
+typedef struct _KI_ARM_SWITCH_CONTEXT
+{
+    PKTHREAD OldThread;
+    PKTHREAD NewThread;
+    KIRQL WaitIrql;
+} KI_ARM_SWITCH_CONTEXT, *PKI_ARM_SWITCH_CONTEXT;
+
+C_ASSERT(sizeof(KI_ARM_SWITCH_FRAME) == KI_SWITCH_FRAME_SIZE);
+C_ASSERT((sizeof(KI_ARM_INIT_FRAME) % 8) == 0);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, R0) == KI_TF_R0);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, R12) == KI_TF_R12);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, Sp) == KI_TF_SP);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, Pc) == KI_TF_PC);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, Cpsr) == KI_TF_CPSR);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, VfpState) == KI_TF_VFP_STATE);
+C_ASSERT(FIELD_OFFSET(KTRAP_FRAME, PreviousMode) == KI_TF_PREVIOUS_MODE);
+C_ASSERT(sizeof(KTRAP_FRAME) == KI_TF_SIZE);
+C_ASSERT(FIELD_OFFSET(KEXCEPTION_FRAME, R4) == KI_EF_R4);
+C_ASSERT(FIELD_OFFSET(KEXCEPTION_FRAME, R11) == KI_EF_R11);
+C_ASSERT(sizeof(KEXCEPTION_FRAME) == KI_EF_SIZE);
+C_ASSERT(FIELD_OFFSET(KARM_VFP_STATE, Fpscr) == KI_VFP_FPSCR);
+C_ASSERT(FIELD_OFFSET(KARM_VFP_STATE, VfpD) == KI_VFP_D);
+C_ASSERT(sizeof(KARM_VFP_STATE) == KI_VFP_SIZE);
+C_ASSERT(FIELD_OFFSET(KI_ARM_TRAP_RECORD, ExceptionFrame) == KI_REC_EF);
+C_ASSERT(FIELD_OFFSET(KI_ARM_TRAP_RECORD, TrapFrame) == KI_REC_TF);
+C_ASSERT(sizeof(KI_ARM_TRAP_RECORD) == KI_REC_SIZE);
 
 VOID
 NTAPI
-KiThreadStartup(VOID);
-
-VOID
-FASTCALL
-KiSwitchThreads(
-    IN PKTHREAD OldThread,
-    IN PKTHREAD NewThread
-);
-
-
-/* FIXME: THIS IS TOTALLY BUSTED NOW */
-VOID
-NTAPI
-KiInitializeContextThread(IN PKTHREAD Thread,
-                          IN PKSYSTEM_ROUTINE SystemRoutine,
-                          IN PKSTART_ROUTINE StartRoutine,
-                          IN PVOID StartContext,
-                          IN PCONTEXT ContextPointer)
+KiInitializeContextThread(
+    _Inout_ PKTHREAD Thread,
+    _In_opt_ PKSYSTEM_ROUTINE SystemRoutine,
+    _In_opt_ PKSTART_ROUTINE StartRoutine,
+    _In_opt_ PVOID StartContext,
+    _In_opt_ PCONTEXT Context)
 {
-    PKTRAP_FRAME TrapFrame;
-    PKEXCEPTION_FRAME ExceptionFrame = NULL, CtxSwitchFrame;
+    PKI_ARM_TRAP_RECORD Record = NULL;
+    PKI_ARM_INIT_FRAME InitFrame;
+    ULONG_PTR StackPointer;
+    SIZE_T FrameSize;
 
-    //
-    // Check if this is a user thread
-    //
-    if (ContextPointer)
+    Thread->CallbackStack = NULL;
+
+    /* The boot thread already runs on the loader stack and is adopted in place. */
+    if ((Thread == KeGetCurrentThread()) && !SystemRoutine && !StartRoutine && !StartContext && !Context)
     {
-        //
-        // Setup the initial frame
-        //
-        PKUINIT_FRAME InitFrame;
-        InitFrame = (PKUINIT_FRAME)((ULONG_PTR)Thread->InitialStack -
-                                    sizeof(KUINIT_FRAME));
+        __asm__ __volatile__("mov %0, sp" : "=r"(StackPointer));
+        ASSERT((StackPointer >= Thread->StackLimit) && (StackPointer < (ULONG_PTR)Thread->StackBase));
+        Thread->PreviousMode = KernelMode;
+        Thread->KernelStack = (PVOID)StackPointer;
+        Thread->TrapFrame = NULL;
+        return;
+    }
 
-        //
-        // Setup the Trap Frame and Exception frame
-        //
-        TrapFrame = &InitFrame->TrapFrame;
-        ExceptionFrame = &InitFrame->ExceptionFrame;
+    ASSERT(SystemRoutine != NULL);
+    FrameSize = sizeof(KI_ARM_INIT_FRAME) + (Context ? sizeof(KI_ARM_TRAP_RECORD) : 0);
+    if (((ULONG_PTR)Thread->InitialStack & 7) ||
+        ((ULONG_PTR)Thread->InitialStack - Thread->StackLimit < FrameSize))
+    {
+        KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED,
+                     STATUS_BAD_INITIAL_STACK,
+                     (ULONG_PTR)Thread,
+                     (ULONG_PTR)Thread->InitialStack,
+                     Thread->StackLimit);
+    }
 
-        ///
-        // Zero out the trap frame and exception frame
-        //
-        RtlZeroMemory(TrapFrame, sizeof(KTRAP_FRAME));
-        RtlZeroMemory(ExceptionFrame, sizeof(KEXCEPTION_FRAME));
-
-        //
-        // Set up a trap frame from the context
-        //
-        KeContextToTrapFrame(ContextPointer,
-                             ExceptionFrame,
-                             TrapFrame,
-                             ContextPointer->ContextFlags | CONTEXT_CONTROL,
-                             UserMode);
-
-        //
-        // Set the previous mode as user
-        //
-        //TrapFrame->PreviousMode = UserMode;
-        Thread->PreviousMode = UserMode;
-
-        //
-        // Clear the return address
-        //
-        ExceptionFrame->Return = 0;
-
-        //
-        // Context switch frame to setup below
-        //
-        CtxSwitchFrame = &InitFrame->CtxSwitchFrame;
+    if (Context)
+    {
+        Record = (PKI_ARM_TRAP_RECORD)Thread->InitialStack - 1;
+        RtlZeroMemory(Record, sizeof(*Record));
+        Record->TrapFrame.VfpState = &Record->VfpState;
+        Record->TrapFrame.PreviousMode = UserMode;
+        Record->TrapFrame.Cpsr = CPSR_MODE_USER;
+        KeContextToTrapFrame(Context, &Record->ExceptionFrame, &Record->TrapFrame,
+                             Context->ContextFlags | CONTEXT_CONTROL | CONTEXT_INTEGER, UserMode);
+        InitFrame = (PKI_ARM_INIT_FRAME)Record - 1;
     }
     else
     {
-        //
-        // Set up the Initial Frame for the system thread
-        //
-        PKKINIT_FRAME InitFrame;
-        InitFrame = (PKKINIT_FRAME)((ULONG_PTR)Thread->InitialStack -
-                                    sizeof(KKINIT_FRAME));
-
-        //
-        // Set the previous mode as kernel
-        //
-        Thread->PreviousMode = KernelMode;
-
-        //
-        // Context switch frame to setup below
-        //
-        CtxSwitchFrame = &InitFrame->CtxSwitchFrame;
+        InitFrame = (PKI_ARM_INIT_FRAME)Thread->InitialStack - 1;
     }
 
-    //
-    // Now setup the context switch frame
-    //
-    CtxSwitchFrame->Return = (ULONG)KiThreadStartup;
-    CtxSwitchFrame->R11 = (ULONG)(ExceptionFrame ? ExceptionFrame : CtxSwitchFrame);
+    RtlZeroMemory(InitFrame, sizeof(*InitFrame));
+    InitFrame->StartFrame.SystemRoutine = (ULONG)(ULONG_PTR)SystemRoutine;
+    InitFrame->StartFrame.StartRoutine = (ULONG)(ULONG_PTR)StartRoutine;
+    InitFrame->StartFrame.StartContext = (ULONG)(ULONG_PTR)StartContext;
+    InitFrame->SwitchFrame.Lr = (ULONG)(ULONG_PTR)KiThreadStartup;
+    InitFrame->SwitchFrame.ApcBypass = APC_LEVEL;
 
-    //
-    // Set the parameters
-    //
-    CtxSwitchFrame->R4 = (ULONG)ContextPointer;
-    CtxSwitchFrame->R5 = (ULONG)StartContext;
-    CtxSwitchFrame->R6 = (ULONG)StartRoutine;
-    CtxSwitchFrame->R7 = (ULONG)SystemRoutine;
-
-    //
-    // Save back the new value of the kernel stack
-    //
-    Thread->KernelStack = (PVOID)CtxSwitchFrame;
+    Thread->PreviousMode = Context ? UserMode : KernelMode;
+    Thread->KernelStack = &InitFrame->SwitchFrame;
+    Thread->TrapFrame = Record ? &Record->TrapFrame : NULL;
 }
 
-DECLSPEC_NORETURN
-VOID
-KiIdleLoop(VOID)
+/* Runs on the incoming stack once the outgoing stack is published. */
+static
+BOOLEAN
+NTAPI
+KiArmSwapContextResume(
+    _In_ PKI_ARM_SWITCH_CONTEXT SwitchContext)
 {
-    PKPRCB Prcb = KeGetCurrentPrcb();
-    PKTHREAD OldThread, NewThread;
+    KI_ARM_SWITCH_CONTEXT Copy = *SwitchContext;
+    PKI_ARM_SWITCH_FRAME Outgoing = Copy.OldThread->KernelStack;
+    PKI_ARM_SWITCH_FRAME Incoming = Copy.NewThread->KernelStack;
 
-    /* Now loop forever */
-    while (TRUE)
-    {
-        /* Start of the idle loop: disable interrupts */
-        _enable();
-        YieldProcessor();
-        YieldProcessor();
-        _disable();
+    ASSERT(Copy.OldThread != Copy.NewThread);
+    ASSERT(Copy.OldThread->Running);
+    ASSERT(Incoming->ApcBypass <= HIGH_LEVEL);
 
-        /* Check for pending timers, pending DPCs, or pending ready threads */
-        if ((Prcb->DpcData[0].DpcQueueDepth) ||
-            (Prcb->TimerRequest) ||
-            (Prcb->DeferredReadyListHead.Next))
-        {
-            /* Quiesce the DPC software interrupt */
-            HalClearSoftwareInterrupt(DISPATCH_LEVEL);
-
-            /* Handle it */
-            KiRetireDpcList(Prcb);
-        }
-
-        KiAcquirePrcbLock(Prcb);
-        NewThread = Prcb->NextThread;
-        if (NewThread != NULL)
-        {
-            Prcb->NextThread = NULL;
-        }
-#ifdef CONFIG_SMP
-        else
-        {
-            NewThread = KiIdleSchedule(Prcb);
-            if (NewThread == Prcb->IdleThread)
-            {
-                NewThread = Prcb->NextThread;
-                if (NewThread != NULL)
-                    Prcb->NextThread = NULL;
-            }
-        }
-#endif
-
-        if (NewThread != NULL)
-        {
-            OldThread = Prcb->CurrentThread;
-#ifdef CONFIG_SMP
-            KfRaiseIrql(SYNCH_LEVEL);
-            InterlockedBitTestAndResetAffinity(&KiIdleSummary, Prcb->Number);
-#endif
-            Prcb->CurrentThread = NewThread;
-            NewThread->State = Running;
-            KiReleasePrcbLock(Prcb);
-
-            KiWaitForThreadSwapOut(NewThread);
-
-            _enable();
-            KiSwapContext(APC_LEVEL, OldThread);
-
-#ifdef CONFIG_SMP
-            KeLowerIrql(DISPATCH_LEVEL);
-#endif
-        }
-        else
-        {
-            KiReleasePrcbLock(Prcb);
-            /* Continue staying idle. Note the HAL returns with interrupts on */
-            Prcb->PowerState.IdleFunction(&Prcb->PowerState);
-        }
-    }
+    /* A thread resumes with the IRQL it was itself switched out at, which its own frame keeps until it runs again. */
+    Outgoing->ApcBypass = Copy.WaitIrql;
+    return KiSwapContextResume((BOOLEAN)(Incoming->ApcBypass != PASSIVE_LEVEL), Copy.OldThread, Copy.NewThread);
 }
 
 BOOLEAN
 FASTCALL
-KiSwapContextExit(IN PKTHREAD OldThread,
-                  IN PKSWITCHFRAME SwitchFrame)
+KiSwapContext(
+    _In_ KIRQL WaitIrql,
+    _In_ PKTHREAD CurrentThread)
 {
-    PKIPCR Pcr = (PKIPCR)KeGetPcr();
+    KI_ARM_SWITCH_CONTEXT SwitchContext;
+    PKTHREAD NewThread = KeGetCurrentPrcb()->CurrentThread;
+    BOOLEAN Enabled, Result;
+
+    SwitchContext.OldThread = CurrentThread;
+    SwitchContext.NewThread = NewThread;
+    SwitchContext.WaitIrql = WaitIrql;
+
+    if (NewThread == CurrentThread)
+        return KiSwapContextResume(WaitIrql, CurrentThread, NewThread);
+
+    Enabled = KeDisableInterrupts();
+    KiArmWriteCp15(13, 0, 0, 2, (ULONG_PTR)NewThread->Teb);
+    KiArmWriteCp15(13, 0, 0, 3, (ULONG_PTR)NewThread);
+    Result = (BOOLEAN)(ULONG_PTR)KiArmSwapStack(&CurrentThread->KernelStack,
+                                                NewThread->KernelStack,
+                                                &SwitchContext,
+                                                (PVOID)KiArmSwapContextResume);
+    KeRestoreInterrupts(Enabled);
+    return Result;
+}
+
+BOOLEAN
+NTAPI
+KiSwapContextResume(
+    _In_ BOOLEAN ApcBypass,
+    _In_ PKTHREAD OldThread,
+    _In_ PKTHREAD NewThread)
+{
+    PKPRCB Prcb = KeGetCurrentPrcb();
     PKPROCESS OldProcess, NewProcess;
-    PKTHREAD NewThread;
-    ARM_TTB_REGISTER TtbRegister;
+    BOOLEAN Enabled;
 
-    /* We are on the new thread stack now */
-    NewThread = Pcr->Prcb.CurrentThread;
-
-    /* Now we are the new thread. Check if it's in a new process */
-    OldProcess = OldThread->ApcState.Process;
-    NewProcess = NewThread->ApcState.Process;
-    if (OldProcess != NewProcess)
+    ASSERT(Prcb->CurrentThread == NewThread);
+    if (Prcb->DpcRoutineActive)
     {
-        TtbRegister.AsUlong = NewProcess->DirectoryTableBase[0];
-        ASSERT(TtbRegister.Reserved == 0);
-        KeArmTranslationTableRegisterSet(TtbRegister);
-    }
-
-    /* Increase thread context switches */
-    NewThread->ContextSwitches++;
-
-    /* DPCs shouldn't be active */
-    if (Pcr->Prcb.DpcRoutineActive)
-    {
-        /* Crash the machine */
         KeBugCheckEx(ATTEMPTED_SWITCH_FROM_DPC,
                      (ULONG_PTR)OldThread,
                      (ULONG_PTR)NewThread,
@@ -261,110 +202,108 @@ KiSwapContextExit(IN PKTHREAD OldThread,
                      0);
     }
 
-    /* Kernel APCs may be pending */
+    OldProcess = OldThread->ApcState.Process;
+    NewProcess = NewThread->ApcState.Process;
+    if (OldProcess != NewProcess)
+        KiSwapProcess(NewProcess, OldProcess);
+
+#if (NTDDI_VERSION >= NTDDI_LONGHORN)
+    KiChargeThreadCycleTime(Prcb, OldThread);
+#endif
+    Prcb->KeContextSwitches++;
+    NewThread->ContextSwitches++;
+#if KI_THREAD_HANDOFF_USES_RUNNING
+    /* A holder of the locks this takes may be held in a rendezvous that waits for this processor. */
+    Enabled = KeDisableInterrupts();
+    _enable();
+    KiCompleteThreadSwitch(OldThread, NewThread);
+    KeRestoreInterrupts(Enabled);
+#endif
+
     if (NewThread->ApcState.KernelApcPending)
     {
-        /* Are APCs enabled? */
-        if (!NewThread->SpecialApcDisable)
-        {
-            /* Request APC delivery */
-            if (SwitchFrame->ApcBypassDisable) HalRequestSoftwareInterrupt(APC_LEVEL);
+        if ((NewThread->SpecialApcDisable == 0) && !ApcBypass)
             return TRUE;
-        }
+        HalRequestSoftwareInterrupt(APC_LEVEL);
     }
-
-    /* Return */
     return FALSE;
 }
 
+/* Every process root carries the shared kernel mappings; only TTBR0 changes. */
 VOID
-FASTCALL
-KiSwapContextEntry(IN PKSWITCHFRAME SwitchFrame,
-                   IN ULONG_PTR OldThreadAndApcFlag)
+NTAPI
+KiSwapProcess(
+    _In_ PKPROCESS NewProcess,
+    _In_ PKPROCESS OldProcess)
 {
-    PKIPCR Pcr = (PKIPCR)KeGetPcr();
-    PKTHREAD OldThread, NewThread;
+    KAFFINITY Member = KeGetCurrentPrcb()->SetMember;
 
-    /* Save APC bypass disable */
-    SwitchFrame->ApcBypassDisable = OldThreadAndApcFlag & 3;
-
-    /* Increase context switch count and check if tracing is enabled */
-    Pcr->Prcb.KeContextSwitches++;
-#if 0
-    if (Pcr->PerfGlobalGroupMask)
-    {
-        /* We don't support this yet on x86 either */
-        DPRINT1("WMI Tracing not supported\n");
-        ASSERT(FALSE);
-    }
-#endif // 0
-
-    /* Get thread pointers */
-    OldThread = (PKTHREAD)(OldThreadAndApcFlag & ~3);
-    NewThread = Pcr->Prcb.CurrentThread;
-
-    /* Get the old thread and set its kernel stack */
-    OldThread->KernelStack = SwitchFrame;
-
-    /* Do the switch */
-    KiSwitchThreads(OldThread, NewThread->KernelStack);
+    InterlockedOr((PLONG)&NewProcess->ActiveProcessors, (LONG)Member);
+    ASSERT(NewProcess->DirectoryTableBase != 0);
+    KiArmDsbIsh();
+    KiArmWriteCp15_64(0, 2, (ULONGLONG)NewProcess->DirectoryTableBase);
+    KiArmIsb();
+    KeFlushCurrentTb();
+    InterlockedAnd((PLONG)&OldProcess->ActiveProcessors, ~(LONG)Member);
 }
 
 VOID
 NTAPI
-KiDispatchInterrupt(VOID)
+KiRundownThread(
+    _In_ PKTHREAD Thread)
 {
-    PKIPCR Pcr = (PKIPCR)KeGetPcr();
-    PKPRCB Prcb = &Pcr->Prcb;
-    PKTHREAD NewThread, OldThread;
-
-    /* Disable interrupts */
-    _disable();
-
-    /* Check for pending timers, pending DPCs, or pending ready threads */
-    if ((Prcb->DpcData[0].DpcQueueDepth) ||
-        (Prcb->TimerRequest) ||
-        (Prcb->DeferredReadyListHead.Next))
-    {
-        /* Retire DPCs while under the DPC stack */
-        //KiRetireDpcListInDpcStack(Prcb, Prcb->DpcStack);
-        // FIXME!!! //
-        KiRetireDpcList(Prcb);
-    }
-
-    /* Re-enable interrupts */
-    _enable();
-
-    /* Check for quantum end */
-    if (Prcb->QuantumEnd)
-    {
-        /* Handle quantum end */
-        Prcb->QuantumEnd = FALSE;
-        KiQuantumEnd();
-    }
-    else if (Prcb->NextThread)
-    {
-        /* Acquire the PRCB lock */
-        KiAcquirePrcbLock(Prcb);
-
-        /* Capture current thread data */
-        OldThread = Prcb->CurrentThread;
-        NewThread = Prcb->NextThread;
-
-        /* Set new thread data */
-        Prcb->NextThread = NULL;
-        Prcb->CurrentThread = NewThread;
-
-        /* The thread is now running */
-        NewThread->State = Running;
-        OldThread->WaitReason = WrDispatchInt;
-
-        /* Make the old thread ready */
-        KxQueueReadyThread(OldThread, Prcb);
-
-        /* Swap to the new thread */
-        KiSwapContext(APC_LEVEL, OldThread);
-    }
+    UNREFERENCED_PARAMETER(Thread);
 }
 
-/* EOF */
+/* Return to user mode through a trap frame after delivering pending user APCs. */
+VOID
+NTAPI
+KiArmExitToUserMode(
+    _Inout_ PKTRAP_FRAME TrapFrame)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+
+    ASSERT(KiIsUserModeTrap(TrapFrame));
+    for (;;)
+    {
+        _disable();
+        if (!Thread->ApcState.UserApcPending)
+            break;
+        KfRaiseIrql(APC_LEVEL);
+        _enable();
+        KiDeliverApc(UserMode, &KI_ARM_TRAP_RECORD(TrapFrame)->ExceptionFrame, TrapFrame);
+        KfLowerIrql(PASSIVE_LEVEL);
+    }
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+}
+
+DECLSPEC_NORETURN
+VOID
+NTAPI
+KiArmStartUserThread(VOID)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+    PKTRAP_FRAME TrapFrame = Thread->TrapFrame;
+
+    if (!TrapFrame || !KiIsUserModeTrap(TrapFrame))
+        KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED, STATUS_INVALID_PARAMETER, (ULONG_PTR)Thread, 0, 0);
+
+    KiArmExitToUserMode(TrapFrame);
+    KiArmRestoreTrapFrame(TrapFrame);
+}
+
+PKTRAP_FRAME
+NTAPI
+KeGetTrapFrame(
+    _In_ PKTHREAD Thread)
+{
+    return Thread->TrapFrame;
+}
+
+PKEXCEPTION_FRAME
+NTAPI
+KeGetExceptionFrame(
+    _In_ PKTHREAD Thread)
+{
+    return Thread->TrapFrame ? &KI_ARM_TRAP_RECORD(Thread->TrapFrame)->ExceptionFrame : NULL;
+}

@@ -728,13 +728,34 @@ IopTryUnloadDriver(
         }
     }
 
-    DriverObject->Flags |= DRVO_UNLOAD_INVOKED;
+    if (InterlockedOr((PLONG)&DriverObject->Flags, DRVO_UNLOAD_INVOKED) & DRVO_UNLOAD_INVOKED) return STATUS_SUCCESS;
+    IopRemoveDriverReinitialization(DriverObject);
     DriverObject->DriverUnload(DriverObject);
 
     ObMakeTemporaryObject(DriverObject);
     ObDereferenceObject(DriverObject);
 
     return STATUS_SUCCESS;
+}
+
+/* A PnP driver left with no device object after a remove request is unloaded (unload-routine-environment) */
+VOID
+IopUnloadUnusedPnpDriver(
+    _In_ PDRIVER_OBJECT DriverObject)
+{
+    BOOLEAN Unused;
+    KIRQL OldIrql;
+
+    PAGED_CODE();
+
+    if (IoGetDrvObjExtension(DriverObject)->AddDevice == NULL || DriverObject->DriverUnload == NULL) return;
+
+    /* TODO: unload a driver whose last device, deleted by its remove request, is still referenced, once that reference goes */
+    KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
+    Unused = (DriverObject->DeviceObject == NULL && !(DriverObject->Flags & DRVO_UNLOAD_INVOKED));
+    KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
+
+    if (Unused) IopTryUnloadDriver(DriverObject, FALSE);
 }
 
 NTSTATUS
@@ -887,9 +908,10 @@ IopLoadDriverForPnp(
 
 NTSTATUS
 NTAPI
-IoCreateDriver(
+IopCreateDriver(
     _In_opt_ PUNICODE_STRING DriverName,
-    _In_ PDRIVER_INITIALIZE InitializationFunction)
+    _In_ PDRIVER_INITIALIZE InitializationFunction,
+    _Out_opt_ PDRIVER_OBJECT *CreatedDriver)
 {
     PEXTENDED_DRIVER_EXTENSION Extension;
     OBJECT_ATTRIBUTES ObjectAttributes;
@@ -999,6 +1021,7 @@ IoCreateDriver(
     Status = DriverObject->DriverInit(DriverObject, NULL);
     if (!NT_SUCCESS(Status))
     {
+        IopRemoveDriverReinitialization(DriverObject);
         DriverObject->DriverSection = NULL;
         ObMakeTemporaryObject(DriverObject);
         ObDereferenceObject(DriverObject);
@@ -1007,7 +1030,39 @@ IoCreateDriver(
 
     IopReadyDeviceObjects(DriverObject);
 
+    if (CreatedDriver != NULL)
+    {
+        ObReferenceObject(DriverObject);
+        *CreatedDriver = DriverObject;
+    }
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
+IoCreateDriver(
+    _In_opt_ PUNICODE_STRING DriverName,
+    _In_ PDRIVER_INITIALIZE InitializationFunction)
+{
+    PAGED_CODE();
+
+    return IopCreateDriver(DriverName, InitializationFunction, NULL);
+}
+
+VOID
+NTAPI
+IoUnloadSessionDriver(
+    _In_ PVOID Driver)
+{
+    PDRIVER_OBJECT DriverObject = Driver;
+
+    PAGED_CODE();
+    ASSERT(DriverObject != NULL && DriverObject->Type == IO_TYPE_DRIVER);
+
+    if (DriverObject->DriverUnload != NULL)
+        DriverObject->DriverUnload(DriverObject);
+    IoDeleteDriver(DriverObject);
+    ObDereferenceObject(DriverObject);
 }
 
 VOID
@@ -1017,6 +1072,7 @@ IoDeleteDriver(
 {
     PAGED_CODE();
 
+    IopRemoveDriverReinitialization(DriverObject);
     ObMakeTemporaryObject(DriverObject);
     ObDereferenceObject(DriverObject);
 }
@@ -1123,6 +1179,7 @@ IopRegisterReinitialization(
                               TAG_IO);
     if (Item == NULL) return;
 
+    ObReferenceObject(DriverObject);
     Item->DriverObject = DriverObject;
     Item->ReinitRoutine = ReinitRoutine;
     Item->Context = Context;
@@ -1200,14 +1257,77 @@ IopRunReinitializationList(
         KeReleaseSpinLock(Lock, OldIrql);
 
         Item = CONTAINING_RECORD(Entry, DRIVER_REINIT_ITEM, ItemEntry);
+        ASSERT(Item->DriverObject != NULL);
 
         /* FIXME: concurrent passes (NtLoadDriver beside the PnP worker) share *TailEntry, so a routine that registers itself again can run twice in one pass, and two items of one driver race on DriverExtension->Count */
-        Item->ReinitRoutine(Item->DriverObject,
-                            Item->Context,
-                            ++Item->DriverObject->DriverExtension->Count);
+        /* FIXME: an unload that starts after this check runs beside the routine; the reference only keeps the image mapped */
+        if (!(ReadULongAcquire(&Item->DriverObject->Flags) & DRVO_UNLOAD_INVOKED))
+        {
+            Item->ReinitRoutine(Item->DriverObject,
+                                Item->Context,
+                                ++Item->DriverObject->DriverExtension->Count);
+        }
 
+        ObDereferenceObject(Item->DriverObject);
         ExFreePoolWithTag(Item, TAG_IO);
     }
+}
+
+static
+VOID
+IopRemoveReinitItems(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PLIST_ENTRY ListHead,
+    _In_ PKSPIN_LOCK Lock,
+    _Inout_ PLIST_ENTRY *TailEntry)
+{
+    PDRIVER_REINIT_ITEM Item;
+    LIST_ENTRY Removed;
+    PLIST_ENTRY Entry;
+    PLIST_ENTRY Next;
+    KIRQL OldIrql;
+
+    PAGED_CODE();
+
+    InitializeListHead(&Removed);
+
+    KeAcquireSpinLock(Lock, &OldIrql);
+    for (Entry = ListHead->Flink; Entry != ListHead; Entry = Next)
+    {
+        Next = Entry->Flink;
+        Item = CONTAINING_RECORD(Entry, DRIVER_REINIT_ITEM, ItemEntry);
+        if (Item->DriverObject != DriverObject) continue;
+
+        /* A pass in progress stops at the entry before a removed last one */
+        if (Entry == *TailEntry) *TailEntry = (Entry->Blink == ListHead) ? NULL : Entry->Blink;
+
+        RemoveEntryList(Entry);
+        InsertTailList(&Removed, Entry);
+    }
+    ASSERT(*TailEntry == NULL || *TailEntry != ListHead);
+    KeReleaseSpinLock(Lock, OldIrql);
+
+    while (!IsListEmpty(&Removed))
+    {
+        Entry = RemoveHeadList(&Removed);
+        Item = CONTAINING_RECORD(Entry, DRIVER_REINIT_ITEM, ItemEntry);
+        ASSERT(Item->DriverObject == DriverObject);
+        ObDereferenceObject(Item->DriverObject);
+        ExFreePoolWithTag(Item, TAG_IO);
+    }
+}
+
+/* A driver that is unloaded or whose DriverEntry failed is never called back to reinitialize */
+VOID
+IopRemoveDriverReinitialization(
+    _In_ PDRIVER_OBJECT DriverObject)
+{
+    PAGED_CODE();
+
+    if (!(DriverObject->Flags & DRVO_REINIT_REGISTERED)) return;
+
+    IopRemoveReinitItems(DriverObject, &DriverReinitListHead, &DriverReinitListLock, &DriverReinitTailEntry);
+    IopRemoveReinitItems(DriverObject, &DriverBootReinitListHead, &DriverBootReinitListLock, &DriverBootReinitTailEntry);
 }
 
 VOID

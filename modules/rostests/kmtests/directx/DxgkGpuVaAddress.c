@@ -226,8 +226,98 @@ static VOID TestAllocationRepeatMapping(VOID)
     }
 }
 
+static VOID TestProcessKind(VOID)
+{
+    BOOLEAN SystemProcess;
+    BOOLEAN GdiProcess;
+
+    DxgkGpuVaCoreProcessKind(TRUE, TRUE, &SystemProcess, &GdiProcess);
+    ok_bool_true(SystemProcess, "the paging process is the system process");
+    ok_bool_false(GdiProcess, "the paging process is not the GDI process");
+    DxgkGpuVaCoreProcessKind(FALSE, TRUE, &SystemProcess, &GdiProcess);
+    ok_bool_false(SystemProcess, "the System record that CDD renders in is not the paging process");
+    ok_bool_true(GdiProcess, "the System record that CDD renders in is the GDI process");
+    DxgkGpuVaCoreProcessKind(FALSE, FALSE, &SystemProcess, &GdiProcess);
+    ok_bool_false(SystemProcess, "an application process is not the system process");
+    ok_bool_false(GdiProcess, "an application process is not the GDI process");
+}
+
+static VOID TestPagingBufferReachable(VOID)
+{
+    ok_bool_true(DxgkGpuVaCorePagingBufferReachable(DXGK_GPUVA_CORE_UPDATE_CPU_VIRTUAL, FALSE, FALSE), "CPU-written tables place no demand on the paging buffer");
+    ok_bool_true(DxgkGpuVaCorePagingBufferReachable(DXGK_GPUVA_CORE_UPDATE_GPU_VIRTUAL, FALSE, FALSE), "GPU_VIRTUAL tables can still be written with the CPU");
+    ok_bool_false(DxgkGpuVaCorePagingBufferReachable(DXGK_GPUVA_CORE_UPDATE_GPU_PHYSICAL, FALSE, FALSE), "a GPU_PHYSICAL adapter cannot run a paging buffer that has no address in the paging process");
+    ok_bool_true(DxgkGpuVaCorePagingBufferReachable(DXGK_GPUVA_CORE_UPDATE_GPU_PHYSICAL, TRUE, FALSE), "the paging process's own initialization is completed with the CPU");
+    ok_bool_true(DxgkGpuVaCorePagingBufferReachable(DXGK_GPUVA_CORE_UPDATE_GPU_PHYSICAL, FALSE, TRUE), "a buffer mapped in the paging process runs there");
+    ok_bool_true(DxgkGpuVaCorePagingBufferReachable(DXGK_GPUVA_CORE_UPDATE_GPU_PHYSICAL, TRUE, TRUE), "a mapped buffer during initialization");
+}
+
+static
+VOID
+TestOrphanOwner(VOID)
+{
+    PVOID Allocation = (PVOID)(ULONG_PTR)0x1000;
+    PVOID Device = (PVOID)(ULONG_PTR)0x2000;
+    PVOID Process = (PVOID)(ULONG_PTR)0x3000;
+
+    ok(DxgkGpuVaCoreOrphanOwner(Allocation, TRUE, Device, Process) == Allocation,
+       "a context allocation's VA has no explicit free and goes with the allocation\n");
+    ok(DxgkGpuVaCoreOrphanOwner(Allocation, FALSE, Device, Process) == Device,
+       "a device allocation's VA waits for its device or for the UMD's own free\n");
+    ok(DxgkGpuVaCoreOrphanOwner(Allocation, FALSE, NULL, Process) == Process,
+       "an allocation without a device leaves its VA to the process\n");
+}
+
+static
+VOID
+TestOrphanReleasable(VOID)
+{
+    PVOID Owner = (PVOID)(ULONG_PTR)0x2000;
+    PVOID Other = (PVOID)(ULONG_PTR)0x4000;
+
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(FALSE, FALSE, FALSE, Owner, NULL, DXGK_GPUVA_ORPHAN_GRACE * 4),
+                  "a range its owner reserved explicitly is never swept, however old its orphan mark");
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(FALSE, FALSE, FALSE, Owner, Owner, 0),
+                  "a range its owner reserved explicitly is not swept with the orphan owner either");
+    ok_bool_true(DxgkGpuVaCoreOrphanReleasable(TRUE, FALSE, FALSE, Owner, NULL, DXGK_GPUVA_ORPHAN_GRACE),
+                 "a map-created range is swept once its orphan grace is over");
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(TRUE, FALSE, FALSE, Owner, NULL, DXGK_GPUVA_ORPHAN_GRACE - 1),
+                  "a map-created range waits out its grace for its owner's own free");
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(TRUE, FALSE, FALSE, Owner, Other, 0),
+                  "another owner's sweep does not take a fresh orphan");
+    ok_bool_true(DxgkGpuVaCoreOrphanReleasable(TRUE, FALSE, FALSE, Owner, Owner, 0),
+                 "the orphan owner's own sweep releases it at once");
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(TRUE, TRUE, FALSE, Owner, NULL, DXGK_GPUVA_ORPHAN_GRACE * 4),
+                  "a mapped range is never swept");
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(TRUE, FALSE, TRUE, Owner, NULL, DXGK_GPUVA_ORPHAN_GRACE * 4),
+                  "a system-use range is never swept");
+    ok_bool_false(DxgkGpuVaCoreOrphanReleasable(TRUE, FALSE, FALSE, NULL, NULL, DXGK_GPUVA_ORPHAN_GRACE * 4),
+                  "a range never orphaned is never swept");
+}
+
+static VOID
+TestUnboundedFloor(VOID)
+{
+    const ULONGLONG Start = 0x10000ULL;
+    const ULONGLONG End = 1ULL << 48;
+    ULONGLONG Floor = 0;
+
+    ok_bool_true(DxgkGpuVaCoreUnboundedFloor(Start, End, Start, End, &Floor), "whole space");
+    ok_eq_ulonglong(Floor, DXGK_GPUVA_CORE_UNBOUNDED_FLOOR);
+    ok_eq_ulonglong(DXGK_GPUVA_CORE_UNBOUNDED_FLOOR, 0x100000000ULL);
+    ok_bool_false(DxgkGpuVaCoreUnboundedFloor(Start, 0x2000001ULL, Start, End, &Floor), "bounded maximum");
+    ok_eq_ulonglong(Floor, Start);
+    ok_bool_false(DxgkGpuVaCoreUnboundedFloor(0x200000ULL, End, Start, End, &Floor), "raised minimum");
+    ok_eq_ulonglong(Floor, 0x200000ULL);
+    ok_bool_false(DxgkGpuVaCoreUnboundedFloor(Start, 0x100000000ULL, Start, 0x100000000ULL, &Floor), "4 GB space");
+    ok_eq_ulonglong(Floor, Start);
+    ok_bool_true(DxgkGpuVaCoreUnboundedFloor(Start, 0x100001000ULL, Start, 0x100001000ULL, &Floor), "space just above 4 GB");
+    ok_eq_ulonglong(Floor, DXGK_GPUVA_CORE_UNBOUNDED_FLOOR);
+}
+
 START_TEST(DxgkGpuVaAddress)
 {
+    TestUnboundedFloor();
     TestAlignUp();
     TestRangeEnd();
     TestOverlapAndContainment();
@@ -235,6 +325,10 @@ START_TEST(DxgkGpuVaAddress)
     TestMapPieces();
     TestFencePagePieces();
     TestAllocationRepeatMapping();
+    TestProcessKind();
+    TestPagingBufferReachable();
+    TestOrphanOwner();
+    TestOrphanReleasable();
 }
 
 /* EOF */

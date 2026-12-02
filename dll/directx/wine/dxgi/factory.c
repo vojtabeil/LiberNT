@@ -158,11 +158,11 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumAdapters1(IWineDXGIFactory *if
 #if defined(__REACTOS__) && defined(REACTOS_DXGI_D3DKMT_ADAPTER_ORDER)
     if (user_preference != DXGI_GPU_PREFERENCE_UNSPECIFIED)
         preference = user_preference;
-    if (FAILED(hr = dxgi_get_wddm_adapter(factory->wined3d, adapter_idx, preference, &adapter_idx, &luid, &foreign)))
+    if (FAILED(hr = dxgi_get_wddm_adapter(factory, adapter_idx, preference, &adapter_idx, &luid, &foreign)))
 #else
-    wined3d_mutex_lock();
+    dxgi_factory_lock(factory);
     adapter_count = wined3d_get_adapter_count(factory->wined3d);
-    wined3d_mutex_unlock();
+    dxgi_factory_unlock(factory);
     if (adapter_idx >= adapter_count)
 #endif
     {
@@ -213,11 +213,11 @@ static void dxgi_factory_set_association(struct dxgi_factory *factory, HWND wind
     struct dxgi_window_association *associations;
     SIZE_T i, size;
 
-    wined3d_mutex_lock();
+    dxgi_factory_lock(factory);
     if (!window)
     {
         factory->association_count = 0;
-        wined3d_mutex_unlock();
+        dxgi_factory_unlock(factory);
         return;
     }
     for (i = 0; i < factory->association_count; ++i)
@@ -230,7 +230,7 @@ static void dxgi_factory_set_association(struct dxgi_factory *factory, HWND wind
         size = max(4, factory->association_size * 2);
         if (!(associations = realloc(factory->associations, size * sizeof(*associations))))
         {
-            wined3d_mutex_unlock();
+            dxgi_factory_unlock(factory);
             return;
         }
         factory->associations = associations;
@@ -240,7 +240,7 @@ static void dxgi_factory_set_association(struct dxgi_factory *factory, HWND wind
         ++factory->association_count;
     factory->associations[i].window = window;
     factory->associations[i].flags = flags;
-    wined3d_mutex_unlock();
+    dxgi_factory_unlock(factory);
 }
 
 BOOL WINAPI RosDxgiGetWindowAssociation(IDXGIFactory *iface, HWND window, UINT *flags)
@@ -251,7 +251,7 @@ BOOL WINAPI RosDxgiGetWindowAssociation(IDXGIFactory *iface, HWND window, UINT *
 
     if (!flags || !(factory = unsafe_impl_from_IDXGIFactory(iface)))
         return FALSE;
-    wined3d_mutex_lock();
+    dxgi_factory_lock(factory);
     for (i = 0; i < factory->association_count; ++i)
     {
         if (factory->associations[i].window == window)
@@ -261,7 +261,7 @@ BOOL WINAPI RosDxgiGetWindowAssociation(IDXGIFactory *iface, HWND window, UINT *
             break;
         }
     }
-    wined3d_mutex_unlock();
+    dxgi_factory_unlock(factory);
     return found;
 }
 #endif
@@ -582,11 +582,27 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumWarpAdapter(IWineDXGIFactory *
         REFIID iid, void **adapter)
 {
 #ifdef __REACTOS__
+    IDXGIAdapter1 *adapter_object;
+    unsigned int i;
+
     TRACE("iface %p, iid %s, adapter %p.\n", iface, debugstr_guid(iid), adapter);
 
     if (!adapter)
         return DXGI_ERROR_INVALID_CALL;
 
+    for (i = 0; SUCCEEDED(dxgi_factory_EnumAdapters1(iface, i, &adapter_object)); ++i)
+    {
+        DXGI_ADAPTER_DESC1 desc;
+        HRESULT hr = IDXGIAdapter1_GetDesc1(adapter_object, &desc);
+
+        if (SUCCEEDED(hr) && dxgi_wddm_adapter_is_render_only_software(desc.AdapterLuid))
+        {
+            hr = IDXGIAdapter1_QueryInterface(adapter_object, iid, adapter);
+            IDXGIAdapter1_Release(adapter_object);
+            return hr;
+        }
+        IDXGIAdapter1_Release(adapter_object);
+    }
     return dxgi_factory_create_warp_adapter(0, iid, adapter);
 #else
     IDXGIAdapter1 *adapter_object;
@@ -731,11 +747,79 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface)
 }
 
 #ifdef __REACTOS__
+static CRITICAL_SECTION dxgi_driver_call_cs;
+static CRITICAL_SECTION_DEBUG dxgi_driver_call_cs_debug =
+{
+    0, 0, &dxgi_driver_call_cs,
+    { &dxgi_driver_call_cs_debug.ProcessLocksList, &dxgi_driver_call_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": dxgi_driver_call_cs") }
+};
+static CRITICAL_SECTION dxgi_driver_call_cs = { &dxgi_driver_call_cs_debug, -1, 0, 0, 0, 0 };
+#endif
+
+/* A factory a driver creates from inside its own entry points owns a WineD3D
+ * object nobody else uses; it serializes on a lock of its own, because another
+ * thread may hold the WineD3D lock while it waits on that driver. */
+void dxgi_factory_lock(const struct dxgi_factory *factory)
+{
+#ifdef __REACTOS__
+    if (factory->driver_call)
+    {
+        EnterCriticalSection(&dxgi_driver_call_cs);
+        return;
+    }
+#endif
+    wined3d_mutex_lock();
+}
+
+void dxgi_factory_unlock(const struct dxgi_factory *factory)
+{
+#ifdef __REACTOS__
+    if (factory->driver_call)
+    {
+        LeaveCriticalSection(&dxgi_driver_call_cs);
+        return;
+    }
+#endif
+    wined3d_mutex_unlock();
+}
+
+#ifdef __REACTOS__
 static struct wined3d *dxgi_cached_wined3d;
 static BOOL dxgi_wined3d_initialized;
+static BOOL dxgi_cached_wined3d_renders;
 /* Protected by the recursive WineD3D mutex. ICD pixel-format initialization
  * can call CreateDXGIFactory again while the outer factory probes WGL. */
 static DWORD dxgi_wined3d_initializing_thread;
+
+static void dxgi_init_cached_wined3d(void)
+{
+    unsigned int flags = 0;
+
+    if (dxgi_wined3d_initialized)
+        return;
+
+#ifdef REACTOS_DXGI_D3DKMT_ADAPTER_ORDER
+    /* A native driver renders; a cached OpenGL context would only pin the driver's device across a GPU reset. */
+    if (dxgi_wddm_adapters_have_d3d11_umd())
+        flags = WINED3D_NO3D;
+#endif
+    dxgi_wined3d_initializing_thread = GetCurrentThreadId();
+    dxgi_cached_wined3d = wined3d_create(flags);
+    dxgi_wined3d_initializing_thread = 0;
+    dxgi_wined3d_initialized = dxgi_cached_wined3d != NULL;
+    dxgi_cached_wined3d_renders = dxgi_wined3d_initialized && !(flags & WINED3D_NO3D);
+}
+
+static BOOL dxgi_wined3d_is_basic_render_driver(struct wined3d *wined3d)
+{
+    struct wined3d_adapter_identifier adapter_id = {0};
+    struct wined3d_adapter *adapter;
+
+    return (adapter = wined3d_get_adapter(wined3d, 0))
+            && SUCCEEDED(wined3d_adapter_get_identifier(adapter, 0, &adapter_id))
+            && adapter_id.vendor_id == 0x1414 && adapter_id.device_id == 0x008c;
+}
 
 static BOOL dxgi_is_icd_initializing(void)
 {
@@ -755,10 +839,25 @@ static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
 
-    wined3d_mutex_lock();
 #ifdef __REACTOS__
-    if (dxgi_is_icd_initializing() ||
-            dxgi_wined3d_initializing_thread == GetCurrentThreadId())
+    /* A driver queries DXGI from inside its own entry points, possibly while
+     * another thread holds the WineD3D lock and waits on this one, so its
+     * uncached enumeration object is built without that lock. */
+    if (dxgi_is_icd_initializing())
+    {
+        if (!(factory->wined3d = wined3d_create(WINED3D_NO3D)))
+        {
+            wined3d_private_store_cleanup(&factory->private_store);
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        factory->driver_call = TRUE;
+        factory->extended = extended;
+        return S_OK;
+    }
+#endif
+    dxgi_factory_lock(factory);
+#ifdef __REACTOS__
+    if (dxgi_wined3d_initializing_thread == GetCurrentThreadId())
     {
         /* The ICD needs adapter metadata to finish loading. WGL cannot
          * create a hardware context yet. Build an uncached enumeration
@@ -767,18 +866,7 @@ static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
     }
     else
     {
-        if (!dxgi_wined3d_initialized)
-        {
-            dxgi_wined3d_initializing_thread = GetCurrentThreadId();
-#ifdef REACTOS_DXGI_D3DKMT_ADAPTER_ORDER
-            /* A native driver renders; a cached OpenGL context would only pin the driver's device across a GPU reset. */
-            dxgi_cached_wined3d = wined3d_create(dxgi_wddm_adapters_have_d3d11_umd() ? WINED3D_NO3D : 0);
-#else
-            dxgi_cached_wined3d = wined3d_create(0);
-#endif
-            dxgi_wined3d_initializing_thread = 0;
-            dxgi_wined3d_initialized = dxgi_cached_wined3d != NULL;
-        }
+        dxgi_init_cached_wined3d();
         factory->wined3d = dxgi_cached_wined3d;
         if (factory->wined3d)
             wined3d_incref(factory->wined3d);
@@ -786,7 +874,7 @@ static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
 #else
     factory->wined3d = wined3d_create(0);
 #endif
-    wined3d_mutex_unlock();
+    dxgi_factory_unlock(factory);
     if (!factory->wined3d)
     {
         wined3d_private_store_cleanup(&factory->private_store);
@@ -799,15 +887,47 @@ static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
 }
 
 #ifdef __REACTOS__
+static struct wined3d *dxgi_create_software_rasterizer(void)
+{
+    struct wined3d *wined3d;
+
+    if (dxgi_is_icd_initializing() || dxgi_wined3d_initializing_thread == GetCurrentThreadId())
+        return NULL;
+
+    dxgi_init_cached_wined3d();
+    if (dxgi_cached_wined3d_renders && dxgi_wined3d_is_basic_render_driver(dxgi_cached_wined3d))
+    {
+        wined3d_incref(dxgi_cached_wined3d);
+        return dxgi_cached_wined3d;
+    }
+
+    /* TODO: WARP uses the OpenGL the display's DC gets (a vendor ICD on hardware); Windows' WARP never depends
+     * on the display driver */
+    dxgi_wined3d_initializing_thread = GetCurrentThreadId();
+    wined3d = wined3d_create(WINED3D_SOFTWARE_RASTERIZER);
+    dxgi_wined3d_initializing_thread = 0;
+    if (!wined3d)
+        return NULL;
+
+    if (dxgi_wined3d_is_basic_render_driver(wined3d))
+        return wined3d;
+
+    wined3d_decref(wined3d);
+    return NULL;
+}
+
 static HRESULT dxgi_factory_init_software(struct dxgi_factory *factory, unsigned int flags)
 {
     factory->IWineDXGIFactory_iface.lpVtbl = &dxgi_factory_vtbl;
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
 
-    wined3d_mutex_lock();
-    factory->wined3d = wined3d_create(WINED3D_NO3D | flags);
-    wined3d_mutex_unlock();
+    dxgi_factory_lock(factory);
+    if (!(flags & WINED3D_NULL_DRIVER))
+        factory->wined3d = dxgi_create_software_rasterizer();
+    if (!factory->wined3d)
+        factory->wined3d = wined3d_create(WINED3D_NO3D | flags);
+    dxgi_factory_unlock(factory);
     if (!factory->wined3d)
     {
         wined3d_private_store_cleanup(&factory->private_store);
@@ -884,14 +1004,14 @@ HRESULT dxgi_factory_create(REFIID riid, void **factory, BOOL extended)
 
 HWND dxgi_factory_get_device_window(struct dxgi_factory *factory)
 {
-    wined3d_mutex_lock();
+    dxgi_factory_lock(factory);
 
     if (!factory->device_window)
     {
         if (!(factory->device_window = CreateWindowA("static", "DXGI device window",
                 WS_DISABLED, 0, 0, 0, 0, NULL, NULL, NULL, NULL)))
         {
-            wined3d_mutex_unlock();
+            dxgi_factory_unlock(factory);
             ERR("Failed to create a window.\n");
             return NULL;
         }
@@ -899,7 +1019,7 @@ HWND dxgi_factory_get_device_window(struct dxgi_factory *factory)
         TRACE("Created device window %p for factory %p.\n", factory->device_window, factory);
     }
 
-    wined3d_mutex_unlock();
+    dxgi_factory_unlock(factory);
 
     return factory->device_window;
 }

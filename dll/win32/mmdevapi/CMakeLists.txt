@@ -2,7 +2,7 @@
 spec2def(mmdevapi.dll mmdevapi.spec ADD_IMPORTLIB)
 
 include_directories(
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/libs/sound
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/libs/sound
     ${REACTOS_SOURCE_DIR}/drivers/wdm/audio/legacy/wdmaud)
 
 list(APPEND SOURCE
@@ -14,20 +14,17 @@ list(APPEND SOURCE
     reactos_session.c
     session.c
     spatialaudio.c
+    reactos_capture_engine.c
+    reactos_devicetopology.c
+    reactos_capture_engine.h
+    reactos_render_engine.c
+    reactos_render_engine.h
+    libernt_wdmaud.c
     mmdevapi_private.h
     unixlib.h
     precomp.h
     ${CMAKE_CURRENT_BINARY_DIR}/mmdevapi_stubs.c)
 
-if(NOT ARCH STREQUAL "arm")
-    list(APPEND SOURCE
-        reactos_capture_engine.c
-        reactos_devicetopology.c
-        reactos_capture_engine.h
-        reactos_render_engine.c
-        reactos_render_engine.h
-        reactos_wdmaud.c)
-endif()
 
 list(APPEND PCH_SKIP_SOURCE
     guid.c)
@@ -44,7 +41,7 @@ if(WOW64_I386_RUNTIME)
     target_compile_definitions(mmdevapi PRIVATE WOW64_I386_RUNTIME)
 endif()
 target_link_libraries(mmdevapi uuid wine)
-add_importlibs(mmdevapi ole32 oleaut32 user32 advapi32 version setupapi msvcrt kernel32_vista kernel32 ntdll)
+add_importlibs(mmdevapi ole32 oleaut32 user32 advapi32 version setupapi msvcrt kernel32 ntdll)
 add_delay_importlibs(mmdevapi winmm)
 add_dependencies(mmdevapi dxsdk)
 add_cd_file(TARGET mmdevapi DESTINATION reactos/system32 FOR all)

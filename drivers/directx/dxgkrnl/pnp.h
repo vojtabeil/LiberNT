@@ -111,6 +111,8 @@ typedef struct _DXGK_CHILD_PDO_EXTENSION
     ULONG                   JoinedInto;
 
     BOOLEAN                 Reported;
+    BOOLEAN                 ReconnectPending;
+    ULONG64                 ReportedConnectSequence;
 
 } DXGK_CHILD_PDO_EXTENSION, *PDXGK_CHILD_PDO_EXTENSION;
 
@@ -178,6 +180,14 @@ DxgkpQueryBusRelations(
 
 NTSTATUS
 DxgkPnpCacheInitialChildRelations(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+NTSTATUS
+DxgkPnpEnableHotPlugDetection(
+    _In_ PDXGKRNL_ADAPTER Adapter);
+
+VOID
+DxgkPnpDisableHotPlugDetection(
     _In_ PDXGKRNL_ADAPTER Adapter);
 
 /*

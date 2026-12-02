@@ -199,7 +199,7 @@ std::wstring CatalogNote(const DeviceInfo &device, const std::vector<CatalogUpda
         return LoadText(IDS_NOTE_NOT_FOUND);
     if (error)
         return FormatText(IDS_NOTE_FAILED, ErrorText(error));
-    switch (CompareVersionText(device, updates.front().Version))
+    switch (CompareVersionText(device, updates.front().Version, updates.front().HardwareIds))
     {
         case DriverOrder::Missing:
             return FormatText(IDS_NOTE_AVAILABLE, updates.front().Version);
@@ -216,7 +216,7 @@ ChoiceState StateOf(const DeviceInfo &device, const CatalogUpdate &update, const
 
     if (entry && _wcsicmp(entry->UpdateId.c_str(), update.Id.c_str()) == 0)
         return ChoiceState::Same;
-    switch (CompareVersionText(device, update.Version))
+    switch (CompareVersionText(device, update.Version, update.HardwareIds))
     {
         case DriverOrder::Missing:
             return ChoiceState::Missing;
@@ -286,6 +286,7 @@ struct ScanWork
     volatile LONG Parked;
     volatile LONG Pending;
     volatile LONG Error;
+    volatile LONG Searches;
 };
 
 DWORD WINAPI ScanWorker(LPVOID parameter)
@@ -338,12 +339,13 @@ DWORD WINAPI ScanWorker(LPVOID parameter)
             }
         }
     }
+    InterlockedExchangeAdd(&work->Searches, (LONG)catalog.Searches());
     return 0;
 }
 
 DWORD ScanPlans(Catalog &catalog, std::vector<SearchPlan> &plans, PlanSink &sink)
 {
-    ScanWork work = { &plans, &sink, NULL, NULL, NULL, -1, 0, 0, ERROR_SUCCESS };
+    ScanWork work = { &plans, &sink, NULL, NULL, NULL, -1, 0, 0, ERROR_SUCCESS, 0 };
     DWORD error = ERROR_SUCCESS;
 
     catalog.SetThrottleWait(false);
@@ -384,6 +386,7 @@ DWORD ScanPlans(Catalog &catalog, std::vector<SearchPlan> &plans, PlanSink &sink
     }
     if (work.Report)
         CloseHandle(work.Report);
+    catalog.AddSearches((unsigned)work.Searches);
     return error == ERROR_CANCELLED ? error : (IsOfflineError(error) ? error : ERROR_SUCCESS);
 }
 
@@ -403,8 +406,8 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
     class DownloadProgress : public ProgressCallback
     {
     public:
-        explicit DownloadProgress(const Reporter &reporter)
-            : m_Report(reporter), m_Last(-2), m_Tick(GetTickCount64()), m_Bytes(0), m_Rate(0)
+        DownloadProgress(const Reporter &reporter, const std::wstring &text)
+            : m_Report(reporter), m_Text(text), m_Last(-2), m_Tick(GetTickCount64()), m_Bytes(0), m_Rate(0)
         {
         }
 
@@ -422,12 +425,13 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
             if (step != m_Last)
             {
                 m_Last = step;
-                m_Report.Download(LoadText(IDS_PROGRESS_DOWNLOADING), total ? step : -1, SpeedText(m_Rate));
+                m_Report.Download(m_Text, total ? step : -1, SpeedText(m_Rate));
             }
         }
 
     private:
         const Reporter &m_Report;
+        std::wstring m_Text;
         int m_Last;
         ULONGLONG m_Tick;
         ULONGLONG m_Bytes;
@@ -435,10 +439,11 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
     };
     Catalog catalog;
     std::vector<CatalogFile> files;
-    std::wstring offered = update.Model.empty() ? update.Title : update.Model;
+    std::wstring offered = OfferedName(update);
     std::wstring directory = PackageDirectory(update.Id), package = directory + L"\\package";
     HistoryEntry entry;
     PackageDriver driver;
+    bool uncovered = false;
     DWORD error;
 
     reboot = FALSE;
@@ -469,7 +474,7 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
     for (size_t i = 0; !error && i < files.size(); i++)
     {
         std::wstring name = SafeFileName(files[i].FileName), path = directory + L"\\" + name;
-        DownloadProgress progress(report);
+        DownloadProgress progress(report, FormatText(IDS_PROGRESS_DOWNLOADING, update.Title));
 
         if (name.empty())
         {
@@ -489,7 +494,13 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
     {
         report(LoadText(IDS_PROGRESS_VERIFY), -1);
         error = VerifyPackage(package, detail);
-        if (error && error != ERROR_LNTDRV_NOT_COVERED)
+        if (error == ERROR_LNTDRV_NOT_COVERED)
+        {
+            /* A file of another model's section may be outside the catalog; decide on this driver's files below */
+            uncovered = true;
+            error = ERROR_SUCCESS;
+        }
+        else if (error)
         {
             OutputDebugStringW((L"[LNTDRV] " + device.Name + L": " + ErrorText(error) + L"\n").c_str());
             detail = LoadText(IDS_RESULT_UNSIGNED);
@@ -501,6 +512,14 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
         report(LoadText(IDS_PROGRESS_CHECK), -1);
         error = FindPackageDriver(device, PackageInfs(package), driver);
     }
+    if (!error && uncovered)
+    {
+        std::vector<std::wstring> queued;
+
+        error = QueuedFiles(driver, queued);
+        if (!error)
+            error = VerifyPackage(package, detail, &queued);
+    }
     if (!error)
     {
         DriverOrder order = CompareWithInstalled(device, driver);
@@ -510,6 +529,14 @@ DWORD RunInstall(HWND owner, const DeviceInfo &device, const CatalogUpdate &upda
             error = ERROR_LNTDRV_ALREADY_INSTALLED;
         else if (order == DriverOrder::Older)
             error = ERROR_LNTDRV_NOT_NEWER;
+    }
+    if (!error)
+    {
+        std::wstring protectedFile;
+
+        error = FindProtectedFile(driver, protectedFile);
+        if (error == ERROR_LNTDRV_PROTECTED_FILE)
+            detail = protectedFile;
     }
     if (!error && IsCancelled(cancel))
         error = ERROR_CANCELLED;
@@ -847,7 +874,7 @@ public:
             Outcome outcome = { choice.Device.Name, choice.Update.Title, std::wstring(), ERROR_SUCCESS, FALSE,
                                 false, std::wstring() };
             std::wstring step = FormatText(IDS_INSTALL_STEP, NumberText(m_Offset + i + 1), NumberText(m_Total),
-                                           choice.Device.Name);
+                                           OfferedName(choice.Update));
             DeviceInfo current;
 
             if (IsCancelled(m_Cancel))
@@ -2089,32 +2116,6 @@ public:
     }
 };
 
-std::wstring GroupKey(const DeviceInfo &device)
-{
-    return device.HardwareIds.empty() ? device.InstanceId : device.HardwareIds.front();
-}
-
-std::vector<std::vector<DeviceInfo>> MissingGroups(const std::vector<DeviceInfo> &devices, bool searchable)
-{
-    std::vector<std::vector<DeviceInfo>> groups;
-
-    for (const DeviceInfo &device : devices)
-    {
-        std::wstring key = GroupKey(device);
-        auto group = std::find_if(groups.begin(), groups.end(), [&key](const std::vector<DeviceInfo> &other) {
-            return _wcsicmp(GroupKey(other.front()).c_str(), key.c_str()) == 0;
-        });
-
-        if (!NeedsDriver(device) || (searchable && CatalogQueries(device).empty()))
-            continue;
-        if (group == groups.end())
-            groups.push_back(std::vector<DeviceInfo>(1, device));
-        else
-            group->push_back(device);
-    }
-    return groups;
-}
-
 std::wstring GroupName(const std::vector<DeviceInfo> &group)
 {
     const DeviceInfo &first = group.front();
@@ -2219,7 +2220,7 @@ int RunCommand(int argc, LPWSTR *argv)
         };
         Catalog catalog;
         PrintThrottle throttle;
-        std::vector<std::vector<DeviceInfo>> groups = MissingGroups(devices, false);
+        std::vector<std::vector<DeviceInfo>> groups = MissingGroups(devices, false, false);
         std::vector<SearchPlan> plans;
         ScanSink sink(groups);
         size_t missing = 0;
@@ -2319,24 +2320,27 @@ int RunCommand(int argc, LPWSTR *argv)
         };
         Catalog catalog;
         PrintThrottle throttle;
-        std::vector<std::vector<DeviceInfo>> groups = MissingGroups(devices, true);
+        std::vector<std::vector<DeviceInfo>> groups = MissingInstallAllGroups(devices);
         std::vector<SearchPlan> plans;
         InstallSink sink(groups);
         size_t missing = 0;
+        int exitCode;
 
         catalog.SetThrottleCallback(&throttle);
         for (const std::vector<DeviceInfo> &group : groups)
         {
-            missing += group.size();
+            missing += std::count_if(group.begin(), group.end(), NeedsDriver);
             plans.push_back(DevicePlan(group.front()));
         }
         Print(FormatText(IDS_CLI_MISSING_TOTAL, NumberText(missing)));
-        ScanPlans(catalog, plans, sink);
+        error = ScanPlans(catalog, plans, sink);
+        if (InstallAllStopped(error, sink.Failed(), exitCode))
+            Print(ErrorText(error));
         Print(FormatText(IDS_CLI_SUMMARY, NumberText(sink.Installed()), NumberText(sink.Absent()),
                          NumberText(sink.Failed())) +
               (sink.Restart() ? L" " + LoadText(IDS_CLI_RESTART) : std::wstring()));
         OutputDebugStringW((L"[LNTDRV] Scan sent " + NumberText(catalog.Searches()) + L" catalog searches\n").c_str());
-        return (int)sink.Failed();
+        return exitCode;
     }
     if (_wcsicmp(command.c_str(), L"search") == 0 || install)
     {

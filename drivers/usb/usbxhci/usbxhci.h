@@ -16,7 +16,7 @@
 #include <usbdlib.h>
 #include <drivers/usbport/usbmport.h>
 #include <drivers/kdusbshare.h>
-#include <reactos/drivers/usbcapability.h>
+#include <libernt/drivers/usbcapability.h>
 
 #include "hardware.h"
 
@@ -215,9 +215,12 @@ typedef struct _XHCI_EXTENSION {
   KSPIN_LOCK CommandLock;
   KSPIN_LOCK EventRingLock;
   volatile LONG EventClaimTicket;
-  volatile LONG EventTicketOnCpu[MAXIMUM_PROCESSORS];
+  volatile LONG *EventTicketOnCpu;
+  ULONG EventTicketCpuCount;
   LIST_ENTRY DeferredTransferList;
   KSPIN_LOCK DeferredTransferLock;
+  KDPC DeferredDrainDpc;
+  volatile LONG DeferredDrainActive;
     PHYSICAL_ADDRESS DeviceContextsPhysical;
     PHYSICAL_ADDRESS InputContextsPhysical;
     PHYSICAL_ADDRESS Ep0RingArrayPhysical;

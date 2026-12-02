@@ -22,6 +22,14 @@ ULONG g_BaseHandlers = 0;
 
 DWORD g_dwWinVer = 0;
 
+/* Failed-attach cleanup runs inside LdrLoadDll, one registration above an explicit unload. */
+static ULONG DetachHandlers(ULONG NormalCount)
+{
+    if (sizeof(void *) == 4 && NtCurrentPeb()->OSBuildNumber >= 26100 && !g_DllMainReturn)
+        return NormalCount + 1;
+    return NormalCount;
+}
+
 ULONG CountHandlers(VOID)
 {
     EXCEPTION_REGISTRATION_RECORD* exc;
@@ -52,7 +60,7 @@ VOID WINAPI notify_TlsCallback(IN HINSTANCE hDllHandle, IN DWORD dwReason, IN LP
     }
     else
     {
-        ok_int(handlers, g_TLS_DETACH);
+        ok_int(handlers, DetachHandlers(g_TLS_DETACH));
     }
 
     if (InterlockedCompareExchange(&g_TlsExcept, 0xffffff, dwReason) == dwReason)
@@ -75,7 +83,7 @@ BOOL WINAPI notify_DllMain(IN HINSTANCE hDllHandle, IN DWORD dwReason, IN LPVOID
     }
     else
     {
-        ok_int(handlers, g_DLL_DETACH); // For failures, see https://jira.reactos.org/browse/CORE-14857
+        ok_int(handlers, DetachHandlers(g_DLL_DETACH));
     }
 
     if (InterlockedCompareExchange(&g_DllMainExcept, 0xffffff, dwReason) == dwReason)
@@ -262,42 +270,7 @@ static void execute_test(void)
 }
 
 
-BOOL extract_resource(const WCHAR* Filename, LPCWSTR ResourceName)
-{
-    BOOL Success;
-    DWORD dwWritten, Size;
-    HGLOBAL hGlobal;
-    LPVOID pData;
-    HANDLE Handle;
-    HRSRC hRsrc = FindResourceW(GetModuleHandleW(NULL), ResourceName, (LPCWSTR)10);
-    ok(!!hRsrc, "Unable to find %s\n", wine_dbgstr_w(ResourceName));
-    if (!hRsrc)
-        return FALSE;
-
-    hGlobal = LoadResource(GetModuleHandleW(NULL), hRsrc);
-    Size = SizeofResource(GetModuleHandleW(NULL), hRsrc);
-    pData = LockResource(hGlobal);
-
-    ok(Size && !!pData, "Unable to load %s\n", wine_dbgstr_w(ResourceName));
-    if (!Size || !pData)
-        return FALSE;
-
-    Handle = CreateFileW(Filename, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-
-    if (Handle == INVALID_HANDLE_VALUE)
-    {
-        skip("Failed to create temp file %ls, error %lu\n", Filename, GetLastError());
-        return FALSE;
-    }
-    Success = WriteFile(Handle, pData, Size, &dwWritten, NULL);
-    ok(Success == TRUE, "WriteFile failed with %lu\n", GetLastError());
-    ok(dwWritten == Size, "WriteFile wrote %lu bytes instead of %lu\n", dwWritten, Size);
-    CloseHandle(Handle);
-    Success = Success && (dwWritten == Size);
-
-    return Success;
-}
-
+BOOL extract_resource(const WCHAR *Filename, LPCWSTR ResourceName);
 
 START_TEST(load_notifications)
 {
@@ -329,7 +302,7 @@ START_TEST(load_notifications)
         g_TLS_DETACH = 5;
         g_DLL_DETACH = 4;
     }
-    else if (sizeof(void *) != sizeof(ULONGLONG))
+    else if (sizeof(void *) == 4 && Peb->OSBuildNumber < 26100)
     {
         g_TLS_ATTACH = 1;
         g_TLS_DETACH = 1;

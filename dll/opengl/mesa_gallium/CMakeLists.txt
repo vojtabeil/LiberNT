@@ -44,6 +44,10 @@ elseif(ARCH STREQUAL "arm64")
         set(_mesa_d3d_umd_name rpi5vc4d3d)
     endif()
     set(_mesa_support_targets rpi3vc4kmt vc4kmt zlib)
+elseif(ARCH STREQUAL "arm")
+    set(_mesa_processor arm)
+    set(_mesa_triple armv7-w64-mingw32)
+    set(_mesa_support_targets rpi3vc4kmt vc4kmt zlib)
 elseif(ARCH STREQUAL "riscv64")
     set(_mesa_processor riscv64)
     set(_mesa_triple riscv64-w64-mingw32)
@@ -53,14 +57,12 @@ elseif(ARCH STREQUAL "riscv64")
         set(_mesa_compiler_launcher
             -DCMAKE_C_COMPILER_LAUNCHER:FILEPATH=${RV64X_COMPILER_LAUNCHER}
             -DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH=${RV64X_COMPILER_LAUNCHER})
-    else()
-        set(_mesa_compiler_launcher -DCMAKE_C_COMPILER_LAUNCHER:FILEPATH= -DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH=)
     endif()
     set(_mesa_features -DMESA_IMAGINATION:BOOL=ON -DMESA_ZINK:BOOL=ON)
     set(_mesa_support_targets pvrkmt)
     set(_mesa_d3d_umd_name d3d10zink)
 else()
-    message(FATAL_ERROR "Mesa Gallium requires an i386, amd64, arm64 or riscv64 target.")
+    message(FATAL_ERROR "Mesa Gallium requires an i386, amd64, arm, arm64 or riscv64 target.")
 endif()
 string(JOIN " " _mesa_arch_flags ${_mesa_arch_flags})
 
@@ -101,6 +103,9 @@ if(NOT _mesa_python_status EQUAL 0)
 endif()
 include("${REACTOS_SOURCE_DIR}/sdk/cmake/nested-build.cmake")
 include(ExternalProject)
+if(NOT _mesa_compiler_launcher)
+    set(_mesa_compiler_launcher ${REACTOS_NESTED_COMPILER_LAUNCHER})
+endif()
 
 set(MESA_WORK_DIR "${CMAKE_CURRENT_BINARY_DIR}/mesa-source")
 set(MESA_BINARY_DIR "${MESA_WORK_DIR}/cmake-build")
@@ -112,7 +117,7 @@ set(_mesa_sdk_targets
 if(ARM64EC_RUNTIME)
     list(APPEND _mesa_sdk_targets chpe)
 elseif(ARCH STREQUAL "arm64")
-    list(APPEND _mesa_sdk_targets setjmp)
+    list(APPEND _mesa_sdk_targets setjmp loadconfig)
 endif()
 export_sdk_libraries(mesa_reactos_sdk_libs "${MESA_SDK_LIBDIR}"
     LIBRARIES ${_mesa_sdk_targets}
@@ -200,16 +205,15 @@ ExternalProject_Add(mesa_gallium_build
         -DREACTOS_SDK_BUILD_DIR:PATH=${REACTOS_BINARY_DIR}
         -DREACTOS_SDK_LIBDIR:PATH=${MESA_SDK_LIBDIR}
         -DREACTOS_SDK_CXX_RUNTIME:PATH=${REACTOS_LIBCXX_ROOT}
-        -DMESA_REACTOS_SOURCE_DIR:PATH=${REACTOS_SOURCE_DIR}
-        -DMESA_REACTOS_BUILD_DIR:PATH=${REACTOS_BINARY_DIR}
+        -DMESA_LIBERNT_SOURCE_DIR:PATH=${REACTOS_SOURCE_DIR}
+        -DMESA_LIBERNT_BUILD_DIR:PATH=${REACTOS_BINARY_DIR}
         -DMESA_ARCH:STRING=${_mesa_arch}
         -DMESA_WGL_DLL_NAME:STRING=mesa_gallium
         -DMESA_ASSERTIONS:BOOL=${_mesa_assertions}
         ${_mesa_compiler_launcher}
         ${_mesa_features}
     BUILD_COMMAND ${MESA_NINJA} -C <BINARY_DIR> -t recompact
-        COMMAND ${CMAKE_COMMAND} -E env CCACHE_DISABLE=1 SCCACHE_DISABLE=1
-        ${REACTOS_NESTED_BUILD} <BINARY_DIR> --target ${_mesa_build_targets}
+        COMMAND ${REACTOS_NESTED_BUILD} <BINARY_DIR> --target ${_mesa_build_targets}
     BUILD_ALWAYS TRUE
     INSTALL_COMMAND ""
     BUILD_BYPRODUCTS ${_mesa_build_byproducts}

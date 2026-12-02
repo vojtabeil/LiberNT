@@ -81,6 +81,24 @@ DxgkGpuVaCoreIsPageAligned(
     return (Value & (DXGK_GPUVA_CORE_PAGE_SIZE - 1)) == 0;
 }
 
+/* A user placement whose window is the whole address space starts above 4 GB, so the low range stays free for
+ * requests bounded to it, such as a driver's context allocations. */
+BOOLEAN
+DxgkGpuVaCoreUnboundedFloor(
+    _In_ ULONGLONG MinAddress,
+    _In_ ULONGLONG MaxAddress,
+    _In_ ULONGLONG SpaceStart,
+    _In_ ULONGLONG SpaceEnd,
+    _Out_ PULONGLONG Floor)
+{
+    *Floor = MinAddress;
+    if (MinAddress > SpaceStart || MaxAddress < SpaceEnd || SpaceEnd <= DXGK_GPUVA_CORE_UNBOUNDED_FLOOR)
+        return FALSE;
+    /* TODO: INFO_NEEDED: the base Windows 11 uses for unbounded user placements */
+    *Floor = DXGK_GPUVA_CORE_UNBOUNDED_FLOOR;
+    return TRUE;
+}
+
 BOOLEAN
 DxgkGpuVaCorePageCount(
     _In_ ULONGLONG Address,
@@ -487,6 +505,16 @@ DxgkGpuVaCoreUsesPagingProcessVa(
            AdapterUpdateMode == DXGK_GPUVA_CORE_UPDATE_GPU_PHYSICAL;
 }
 
+/* A GPU_PHYSICAL adapter runs paging buffers by their address in the paging process; only that process's own initialization is completed with the CPU */
+BOOLEAN
+DxgkGpuVaCorePagingBufferReachable(
+    _In_ ULONG AdapterUpdateMode,
+    _In_ BOOLEAN PagingProcessInit,
+    _In_ BOOLEAN BufferHasPagingVa)
+{
+    return AdapterUpdateMode != DXGK_GPUVA_CORE_UPDATE_GPU_PHYSICAL || PagingProcessInit || BufferHasPagingVa;
+}
+
 /* An update described before placement lands where the table will not be. */
 DXGK_GPUVA_TABLE_SNAPSHOT
 DxgkGpuVaCoreTableSnapshot(
@@ -504,6 +532,18 @@ DxgkGpuVaCoreTableSnapshot(
     if (Dirty)
         return DxgkGpuVaTableSnapshotDirty;
     return DxgkGpuVaTableSnapshotNone;
+}
+
+VOID
+DxgkGpuVaCoreProcessKind(
+    _In_ BOOLEAN PagingProcess,
+    _In_ BOOLEAN SystemEprocess,
+    _Out_ PBOOLEAN SystemProcess,
+    _Out_ PBOOLEAN GdiProcess)
+{
+    ASSERT(!PagingProcess || SystemEprocess);
+    *SystemProcess = PagingProcess;
+    *GdiProcess = !PagingProcess && SystemEprocess;
 }
 
 /* EOF */

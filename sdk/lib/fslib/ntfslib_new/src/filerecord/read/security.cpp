@@ -160,7 +160,7 @@ ValidateAcl(_In_ const UCHAR* Descriptor,
     return AceOffset <= AclSize;
 }
 
-static BOOLEAN
+BOOLEAN
 ValidateSecurityDescriptor(_In_ const UCHAR* Descriptor,
                            _In_ ULONG DescriptorLength)
 {
@@ -715,6 +715,7 @@ FindSecurityIdInNode(
 
     if (HeaderBytes < sizeof(*Header) ||
         Header->IndexOffset < sizeof(*Header) ||
+        (Header->IndexOffset & 7) != 0 ||
         Header->IndexOffset > Header->TotalIndexSize ||
         Header->TotalIndexSize > HeaderBytes ||
         (Header->Flags & ~NTFS_INDEX_HEADER_LARGE) != 0)
@@ -877,7 +878,7 @@ FindSecurityDescriptorLocation(
         IndexRecordSize < sizeof(IndexBuffer) ||
         IndexRecordSize % DiskVolume->BytesPerSector != 0 ||
         IndexRoot->ClusPerIndexRec !=
-            (UCHAR)DiskVolume->ClustersPerIndexRecord)
+            IndexRootClustersPerIndexRecord(DiskVolume))
     {
         return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -1544,7 +1545,7 @@ LoadSecureIndex(
         Index->RecordSize < sizeof(IndexBuffer) ||
         Index->RecordSize % DiskVolume->BytesPerSector != 0 ||
         Root->ClusPerIndexRec !=
-            (UCHAR)DiskVolume->ClustersPerIndexRecord)
+            IndexRootClustersPerIndexRecord(DiskVolume))
     {
         return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -1707,6 +1708,7 @@ FindSecurityByHashInNode(
     if (Depth > 32 ||
         HeaderBytes < sizeof(*Header) ||
         Header->IndexOffset < sizeof(*Header) ||
+        (Header->IndexOffset & 7) != 0 ||
         Header->IndexOffset > Header->TotalIndexSize ||
         Header->TotalIndexSize > HeaderBytes)
     {
@@ -1852,6 +1854,7 @@ FindLastSecurityLocation(
         if (Depth > 32 ||
             HeaderBytes < sizeof(*Header) ||
             Header->IndexOffset < sizeof(*Header) ||
+            (Header->IndexOffset & 7) != 0 ||
             Header->IndexOffset > Header->TotalIndexSize ||
             Header->TotalIndexSize > HeaderBytes)
         {
@@ -2200,9 +2203,8 @@ FileRecord::ReadSecurityDescriptor(
     _Inout_ PULONG BufferLength)
 {
     PAttribute SecurityAttribute;
-    PAttribute StandardAttribute;
-    PUCHAR StandardData;
     ULONG SecurityId;
+    NTSTATUS Status;
 
     if (!BufferLength)
         return STATUS_INVALID_PARAMETER;
@@ -2237,6 +2239,24 @@ FileRecord::ReadSecurityDescriptor(
         return DirectStatus;
     }
 
+    Status = GetSecurityId(&SecurityId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return DiskVolume->ReadSecurityDescriptorById(
+        SecurityId,
+        Buffer,
+        BufferLength);
+}
+
+NTSTATUS
+FileRecord::GetSecurityId(
+    _Out_ PULONG SecurityId)
+{
+    PAttribute StandardAttribute;
+    PUCHAR StandardData;
+
+    *SecurityId = 0;
     StandardAttribute = GetAttribute(
         TypeStandardInformation,
         NULL);
@@ -2263,14 +2283,44 @@ FileRecord::ReadSecurityDescriptor(
 
     StandardData = reinterpret_cast<PUCHAR>(
         GetResidentDataPointer(StandardAttribute));
-    SecurityId = ReadUnalignedU32(
+    *SecurityId = ReadUnalignedU32(
         StandardData +
         FIELD_OFFSET(StandardInformationEx, SecurityId));
-    if (SecurityId == 0)
-        return STATUS_NOT_FOUND;
+    return *SecurityId ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
 
-    return DiskVolume->ReadSecurityDescriptorById(
-        SecurityId,
-        Buffer,
-        BufferLength);
+NTSTATUS
+FileRecord::ReadCachedSecurityDescriptor(
+    _In_opt_ PUCHAR Buffer,
+    _Inout_ PULONG BufferLength)
+{
+    ULONG SecurityId;
+    NTSTATUS Status;
+
+    if (!BufferLength)
+        return STATUS_INVALID_PARAMETER;
+
+    if (GetAttribute(TypeSecurityDescriptor, NULL))
+    {
+        if (DiskVolume->ReadCachedRecordDescriptor(RecordNumber,
+                                                   Buffer,
+                                                   BufferLength,
+                                                   &Status))
+        {
+            return Status;
+        }
+        return STATUS_RETRY;
+    }
+
+    Status = GetSecurityId(&SecurityId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (DiskVolume->ReadCachedSecurityDescriptor(SecurityId,
+                                                 Buffer,
+                                                 BufferLength,
+                                                 &Status))
+    {
+        return Status;
+    }
+    return STATUS_RETRY;
 }

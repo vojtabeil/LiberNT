@@ -16,11 +16,13 @@ typedef VOID (WINAPI *PNETLOGONMAIN)(INT ArgCount, PWSTR *ArgVector);
 
 static VOID WINAPI NetlogonServiceMain(DWORD dwArgc, PWSTR *pszArgv);
 static VOID WINAPI SamSsServiceMain(DWORD dwArgc, PWSTR *pszArgv);
+static VOID WINAPI KeyIsoServiceMain(DWORD dwArgc, PWSTR *pszArgv);
 
 SERVICE_TABLE_ENTRYW ServiceTable[] =
 {
     {L"NETLOGON", NetlogonServiceMain},
     {L"SAMSS", SamSsServiceMain},
+    {L"KEYISO", KeyIsoServiceMain},
     {NULL, NULL}
 };
 
@@ -98,6 +100,53 @@ SamSsServiceMain(
     SetServiceStatus(hStatus, &ServiceStatus);
 
     ServiceStatus.dwCurrentState = SERVICE_RUNNING;
+    ServiceStatus.dwCheckPoint = 0;
+    ServiceStatus.dwWaitHint = 0;
+
+    SetServiceStatus(hStatus, &ServiceStatus);
+}
+
+
+/*
+ * CNG Key Isolation. On Windows it runs in this process and performs the private key
+ * operations of the Microsoft Software Key Storage Provider for its clients. LiberNT's
+ * key storage provider (ncrypt) does them in the client's own process, so there is no
+ * isolation RPC interface to serve yet. The service reports, as SamSs does for the SAM,
+ * that key storage is available; services that declare a dependency on KeyIso (SQL
+ * Server does) can then start.
+ */
+static
+VOID
+WINAPI
+KeyIsoControlHandler(
+    _In_ DWORD fdwControl)
+{
+    TRACE("KeyIsoControlHandler(%lu)\n", fdwControl);
+}
+
+
+static
+VOID
+WINAPI
+KeyIsoServiceMain(
+    _In_ DWORD dwArgc,
+    _In_ PWSTR *pszArgv)
+{
+    SERVICE_STATUS_HANDLE hStatus;
+    SERVICE_STATUS ServiceStatus;
+
+    TRACE("KeyIsoServiceMain(%lu %p)\n", dwArgc, pszArgv);
+
+    hStatus = RegisterServiceCtrlHandlerW(L"KEYISO",
+                                          KeyIsoControlHandler);
+    if (hStatus == NULL)
+        return;
+
+    ServiceStatus.dwServiceType = SERVICE_WIN32_SHARE_PROCESS;
+    ServiceStatus.dwCurrentState = SERVICE_RUNNING;
+    ServiceStatus.dwControlsAccepted = 0;
+    ServiceStatus.dwWin32ExitCode = ERROR_SUCCESS;
+    ServiceStatus.dwServiceSpecificExitCode = ERROR_SUCCESS;
     ServiceStatus.dwCheckPoint = 0;
     ServiceStatus.dwWaitHint = 0;
 

@@ -158,6 +158,22 @@ GetAddrInfoExW(
 #define GetAddrInfoEx GetAddrInfoExA
 #endif
 
+#if (_WIN32_WINNT >= 0x0602)
+
+WINSOCK_API_LINKAGE
+INT
+WSAAPI
+GetAddrInfoExCancel(
+  _In_ LPHANDLE lpHandle);
+
+WINSOCK_API_LINKAGE
+INT
+WSAAPI
+GetAddrInfoExOverlappedResult(
+  _In_ LPOVERLAPPED lpOverlapped);
+
+#endif
+
 #if INCL_WINSOCK_API_TYPEDEFS
 
 typedef INT
@@ -893,3 +909,35 @@ WSASetUdpRecvMaxCoalescedSize(
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* TODO: LiberNT does not implement the functions below yet */
+INT WINAPI WSAGetFailConnectOnIcmpError(SOCKET Socket, DWORD *Enabled);
+INT WINAPI WSAGetIPUserMtu(SOCKET Socket, DWORD *Mtu);
+INT WINAPI WSAGetReceivedProcessorOption(SOCKET Socket, BOOLEAN *Enabled);
+INT WINAPI WSAGetRecvIPEcn(SOCKET Socket, DWORD *Enabled);
+INT WINAPI WSASetFailConnectOnIcmpError(SOCKET Socket, DWORD Enabled);
+INT WINAPI WSASetIPUserMtu(SOCKET Socket, DWORD Mtu);
+INT WINAPI WSASetReceivedProcessorOption(SOCKET Socket, BOOLEAN Enabled);
+INT WINAPI WSASetRecvIPEcn(SOCKET Socket, DWORD Enabled);
+
+#ifdef __cplusplus
+}
+#endif
+
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* TODO: LiberNT does not implement the functions below yet */
+INT WINAPI WSAGetIcmpErrorInfo(SOCKET Socket, ICMP_ERROR_INFO *Info);
+
+#ifdef __cplusplus
+}
+#endif
+

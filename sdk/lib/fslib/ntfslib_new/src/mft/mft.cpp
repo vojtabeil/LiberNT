@@ -45,7 +45,9 @@ InitializeFileRecordBuffer(
     }
 
     UsaCount =
-        FileRecordSize / DiskVolume->BytesPerSector + 1;
+        FileRecordSize /
+            (DiskVolume->FixupStride ? DiskVolume->FixupStride : DiskVolume->BytesPerSector) +
+        1;
     if (UsaCount > MAXUSHORT ||
         UsaCount >
             (MAXULONG -
@@ -180,12 +182,33 @@ MasterFileTable::MasterFileTable(_In_ PVolume TargetVolume,
      * $MFTMirr. That descriptor is MFT record 1 in the main $MFT stream.
      */
     if (MFTFile)
+    {
         MFTDataAttr = MFTFile->GetAttribute(TypeData, NULL);
+        (void)NtfsGetFixupStride(MFTFile->Header->Header.SizeOfUpdateSequence,
+                                 MFTFile->Header->AllocatedSize,
+                                 DiskVolume->BytesPerSector,
+                                 &DiskVolume->FixupStride);
+        if (MFTDataAttr && MFTDataAttr->IsNonResident)
+        {
+            PDataRun Tail = MFTFile->GetCachedDataRuns(MFTDataAttr);
+
+            while (Tail && Tail->NextRun)
+                Tail = Tail->NextRun;
+            if (Tail && !Tail->IsSparse &&
+                Tail->LCN <= ~(ULONGLONG)0 - Tail->Length)
+            {
+                DiskVolume->SetMftZone(Tail->LCN + Tail->Length);
+            }
+        }
+    }
 
     // Initialize $MFTMirr
-    Status = GetFileRecord(_MFTMirr, &MFTMirrFile);
-    if (!NT_SUCCESS(Status))
-        DPRINT1("Failed to get $MFTMirr!\n");
+    if (MFTDataAttr)
+    {
+        Status = GetFileRecord(_MFTMirr, &MFTMirrFile);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("Failed to get $MFTMirr!\n");
+    }
 
     /* Cache the $DATA attributes so GetFileRecord() doesn't re-walk the
      * attribute list on every call. The persistent records memoize their
@@ -223,12 +246,8 @@ MasterFileTable::QueryVolumeInformation(
         MFTDataAttr->NonResident.DataSize;
     Information->MftStartLcn = MFTLCN;
     Information->Mft2StartLcn = MFTMirrLCN;
-
-    /*
-     * The MFT-zone bounds deliberately remain zero.
-     * This allocator does not reserve or enforce an MFT zone, so reporting
-     * guessed bounds would promise space that is not actually protected.
-     */
+    Information->MftZoneStart = DiskVolume->MftZoneStart;
+    Information->MftZoneEnd = DiskVolume->MftZoneEnd;
     return STATUS_SUCCESS;
 }
 
@@ -586,49 +605,17 @@ ExtendMftDataToAllocation(
 }
 
 NTSTATUS
-MasterFileTable::AllocateFileRecord(
-    _In_ ULONGLONG BaseFileReference,
-    _In_ BOOLEAN IsDirectory,
-    _Out_ PFileRecord* File)
+MasterFileTable::FindAllocationCandidate(_Out_ PULONGLONG Number)
 {
     PAttribute BitmapAttribute;
-    PFileRecord NewFile = NULL;
-    PUCHAR BitmapBuffer = NULL;
-    ULONGLONG BitmapDataLength;
-    ULONGLONG BitmapByteCount;
-    ULONGLONG ByteOffset;
-    ULONGLONG Candidate = 0;
-    ULONGLONG RecordCount;
-    ULONGLONG RequiredBitmapLength;
-    ULONG ChunkLength;
-    ULONG ReadLength;
-    USHORT SequenceNumber = 1;
+    PUCHAR BitmapBuffer;
+    ULONGLONG BitmapDataLength, BitmapByteCount, ByteOffset, Candidate = 0;
+    ULONG ChunkLength, ReadLength;
     BOOLEAN Found = FALSE;
-    BOOLEAN RecordWritten = FALSE;
-    UCHAR BitmapByte;
-    UCHAR BitMask;
     NTSTATUS Status;
 
-    if (!File)
-        return STATUS_INVALID_PARAMETER;
-    *File = NULL;
-    if (!DiskVolume || DiskVolume->IsReadOnly ||
-        !MFTFile || !MFTDataAttr ||
-        !MFTDataAttr->IsNonResident ||
-        FileRecordSize == 0)
-    {
+    if (!MFTFile || !MFTDataAttr || !MFTDataAttr->IsNonResident || !FileRecordSize)
         return STATUS_INVALID_DEVICE_STATE;
-    }
-    if (BaseFileReference != 0 &&
-        (GetSequenceFromFileRef(
-             BaseFileReference) == 0 ||
-         GetFRNFromFileRef(
-             BaseFileReference) == _MFT ||
-         GetFRNFromFileRef(
-             BaseFileReference) > MAXULONG))
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
     if (MFTDataAttr->NonResident.DataSize <
             FileRecordSize ||
         MFTDataAttr->NonResident.DataSize %
@@ -637,7 +624,7 @@ MasterFileTable::AllocateFileRecord(
         return STATUS_FILE_CORRUPT_ERROR;
     }
 
-    RecordCount =
+    const ULONGLONG RecordCount =
         MFTDataAttr->NonResident.DataSize /
         FileRecordSize;
     if (RecordCount <
@@ -659,7 +646,7 @@ MasterFileTable::AllocateFileRecord(
     {
         AllocationScanBuffer =
             new(PagedPool, TAG_MFT)
-                UCHAR[MFT_ALLOCATION_BITMAP_CHUNK_SIZE];
+                UCHAR[NTFS_METADATA_BLOCK_SIZE];
     }
     BitmapBuffer = AllocationScanBuffer;
     if (!BitmapBuffer)
@@ -686,8 +673,7 @@ ScanAgain:
     {
         ChunkLength = (ULONG)min(
             BitmapByteCount - ByteOffset,
-            (ULONGLONG)
-                MFT_ALLOCATION_BITMAP_CHUNK_SIZE);
+            NTFS_METADATA_BLOCK_SIZE - ByteOffset % NTFS_METADATA_BLOCK_SIZE);
         ReadLength = ChunkLength;
         Status = MFTFile->CopyData(
             BitmapAttribute,
@@ -698,7 +684,7 @@ ScanAgain:
         {
             if (NT_SUCCESS(Status))
                 Status = STATUS_END_OF_FILE;
-            goto Done;
+            return Status;
         }
 
         for (ULONG Index = 0;
@@ -755,12 +741,62 @@ ScanAgain:
         goto ScanAgain;
     }
 
-    if (Found)
+    *Number = Found ? Candidate : RecordCount;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+MasterFileTable::AllocateFileRecord(
+    _In_ ULONGLONG BaseFileReference,
+    _In_ BOOLEAN IsDirectory,
+    _Out_ PFileRecord* File)
+{
+    PAttribute BitmapAttribute;
+    PFileRecord NewFile = NULL;
+    ULONGLONG BitmapDataLength;
+    ULONGLONG ByteOffset;
+    ULONGLONG Candidate = 0;
+    ULONGLONG RecordCount;
+    ULONGLONG RequiredBitmapLength;
+    ULONG ReadLength;
+    USHORT SequenceNumber = 1;
+    BOOLEAN RecordWritten = FALSE;
+    UCHAR BitmapByte;
+    UCHAR BitMask;
+    NTSTATUS Status;
+
+    if (!File)
+        return STATUS_INVALID_PARAMETER;
+    *File = NULL;
+    if (!DiskVolume || DiskVolume->IsReadOnly ||
+        !MFTFile || !MFTDataAttr ||
+        !MFTDataAttr->IsNonResident ||
+        FileRecordSize == 0)
+    {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (BaseFileReference != 0 &&
+        (GetSequenceFromFileRef(
+             BaseFileReference) == 0 ||
+         GetFRNFromFileRef(
+             BaseFileReference) == _MFT ||
+         GetFRNFromFileRef(
+             BaseFileReference) > MAXULONG))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Status = FindAllocationCandidate(&Candidate);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RecordCount = MFTDataAttr->NonResident.DataSize / FileRecordSize;
+    BitmapAttribute = MFTFile->GetAttribute(TypeBitmap, NULL);
+    ASSERT(BitmapAttribute != NULL);
+    BitmapDataLength = GetAttributeDataSize(BitmapAttribute);
+    if (Candidate < RecordCount)
         FreeRecordHint = Candidate + 1;
 
-    if (!Found)
+    else
     {
-        Candidate = RecordCount;
         if (Candidate > MAXULONG ||
             Candidate >
                 NTFS_MAX_SIGNED_OFFSET /
@@ -1012,7 +1048,6 @@ Done:
         (void)WriteFileRecordToMFT(NewFile);
     }
     delete NewFile;
-    /* BitmapBuffer is the table's persistent scratch; it stays. */
     return Status;
 }
 

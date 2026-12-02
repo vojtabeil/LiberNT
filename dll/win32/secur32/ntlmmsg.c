@@ -7,6 +7,8 @@
 
 #include "precomp.h"
 
+#include <lsass/lsass.h>
+
 #include <wine/debug.h>
 WINE_DEFAULT_DEBUG_CHANNEL(ntlm);
 
@@ -262,6 +264,37 @@ static void NtlmMic(const BYTE *Key, PNegoHelper Context, const BYTE *Authentica
     HMACMD5Final(&Hmac, Mic);
 }
 
+/* The challenge comes from this machine when its NetBIOS computer name is ours */
+static BOOL NtlmIsLocalChallenge(const NTLM_FIELD *TargetInfo, const WCHAR *Computer, ULONG ComputerLength)
+{
+    const BYTE *Name;
+    ULONG NameLength = 0;
+
+    if (!TargetInfo->Length)
+        return FALSE;
+    Name = NtlmFindAvPair(TargetInfo->Data, TargetInfo->Length, NTLM_AV_NB_COMPUTER_NAME, &NameLength);
+    return Name && NameLength == ComputerLength * sizeof(WCHAR) &&
+           CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, (const WCHAR *)Name, ComputerLength,
+                          Computer, ComputerLength) == CSTR_EQUAL;
+}
+
+/* Hand our own token to the LSA under the server challenge */
+static BOOL NtlmRegisterLocalToken(PNegoHelper Context)
+{
+    HANDLE Token;
+    NTSTATUS Status;
+
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_DUPLICATE | TOKEN_QUERY, TRUE, &Token) &&
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &Token))
+    {
+        return FALSE;
+    }
+    Status = LsapClientNtlmLocalRegister(Context->server_challenge, Token);
+    CloseHandle(Token);
+    TRACE("local register %08x\n", (unsigned int)Status);
+    return NT_SUCCESS(Status);
+}
+
 SECURITY_STATUS NtlmBuildNegotiate(PNegoHelper Context, BYTE *Buffer, ULONG Size, ULONG *Length)
 {
     ULONG Flags = NTLM_CLIENT_FLAGS | Context->want_flags;
@@ -417,7 +450,16 @@ SECURITY_STATUS NtlmBuildAuthenticate(PNegoHelper Context, const BYTE *Challenge
     if (!NtlmSaveMessage(&Context->challenge_msg, &Context->challenge_len, Challenge, ChallengeLength))
         return SEC_E_INSUFFICIENT_MEMORY;
 
-    if (!Context->have_credentials)
+    if (!Context->have_credentials && Context->local_default &&
+        NtlmIsLocalChallenge(&TargetInfo, Computer, ComputerLength) && NtlmRegisterLocalToken(Context))
+    {
+        /* NTLM local authentication: the server takes our token from the LSA */
+        Flags |= NTLMSSP_NEGOTIATE_LOCAL_CALL;
+        LmResponse[0] = 0;
+        LmLength = 1;
+        memset(BaseKey, 0, sizeof(BaseKey));
+    }
+    else if (!Context->have_credentials)
     {
         Flags |= NTLMSSP_NEGOTIATE_ANONYMOUS;
         LmResponse[0] = 0;
@@ -662,8 +704,9 @@ static SECURITY_STATUS NtlmLogonUser(PNegoHelper Context, const WCHAR *Domain, U
     memcpy(Source.SourceName, "NtLmSsp ", sizeof(Source.SourceName));
     AllocateLocallyUniqueId(&Source.SourceIdentifier);
 
-    Status = LsaLogonUser(Lsa, &Origin, Network, Package, Request, RequestLength, NULL, &Source,
-                          (PVOID *)&Profile, &ProfileLength, &LogonId, &Token, &Quotas, &SubStatus);
+    Status = LsapClientSspiNetworkLogon(Lsa, &Origin, Package, Request, RequestLength, &Source,
+                                        (PVOID *)&Profile, &ProfileLength, &LogonId, &Token, &Quotas,
+                                        &SubStatus);
     if (NT_SUCCESS(Status))
     {
         if (Profile && ProfileLength >= sizeof(*Profile))
@@ -716,7 +759,18 @@ SECURITY_STATUS NtlmAcceptAuthenticate(PNegoHelper Context, const BYTE *Authenti
     UserLength = NtlmGetString(&UserField, Unicode, User, ARRAY_SIZE(User));
     WorkstationLength = NtlmGetString(&WorkstationField, Unicode, Workstation, ARRAY_SIZE(Workstation));
 
-    if (!UserLength && !NtResponse.Length && LmResponse.Length <= 1)
+    if (!UserLength && !NtResponse.Length && LmResponse.Length <= 1 &&
+        (NtlmGetUlong(Authenticate + 60) & NTLMSSP_NEGOTIATE_LOCAL_CALL))
+    {
+        HANDLE Token;
+
+        /* NTLM local authentication: the client left its token with the LSA */
+        if (!NT_SUCCESS(LsapClientNtlmLocalClaim(Context->server_challenge, &Token)))
+            return SEC_E_LOGON_DENIED;
+        Context->token = Token;
+        memset(BaseKey, 0, sizeof(BaseKey));
+    }
+    else if (!UserLength && !NtResponse.Length && LmResponse.Length <= 1)
     {
         Flags |= NTLMSSP_NEGOTIATE_ANONYMOUS;
         memset(BaseKey, 0, sizeof(BaseKey));

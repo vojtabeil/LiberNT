@@ -138,7 +138,7 @@ IopBeginRequest(
     if (Request->SynchIo && RequireLock)
     {
         Status = IopLockFileObject(FileObject, PreviousMode);
-        if (!NT_SUCCESS(Status))
+        if (Status != STATUS_SUCCESS)
         {
             if (Request->EventObject != NULL)
             {
@@ -490,6 +490,7 @@ IopFinishFastIo(
     NTSTATUS Status = IoStatus->Status;
 
     IopUpdateOperationCount(TransferType);
+    IopUpdateTransferCount(TransferType, (ULONG)IoStatus->Information);
 
     _SEH2_TRY
     {
@@ -571,7 +572,7 @@ NtReadFile(
                              IoStatusBlock,
                              IRP_MJ_READ,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, ApcRoutine, ApcContext);
     if (!NT_SUCCESS(Status)) return Status;
@@ -771,7 +772,7 @@ NtWriteFile(
                                  TRUE);
     }
 
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, ApcRoutine, ApcContext);
     if (!NT_SUCCESS(Status)) return Status;
@@ -875,6 +876,10 @@ NtWriteFile(
     if (Request.FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING)
     {
         Irp->Flags |= IRP_NOCACHE;
+    }
+    if (Request.FileObject->Flags & FO_WRITE_THROUGH)
+    {
+        Request.StackPtr->Flags |= SL_WRITE_THROUGH;
     }
 
     Request.StackPtr->Parameters.Write.Length = Length;
@@ -988,7 +993,7 @@ IopScatterGather(
                              IoStatusBlock,
                              Write ? IRP_MJ_WRITE : IRP_MJ_READ,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, ApcRoutine, ApcContext);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1138,7 +1143,7 @@ NtFlushBuffersFile(
                                          NULL,
                                          IoStatusBlock,
                                          IRP_MJ_FLUSH_BUFFERS);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Request.Irp->Flags = IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION;
 
@@ -1174,7 +1179,7 @@ NtFlushBuffersFileEx(
                                          NULL,
                                          IoStatusBlock,
                                          IRP_MJ_FLUSH_BUFFERS);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Request.Irp->Flags = IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION;
     Request.StackPtr->Flags = (UCHAR)Flags;
@@ -1210,7 +1215,7 @@ NtLockFile(
                                          Event,
                                          IoStatusBlock,
                                          IRP_MJ_LOCK_CONTROL);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, ApcRoutine, ApcContext);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1279,7 +1284,7 @@ NtUnlockFile(
                                          NULL,
                                          IoStatusBlock,
                                          IRP_MJ_LOCK_CONTROL);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     if (Request.PreviousMode != KernelMode)
     {
@@ -1315,6 +1320,55 @@ NtUnlockFile(
     return IopIssueRequest(&Request, IopOtherTransfer);
 }
 
+static
+BOOLEAN
+IopTryFastDeviceControl(
+    _In_ PIOP_REQUEST Request,
+    _In_opt_ PIO_APC_ROUTINE ApcRoutine,
+    _In_opt_ PVOID InputBuffer,
+    _In_ ULONG InputBufferLength,
+    _In_opt_ PVOID OutputBuffer,
+    _In_ ULONG OutputBufferLength,
+    _In_ ULONG IoControlCode,
+    _Out_ PIO_STATUS_BLOCK IoStatus)
+{
+    PFILE_OBJECT FileObject = Request->FileObject;
+    PFAST_IO_DISPATCH FastIo;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(Request->DeviceObject != NULL);
+    ASSERT(!Request->SynchIo || Request->Locked);
+
+    /* TODO: a request with an APC routine, or on a file bound to a completion port, always gets a packet */
+    if (ApcRoutine != NULL || FileObject->CompletionContext != NULL) return FALSE;
+
+    FastIo = Request->DeviceObject->DriverObject->FastIoDispatch;
+    if (FastIo == NULL ||
+        FastIo->SizeOfFastIoDispatch < RTL_SIZEOF_THROUGH_FIELD(FAST_IO_DISPATCH, FastIoDeviceControl) ||
+        FastIo->FastIoDeviceControl == NULL)
+    {
+        return FALSE;
+    }
+
+    if (!FastIo->FastIoDeviceControl(FileObject,
+                                     TRUE,
+                                     InputBuffer,
+                                     InputBufferLength,
+                                     OutputBuffer,
+                                     OutputBufferLength,
+                                     IoControlCode,
+                                     IoStatus,
+                                     Request->DeviceObject))
+    {
+        return FALSE;
+    }
+
+    ASSERT(IoStatus->Status != STATUS_PENDING);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    return TRUE;
+}
+
 NTSTATUS
 IopDeviceFsIoControl(
     _In_ HANDLE DeviceHandle,
@@ -1330,6 +1384,7 @@ IopDeviceFsIoControl(
     _In_ BOOLEAN IsDevIoCtl)
 {
     ACCESS_MASK DesiredAccess;
+    IO_STATUS_BLOCK FastIoStatus;
     IOP_REQUEST Request;
     NTSTATUS Status;
     ULONG Method;
@@ -1350,12 +1405,34 @@ IopDeviceFsIoControl(
                              IsDevIoCtl ? IRP_MJ_DEVICE_CONTROL
                                         : IRP_MJ_FILE_SYSTEM_CONTROL,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, UserApcRoutine, UserApcContext);
     if (!NT_SUCCESS(Status)) return Status;
 
     Irp = Request.Irp;
+
+    if (IsDevIoCtl &&
+        IopTryFastDeviceControl(&Request,
+                                UserApcRoutine,
+                                InputBuffer,
+                                InputBufferLength,
+                                OutputBuffer,
+                                OutputBufferLength,
+                                IoControlCode,
+                                &FastIoStatus))
+    {
+        /* An error given straight back leaves the caller's status block and event alone, as a failed packet does */
+        if (NT_ERROR(FastIoStatus.Status))
+        {
+            IopAbortRequest(&Request);
+            return FastIoStatus.Status;
+        }
+
+        /* TODO: the file's own event is not signalled when the fast routine finishes a request on a file opened for asynchronous I/O */
+        return IopFinishFastIo(&Request, &FastIoStatus, Irp->UserIosb, IopOtherTransfer);
+    }
+
     Irp->Flags = IRP_DEFER_IO_COMPLETION;
 
     Request.StackPtr->Parameters.DeviceIoControl.IoControlCode = IoControlCode;
@@ -1661,7 +1738,7 @@ IopNotifyChangeDirectory(
                              IoStatusBlock,
                              IRP_MJ_DIRECTORY_CONTROL,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, ApcRoutine, ApcContext);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1811,7 +1888,7 @@ IopQueryDirectoryFile(
                              IoStatusBlock,
                              IRP_MJ_DIRECTORY_CONTROL,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Status = IopSetAsyncParameters(&Request, ApcRoutine, ApcContext);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1863,7 +1940,20 @@ IopQueryDirectoryFile(
 
     Irp->UserBuffer = FileInformation;
 
-    if (Length != 0)
+    if (Request.DeviceObject->Flags & DO_BUFFERED_IO)
+    {
+        Irp->AssociatedIrp.SystemBuffer = ExAllocatePoolWithQuotaTag(NonPagedPool |
+                                                                         POOL_QUOTA_FAIL_INSTEAD_OF_RAISE,
+                                                                     Length,
+                                                                     TAG_IOBUF);
+        if (Irp->AssociatedIrp.SystemBuffer == NULL)
+        {
+            IopAbortRequest(&Request);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Irp->Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION | IRP_DEFER_IO_COMPLETION;
+    }
+    else if (Request.DeviceObject->Flags & DO_DIRECT_IO)
     {
         Mdl = IoAllocateMdl(FileInformation, Length, FALSE, TRUE, Irp);
         if (Mdl == NULL)
@@ -1875,6 +1965,24 @@ IopQueryDirectoryFile(
         _SEH2_TRY
         {
             MmProbeAndLockPages(Mdl, Request.PreviousMode, IoWriteAccess);
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = _SEH2_GetExceptionCode();
+        }
+        _SEH2_END;
+
+        if (!NT_SUCCESS(Status))
+        {
+            IopAbortRequest(&Request);
+            return Status;
+        }
+    }
+    else if (Request.PreviousMode != KernelMode)
+    {
+        _SEH2_TRY
+        {
+            ProbeForWrite(FileInformation, Length, sizeof(ULONG));
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
@@ -1984,7 +2092,7 @@ NtQueryEaFile(
                              IoStatusBlock,
                              IRP_MJ_QUERY_EA,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Irp = Request.Irp;
 
@@ -2079,7 +2187,7 @@ NtSetEaFile(
                              IoStatusBlock,
                              IRP_MJ_SET_EA,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Irp = Request.Irp;
     Irp->Flags = IRP_BUFFERED_IO | IRP_SYNCHRONOUS_API;
@@ -2144,7 +2252,7 @@ NtQueryQuotaInformationFile(
                              IoStatusBlock,
                              IRP_MJ_QUERY_QUOTA,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Irp = Request.Irp;
     Irp->Flags = IRP_BUFFERED_IO | IRP_SYNCHRONOUS_API;
@@ -2212,7 +2320,7 @@ NtSetQuotaInformationFile(
                              IoStatusBlock,
                              IRP_MJ_SET_QUOTA,
                              TRUE);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (Status != STATUS_SUCCESS) return Status;
 
     Irp = Request.Irp;
     Irp->Flags = IRP_BUFFERED_IO | IRP_SYNCHRONOUS_API;
@@ -2267,8 +2375,7 @@ NtFlushProcessWriteBuffers(VOID)
 {
     PAGED_CODE();
 
-    /* TODO: no per-process write-buffer flush; the global barrier is used */
-    KeFlushWriteBuffer();
+    KeFlushProcessWriteBuffers();
 
     return STATUS_SUCCESS;
 }

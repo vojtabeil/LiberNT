@@ -730,17 +730,14 @@ WlxQueryConsoleSwitchCredentials(
 }
 
 /*
- * @unimplemented
+ * @implemented
  */
 BOOL
 WINAPI
 WlxQueryTsLogonCredentials(
     PWLX_CLIENT_CREDENTIALS_INFO_V2_0 pCred)
 {
-    UNREFERENCED_PARAMETER(pCred);
-
-    UNIMPLEMENTED;
-    return FALSE;
+    return QueryRemoteLogonCredentials(pCred);
 }
 
 static
@@ -938,15 +935,17 @@ GinaInit(
     Session->Gina.Context = NULL;
     Session->Gina.Version = GinaDllVersion;
     Session->Gina.UseCtrlAltDelete = FALSE;
+    Session->Gina.Initialized = FALSE;
     Session->SuppressStatus = FALSE;
 
     TRACE("Calling WlxInitialize(\"%S\")\n", Session->InteractiveWindowStationName);
-    return Session->Gina.Functions.WlxInitialize(
+    Session->Gina.Initialized = Session->Gina.Functions.WlxInitialize(
         Session->InteractiveWindowStationName,
         (HANDLE)Session,
         NULL,
         (PVOID)&FunctionTable,
         &Session->Gina.Context);
+    return Session->Gina.Initialized;
 }
 
 BOOL

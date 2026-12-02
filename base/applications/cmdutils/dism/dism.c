@@ -86,6 +86,11 @@ static const PCWSTR DismExportImageOptions[] =
 static const PCWSTR DismDeleteImageOptions[] = { L"ImageFile", L"Index", L"Name", L"CheckIntegrity", NULL };
 static const PCWSTR DismSplitImageOptions[] = { L"ImageFile", L"SWMFile", L"FileSize", L"CheckIntegrity", NULL };
 static const PCWSTR DismNoOptions[] = { NULL };
+static const PCWSTR DismFeatureOptions[] =
+{
+    L"Online", L"FeatureName", L"PackageName", L"All", L"LimitAccess", L"Source", NULL
+};
+static const PCWSTR DismOnlineOptions[] = { L"Online", NULL };
 
 static DWORD DismGetImageInfo(VOID);
 static DWORD DismGetWimInfo(VOID);
@@ -99,6 +104,10 @@ static DWORD DismSplitImage(VOID);
 static DWORD DismGetMountedImageInfo(VOID);
 static DWORD DismCleanupMountpoints(VOID);
 static DWORD DismNotSupported(VOID);
+static DWORD DismEnableFeature(VOID);
+static DWORD DismDisableFeature(VOID);
+static DWORD DismGetFeatureInfo(VOID);
+static DWORD DismGetFeatures(VOID);
 
 static const DISM_COMMAND DismCommands[] =
 {
@@ -123,7 +132,10 @@ static const DISM_COMMAND DismCommands[] =
     { L"Commit-Wim", 0, DismNotSupported, NULL },
     { L"Remount-Image", 0, DismNotSupported, NULL },
     { L"Remount-Wim", 0, DismNotSupported, NULL },
-    { L"Online", 0, DismNotSupported, NULL },
+    { L"Enable-Feature", 0, DismEnableFeature, DismFeatureOptions },
+    { L"Disable-Feature", 0, DismDisableFeature, DismFeatureOptions },
+    { L"Get-FeatureInfo", 0, DismGetFeatureInfo, DismFeatureOptions },
+    { L"Get-Features", 0, DismGetFeatures, DismOnlineOptions },
     { L"Image", 0, DismNotSupported, NULL },
     { L"Capture-Ffu", 0, DismNotSupported, NULL },
     { L"Apply-Ffu", 0, DismNotSupported, NULL },
@@ -1414,6 +1426,174 @@ static DWORD
 DismNotSupported(VOID)
 {
     return ERROR_NOT_SUPPORTED;
+}
+
+/*
+ * Servicing of the running system (/Online) for optional features.
+ *
+ * LiberNT has no component store, so a feature cannot be added or removed here. What can
+ * be answered honestly is whether a feature's component is present: a feature whose files
+ * are installed is reported Enabled, and enabling it again succeeds, as on Windows. An
+ * installer that makes sure a feature is on (SQL Server Setup runs
+ * "Dism /Online /Enable-Feature /FeatureName:MicrosoftWindowsPowerShell /All") thus gets
+ * the true answer. Enabling a feature that is not present fails the way DISM does when it
+ * has no source for it.
+ */
+#define DISM_E_UNKNOWN_FEATURE  0x800F080CUL
+#define DISM_E_SOURCE_MISSING   0x800F081FUL
+
+typedef struct _DISM_FEATURE
+{
+    PCWSTR Name;
+    PCWSTR DisplayName;
+    PCWSTR Description;
+    PCWSTR File;    /* relative to %SystemRoot%; present means enabled */
+} DISM_FEATURE;
+
+static const DISM_FEATURE DismFeatures[] =
+{
+    { L"MicrosoftWindowsPowerShellRoot", L"Windows PowerShell",
+      L"Adds or removes Windows PowerShell.",
+      L"System32\\WindowsPowerShell\\v1.0\\powershell.exe" },
+    { L"MicrosoftWindowsPowerShell", L"Windows PowerShell",
+      L"Adds or removes Windows PowerShell.",
+      L"System32\\WindowsPowerShell\\v1.0\\powershell.exe" },
+};
+
+static BOOL
+DismFeatureEnabled(const DISM_FEATURE *Feature)
+{
+    WCHAR Path[MAX_PATH];
+    UINT Length = GetWindowsDirectoryW(Path, ARRAYSIZE(Path));
+
+    if (!Length || Length >= ARRAYSIZE(Path))
+        return FALSE;
+    if (FAILED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\")) ||
+        FAILED(StringCchCatW(Path, ARRAYSIZE(Path), Feature->File)))
+        return FALSE;
+    return GetFileAttributesW(Path) != INVALID_FILE_ATTRIBUTES;
+}
+
+static DWORD
+DismCheckOnline(VOID)
+{
+    if (!DismHasOption(L"Online"))
+        return DismMissingOption(L"Online");
+    return ERROR_SUCCESS;
+}
+
+/* Every /FeatureName: given; the callback stops at the first error */
+static DWORD
+DismForEachFeature(DWORD (*Callback)(PCWSTR Name, const DISM_FEATURE *Feature))
+{
+    DWORD Error = ERROR_SUCCESS;
+    BOOL Any = FALSE;
+    ULONG i, j;
+
+    for (i = 0; i < DismOptionCount && Error == ERROR_SUCCESS; i++)
+    {
+        const DISM_FEATURE *Feature = NULL;
+
+        if (_wcsicmp(DismOptions[i].Name, L"FeatureName") || !DismOptions[i].Value)
+            continue;
+        Any = TRUE;
+        for (j = 0; j < ARRAYSIZE(DismFeatures); j++)
+        {
+            if (!_wcsicmp(DismFeatures[j].Name, DismOptions[i].Value))
+                Feature = &DismFeatures[j];
+        }
+        if (!Feature)
+            DismLog(L"Feature %s is unknown", DismOptions[i].Value);
+        Error = Callback(DismOptions[i].Value, Feature);
+    }
+    if (!Any)
+        return DismMissingOption(L"FeatureName");
+    return Error;
+}
+
+static DWORD
+DismEnableOne(PCWSTR Name, const DISM_FEATURE *Feature)
+{
+    if (!Feature)
+        return DISM_E_UNKNOWN_FEATURE;
+    if (!DismFeatureEnabled(Feature))
+    {
+        DismLog(L"Feature %s has no source on this system", Feature->Name);
+        return DISM_E_SOURCE_MISSING;
+    }
+    DismLog(L"Feature %s is already enabled", Feature->Name);
+    return ERROR_SUCCESS;
+}
+
+static DWORD
+DismEnableFeature(VOID)
+{
+    DWORD Error = DismCheckOnline();
+
+    if (Error)
+        return Error;
+    if (!DismQuiet)
+        ConPuts(StdOut, L"Enabling feature(s)\n");
+    Error = DismForEachFeature(DismEnableOne);
+    if (Error == ERROR_SUCCESS && !DismQuiet)
+        ConPuts(StdOut, L"[==========================100.0%==========================]\n");
+    return Error;
+}
+
+static DWORD
+DismDisableFeature(VOID)
+{
+    DWORD Error = DismCheckOnline();
+
+    if (Error)
+        return Error;
+    /* Without a component store a present feature cannot be removed */
+    return ERROR_NOT_SUPPORTED;
+}
+
+static DWORD
+DismShowOne(PCWSTR Name, const DISM_FEATURE *Feature)
+{
+    if (!Feature)
+        return DISM_E_UNKNOWN_FEATURE;
+    if (!DismQuiet)
+    {
+        ConPrintf(StdOut, L"Feature Information:\n\nFeature Name : %s\nDisplay Name : %s\n"
+                          L"Description : %s\nRestart Required : Possible\nState : %s\n\n",
+                  Feature->Name, Feature->DisplayName, Feature->Description,
+                  DismFeatureEnabled(Feature) ? L"Enabled" : L"Disabled");
+    }
+    return ERROR_SUCCESS;
+}
+
+static DWORD
+DismGetFeatureInfo(VOID)
+{
+    DWORD Error = DismCheckOnline();
+
+    if (Error)
+        return Error;
+    return DismForEachFeature(DismShowOne);
+}
+
+static DWORD
+DismGetFeatures(VOID)
+{
+    DWORD Error = DismCheckOnline();
+    ULONG i;
+
+    if (Error)
+        return Error;
+    if (!DismQuiet)
+    {
+        ConPuts(StdOut, L"Features listing for package : LiberNT\n\n");
+        for (i = 0; i < ARRAYSIZE(DismFeatures); i++)
+        {
+            ConPrintf(StdOut, L"Feature Name : %s\nState : %s\n\n", DismFeatures[i].Name,
+                      DismFeatureEnabled(&DismFeatures[i]) ? L"Enabled" : L"Disabled");
+        }
+    }
+    return ERROR_SUCCESS;
 }
 
 static DWORD

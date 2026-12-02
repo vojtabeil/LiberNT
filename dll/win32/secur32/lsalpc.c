@@ -374,3 +374,58 @@ LsaUnregisterPolicyChangeNotification(
 }
 
 /* EOF */
+
+
+static
+NTSTATUS
+LsapClientNtlmLocalCall(
+    LSA_API_NUMBER ApiNumber,
+    const UCHAR *Challenge,
+    HANDLE TokenHandle,
+    PHANDLE ReplyTokenHandle)
+{
+    LSA_API_MSG ApiMessage;
+    NTSTATUS Status;
+
+    Status = LsapOpenLsaPort();
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlZeroMemory(&ApiMessage, sizeof(ApiMessage));
+    ApiMessage.ApiNumber = ApiNumber;
+    ApiMessage.h.u1.s1.DataLength = LSA_PORT_DATA_SIZE(ApiMessage.NtlmLocal);
+    ApiMessage.h.u1.s1.TotalLength = LSA_PORT_MESSAGE_SIZE;
+    ApiMessage.h.u2.ZeroInit = 0;
+    RtlCopyMemory(ApiMessage.NtlmLocal.Request.Challenge, Challenge, LSA_NTLM_LOCAL_CHALLENGE_LENGTH);
+    ApiMessage.NtlmLocal.Request.TokenHandle = TokenHandle;
+
+    Status = LsapClientCall(LsaPortHandle, &ApiMessage);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!NT_SUCCESS(ApiMessage.Status))
+        return ApiMessage.Status;
+
+    if (ReplyTokenHandle)
+        *ReplyTokenHandle = ApiMessage.NtlmLocal.Reply.TokenHandle;
+    return STATUS_SUCCESS;
+}
+
+
+NTSTATUS
+NTAPI
+LsapClientNtlmLocalRegister(
+    const UCHAR *Challenge,
+    HANDLE TokenHandle)
+{
+    return LsapClientNtlmLocalCall(LSASS_REQUEST_NTLM_LOCAL_REGISTER, Challenge, TokenHandle, NULL);
+}
+
+
+NTSTATUS
+NTAPI
+LsapClientNtlmLocalClaim(
+    const UCHAR *Challenge,
+    PHANDLE TokenHandle)
+{
+    return LsapClientNtlmLocalCall(LSASS_REQUEST_NTLM_LOCAL_CLAIM, Challenge, NULL, TokenHandle);
+}

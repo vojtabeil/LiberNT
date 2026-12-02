@@ -173,6 +173,17 @@ static void CheckSearchTerms()
     terms = CatalogSearchTerms(ids);
     ok(terms.size() == 2 && terms[0] == ids[0] && terms[1] == ids[1], "ACPI device: %u terms\n",
        (unsigned)terms.size());
+
+    ids.assign(Display, Display + ARRAYSIZE(Display));
+    terms = CatalogNarrowerTerms(L"PCI\\VEN_8086&DEV_3185", ids);
+    ok(terms.size() == 3, "%u narrower terms, expected 3\n", (unsigned)terms.size());
+    if (terms.size() == 3)
+    {
+        ok(terms[0] == Display[0] && terms[1] == Display[1] && terms[2] == Display[4],
+           "narrower terms '%ls', '%ls', '%ls'\n", terms[0].c_str(), terms[1].c_str(), terms[2].c_str());
+    }
+    terms = CatalogNarrowerTerms(L"PCI\\VEN_8086&CC_030000", ids);
+    ok(terms.empty(), "%u narrower terms for a class-code term\n", (unsigned)terms.size());
 }
 
 static void CheckSupported()
@@ -204,6 +215,36 @@ static void CheckSupported()
         update.HardwareIds.push_back(L"PCI\\VEN_8086&DEV_51F0&SUBSYS_" + NumberText(update.HardwareIds.size()) +
                                      L"8086");
     ok(!SupportsHardwareIds(update, ids), "another device in a truncated list was accepted\n");
+}
+
+/* An RTX 2070 Max-Q (DEV_1F14) in an MSI laptop: a newer NVIDIA update for other OEMs' subsystems of the same chip
+ * (a truncated list) must not outrank the older one that lists this laptop's subsystem: its package has no driver
+ * this device can install (ERROR_NO_COMPAT_DRIVERS). */
+static void CheckRanking()
+{
+    std::vector<std::wstring> ids;
+    std::vector<CatalogUpdate> updates(2);
+
+    ids.push_back(L"PCI\\VEN_10DE&DEV_1F14&SUBSYS_12B41462&REV_A1");
+    ids.push_back(L"PCI\\VEN_10DE&DEV_1F14&SUBSYS_12B41462");
+    ids.push_back(L"PCI\\VEN_10DE&DEV_1F14");
+    updates[0].Title = L"NVIDIA Driver Update (32.0.15.7371)";
+    updates[0].Version = L"32.0.15.7371";
+    updates[0].Fit = 2;
+    while (updates[0].HardwareIds.size() < 300)
+        updates[0].HardwareIds.push_back(L"PCI\\VEN_10DE&DEV_1F14&SUBSYS_" + NumberText(updates[0].HardwareIds.size()) +
+                                         L"103C");
+    updates[1].Title = L"NVIDIA - Display - 31.0.15.2892";
+    updates[1].Version = L"31.0.15.2892";
+    updates[1].Fit = 1;
+    updates[1].HardwareIds.push_back(L"PCI\\VEN_10DE&DEV_1F14&SUBSYS_12B41462");
+    ok(SupportsHardwareIds(updates[0], ids), "same chip in a truncated list was rejected\n");
+    ok(HardwareIdMatch(updates[0], ids) == 0, "a core-only match scored %d\n", HardwareIdMatch(updates[0], ids));
+    ok(HardwareIdMatch(updates[1], ids) == 2, "the subsystem match scored %d\n", HardwareIdMatch(updates[1], ids));
+    for (CatalogUpdate &update : updates)
+        update.Match = HardwareIdMatch(update, ids);
+    RankUpdates(updates);
+    ok(updates[0].Title == L"NVIDIA - Display - 31.0.15.2892", "first update '%ls'\n", updates[0].Title.c_str());
 }
 
 static void CheckRanges(ULONGLONG size, size_t expected)
@@ -242,13 +283,71 @@ static void CheckVersion(const wchar_t *row, const wchar_t *details, const wchar
        update.Version.c_str(), expected);
 }
 
+static void CheckProductFit(const wchar_t *products, ULONG build, bool server, int expected)
+{
+    SystemTarget system;
+    int fit;
+
+    system.Build = build;
+    system.Server = server;
+    fit = ProductFit(products, system);
+    ok(fit == expected, "'%ls' on %s build %lu: fit %d, expected %d\n", products, server ? "server" : "client", build,
+       fit, expected);
+}
+
+static void CheckOfferedName(const wchar_t *model, const wchar_t *title, const wchar_t *expected)
+{
+    CatalogUpdate update;
+
+    update.Model = model;
+    update.Title = title;
+    ok(OfferedName(update) == expected, "model '%ls', title '%ls': offered '%ls', expected '%ls'\n", model, title,
+       OfferedName(update).c_str(), expected);
+}
+
+static void CheckInstallAllStopped(DWORD scanError, size_t failed, bool stopped, int exitCode)
+{
+    int code = -1;
+    bool result = InstallAllStopped(scanError, failed, code);
+
+    ok(result == stopped, "scan 0x%lx, %Iu failed: stopped %d, expected %d\n", scanError, failed, result, stopped);
+    ok(code == exitCode, "scan 0x%lx, %Iu failed: exit %d, expected %d\n", scanError, failed, code, exitCode);
+}
+
 START_TEST(CatalogRules)
 {
+    CheckInstallAllStopped(ERROR_INTERNET_CANNOT_CONNECT, 0, true, ERROR_INTERNET_CANNOT_CONNECT);
+    CheckInstallAllStopped(ERROR_INTERNET_NAME_NOT_RESOLVED, 0, true, ERROR_INTERNET_NAME_NOT_RESOLVED);
+    CheckInstallAllStopped(ERROR_LNTDRV_CATALOG_THROTTLED, 1, true, (int)ERROR_LNTDRV_CATALOG_THROTTLED);
+    CheckInstallAllStopped(ERROR_SUCCESS, 2, false, 2);
+    CheckInstallAllStopped(ERROR_CANCELLED, 0, false, 0);
+    CheckOfferedName(L"AMD Radeon(TM) 780M Graphics", L"Advanced Micro Devices, Inc. - Display - 32.0.21025.1001",
+                     L"AMD Radeon(TM) 780M Graphics");
+    CheckOfferedName(L"", L"Realtek Semiconductor Corp. - Net - 10.74.1128.2024",
+                     L"Realtek Semiconductor Corp. - Net - 10.74.1128.2024");
     CheckParser();
     CheckThrottle();
     CheckSearchCache();
     CheckSearchTerms();
     CheckSupported();
+    CheckRanking();
+    CheckProductFit(L"Windows XP 64-Bit Edition Version 2003, Windows Server 2003", 26100, false, 0);
+    CheckProductFit(L"Windows XP 64-Bit Edition Version 2003, Windows Server 2003", 20348, true, 0);
+    CheckProductFit(L"Windows XP", 26100, false, 0);
+    CheckProductFit(L"Windows 2000, Windows XP", 26100, false, 0);
+    CheckProductFit(L"Windows XP, Windows Vista, Windows 7", 26100, false, 0);
+    CheckProductFit(L"Windows 7", 26100, false, 0);
+    CheckProductFit(L"Windows 8.1 and later drivers", 26100, false, 0);
+    CheckProductFit(L"Windows Server 2008 R2", 20348, true, 0);
+    CheckProductFit(L"Windows Server 2012 R2", 20348, true, 0);
+    CheckProductFit(L"Windows 7, Windows 10 and later drivers", 26100, false, 2);
+    CheckProductFit(L"Windows 10 and later drivers", 26100, false, 2);
+    CheckProductFit(L"Windows 10 and later drivers", 20348, true, 2);
+    CheckProductFit(L"Windows 11 Client, version 24H2 and later, Servicing Drivers", 26100, false, 2);
+    CheckProductFit(L"Windows 11 Client, version 24H2 and later, Servicing Drivers", 22631, false, 0);
+    CheckProductFit(L"Windows Server 2016 and Later Servicing Drivers", 20348, true, 2);
+    CheckProductFit(L"Windows Server 2016 and Later Servicing Drivers", 26100, false, 0);
+    CheckProductFit(L"", 26100, false, 0);
     CheckRanges(0, 0);
     CheckRanges(23552, 0);
     CheckRanges(2 * 1024 * 1024 - 1, 0);

@@ -119,7 +119,14 @@ BaseGetNamedObjectDirectory(
     {
         HANDLE NewDirectory;
 
-        swprintf(Buffer, ARRAY_SIZE(Buffer), L"\\Sessions\\%u\\BaseNamedObjects", NtCurrentTeb()->Peb->SessionId);
+        /* As on Windows: session 0 keeps its named objects in \BaseNamedObjects, the other
+         * sessions in \Sessions\<n>\BaseNamedObjects. \Sessions\0\BaseNamedObjects does not
+         * exist, so opening it left RootDirectory NULL and every named object a service or
+         * other session 0 process created here failed with ERROR_BAD_PATHNAME. */
+        if (NtCurrentTeb()->Peb->SessionId)
+            swprintf(Buffer, ARRAY_SIZE(Buffer), L"\\Sessions\\%u\\BaseNamedObjects", NtCurrentTeb()->Peb->SessionId);
+        else
+            wcscpy(Buffer, L"\\BaseNamedObjects");
         RtlInitUnicodeString(&Name, Buffer);
         InitializeObjectAttributes(&ObjectAttributes, &Name, 0, 0, NULL);
         Status = NtOpenDirectoryObject(&NewDirectory, DIRECTORY_CREATE_OBJECT | DIRECTORY_TRAVERSE, &ObjectAttributes);

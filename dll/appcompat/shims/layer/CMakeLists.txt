@@ -21,4 +21,9 @@ add_library(aclayers MODULE
 set_module_type(aclayers win32dll ENTRYPOINT DllMain 12)
 target_link_libraries(aclayers shimlib)
 add_importlibs(aclayers user32 kernel32 ntdll)
-add_cd_file(TARGET aclayers DESTINATION reactos/AppPatch FOR all)
+if(ARCH STREQUAL "i386")
+    add_cd_file(TARGET aclayers DESTINATION reactos/AppPatch FOR all)
+else()
+    # As on Windows: 64-bit shims in AppPatch\AppPatch64, the 32-bit (WoW64) ones in AppPatch
+    add_cd_file(TARGET aclayers DESTINATION reactos/AppPatch/AppPatch64 FOR all)
+endif()

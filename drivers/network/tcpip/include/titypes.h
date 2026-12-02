@@ -137,6 +137,12 @@ typedef struct _ADDRESS_FILE {
     BOOLEAN RecvTos;
     BOOLEAN RecvEcn;
     BOOLEAN RecvDstAddr;
+    BOOLEAN RecvPktInfo6;
+    BOOLEAN RecvHopLimit6;
+    BOOLEAN RecvTclass6;
+    BOOLEAN RecvEcn6;
+    BOOLEAN NoPortUnreachable;            /* SIO_UDP_CONNRESET turned off */
+    UCHAR QosTos;
     DATAGRAM_COMPLETION_ROUTINE Complete; /* Completion routine for delete request */
     PVOID Context;                        /* Delete request context */
     DATAGRAM_SEND_ROUTINE Send;           /* Routine to send a datagram */
@@ -149,6 +155,11 @@ typedef struct _ADDRESS_FILE {
     /* Associated connection or NULL if no associated connection exist */
     BOOLEAN PendingKeepAliveSet;
     BOOLEAN PendingKeepAlive;
+    BOOLEAN PendingKeepAliveValuesSet;
+    ULONG PendingKeepAliveTime;
+    ULONG PendingKeepAliveInterval;
+    BOOLEAN PendingKeepAliveCountSet;
+    ULONG PendingKeepAliveCount;
     BOOLEAN PendingNoDelaySet;
     BOOLEAN PendingNoDelay;
     struct _CONNECTION_ENDPOINT *Listener;

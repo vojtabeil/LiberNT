@@ -1,51 +1,29 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         GPL - See COPYING in the top level directory
- * FILE:            ntoskrnl/include/internal/kd64.h
- * PURPOSE:         Internal header for the KD64 Library
- * PROGRAMMERS:     Alex Ionescu (alex.ionescu@reactos.org)
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     Kernel debugger protocol internals
+ * COPYRIGHT:   Copyright Alex Ionescu <alex.ionescu@reactos.org>
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
 #pragma once
 
-//
-// Default size of the DbgPrint log buffer
-//
 #define KD_DEFAULT_LOG_BUFFER_SIZE  0x20000
 
-//
-// Default size of the Message and Path buffers
-//
 #define KDP_MSG_BUFFER_SIZE 0x1000
 
-//
-// Maximum supported number of breakpoints
-//
 #define KD_BREAKPOINT_MAX   32
 
-//
-// Highest limit starting which we consider that breakpoint addresses
-// are either in system space, or in user space but inside shared DLLs.
-//
-// I'm wondering whether this can be computed using MmHighestUserAddress
-// or whether there is already some #define somewhere else...
-// See https://www.drdobbs.com/windows/faster-dll-load-load/184416918
-// and https://www.drdobbs.com/rebasing-win32-dlls/184416272
-// for a tentative explanation.
-//
-#define KD_HIGHEST_USER_BREAKPOINT_ADDRESS  (PVOID)0x60000000  // MmHighestUserAddress
+#define KD_HIGHEST_USER_BREAKPOINT_ADDRESS  (PVOID)0x60000000
 
-//
-// Breakpoint Status Flags
-//
 #define KD_BREAKPOINT_ACTIVE    0x01
+
 #define KD_BREAKPOINT_PENDING   0x02
+
 #define KD_BREAKPOINT_SUSPENDED 0x04
+
 #define KD_BREAKPOINT_EXPIRED   0x08
 
-//
-// Structure for Breakpoints
-//
 typedef struct _BREAKPOINT_ENTRY
 {
     ULONG Flags;
@@ -54,9 +32,6 @@ typedef struct _BREAKPOINT_ENTRY
     KD_BREAKPOINT_TYPE Content;
 } BREAKPOINT_ENTRY, *PBREAKPOINT_ENTRY;
 
-//
-// Debug and Multi-Processor Switch Routine Definitions
-//
 typedef
 BOOLEAN
 (NTAPI *PKDEBUG_ROUTINE)(
@@ -68,482 +43,217 @@ BOOLEAN
     IN BOOLEAN SecondChance
 );
 
-//
-// Initialization Routines
-//
-BOOLEAN
-NTAPI
-KdInitSystem(
-    _In_ ULONG BootPhase,
-    _In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock
-);
-
-VOID
-NTAPI
-KdUpdateDataBlock(
-    VOID
-);
-
-ULONG
-NTAPI
-KdQueryTransportStatus(
-    _Out_writes_z_(Size) PCHAR Buffer,
-    _In_ ULONG Size
-);
-
-ULONG
-NTAPI
-KdQueryTransportKey(
-    _Out_writes_z_(Size) PCHAR Buffer,
-    _In_ ULONG Size
-);
-
-BOOLEAN
-NTAPI
-KdDisplayTransportKey(
-    _In_ BOOLEAN DarkPalette
-);
-
-VOID
-NTAPI
-KdSystemRootAvailable(
-    VOID
-);
-
 extern CHAR KdpBootLogPath[128];
 
-VOID
-NTAPI
-KdInitializeBootLog(
-    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock
-);
-
-VOID
-NTAPI
-KdShutdownBootLog(
-    VOID
-);
-
-BOOLEAN
-NTAPI
-KdShowShutdownLog(
-    VOID
-);
-
-BOOLEAN
-NTAPI
-KdScreenIsBootLog(
-    VOID
-);
-
-VOID
-NTAPI
-KdEnableBugCheckDebugger(
-    VOID
-);
-
-BOOLEAN
-NTAPI
-KdBugCheckDebuggerRequested(
-    VOID
-);
-
-BOOLEAN NTAPI KdpInitializeCrashDump(_In_ HANDLE DumpFileHandle);
-
-BOOLEAN NTAPI KdpInitializeCrashDumpCore(_In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock);
-
-BOOLEAN NTAPI KdpInitializeDedicatedCrashDump(_In_ PFILE_OBJECT BootFileObject);
-
-BOOLEAN NTAPI KdpInitializeBootPageFileCrashDump(_In_ PCUNICODE_STRING BootDeviceName);
-
-BOOLEAN NTAPI KdpReleaseCrashDumpFile(VOID);
-
-VOID NTAPI KdpPublishCrashDumpArtifacts(VOID);
-
 struct _ROS_STORAGE_DUMP_INTERFACE;
-
-NTSTATUS NTAPI KdpWriteBootLogAtCrash(_In_opt_ struct _ROS_STORAGE_DUMP_INTERFACE *Storage, _In_opt_ PFILE_OBJECT DumpFileObject);
-
-NTSTATUS NTAPI KdpWriteCrashDump(VOID);
 
 #if (NTDDI_VERSION >= NTDDI_WINBLUE)
 NTSTATUS NTAPI KdpWriteLiveKernelDump(_In_ PSYSDBG_LIVEDUMP_CONTROL Control, _In_ KPROCESSOR_MODE PreviousMode);
 #endif
 
-//
-// Determines if the kernel debugger must handle a particular trap
-//
-BOOLEAN
-NTAPI
-KdIsThisAKdTrap(
-    IN PEXCEPTION_RECORD ExceptionRecord,
-    IN PCONTEXT Context,
-    IN KPROCESSOR_MODE PreviousMode
-);
-
-//
-// Multi-Processor Switch Support
-//
-KCONTINUE_STATUS
-NTAPI
-KdReportProcessorChange(
-    VOID);
-
-//
-// Time Slip Support
-//
-VOID
-NTAPI
-KdpTimeSlipWork(
-    IN PVOID Context
-);
-
-VOID
-NTAPI
-KdpTimeSlipDpcRoutine(
-    IN PKDPC Dpc,
-    IN PVOID DeferredContext,
-    IN PVOID SystemArgument1,
-    IN PVOID SystemArgument2
-);
-
-VOID
-NTAPI
-KdUpdateTimeSlipEvent(
-    _In_opt_ PKEVENT Event
-);
-
-//
-// Debug Trap Handlers
-//
-BOOLEAN
-NTAPI
-KdpStub(
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKEXCEPTION_FRAME ExceptionFrame,
-    IN PEXCEPTION_RECORD ExceptionRecord,
-    IN PCONTEXT ContextRecord,
-    IN KPROCESSOR_MODE PreviousMode,
-    IN BOOLEAN SecondChanceException
-);
-
-BOOLEAN
-NTAPI
-KdpTrap(
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKEXCEPTION_FRAME ExceptionFrame,
-    IN PEXCEPTION_RECORD ExceptionRecord,
-    IN PCONTEXT ContextRecord,
-    IN KPROCESSOR_MODE PreviousMode,
-    IN BOOLEAN SecondChanceException
-);
-
-//
-// Port Locking
-//
-VOID
-NTAPI
-KdpPortLock(
-    VOID
-);
-
-VOID
-NTAPI
-KdpPortUnlock(
-    VOID
-);
-
-BOOLEAN
-NTAPI
-KdpPollBreakInWithPortLock(
-    VOID
-);
-
-//
-// Debugger Enter, Exit, Enable and Disable
-//
-BOOLEAN
-NTAPI
-KdEnterDebugger(
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKEXCEPTION_FRAME ExceptionFrame
-);
-
-VOID
-NTAPI
-KdExitDebugger(
-    IN BOOLEAN Enable
-);
-
-NTSTATUS
-NTAPI
-KdEnableDebuggerWithLock(
-    IN BOOLEAN NeedLock
-);
-
-NTSTATUS
-NTAPI
-KdDisableDebuggerWithLock(
-    IN BOOLEAN NeedLock
-);
-
-//
-// Debug Event Handlers
-//
-NTSTATUS
-NTAPI
-KdpPrint(
-    _In_ ULONG ComponentId,
-    _In_ ULONG Level,
-    _In_reads_bytes_(Length) PCHAR String,
-    _In_ USHORT Length,
-    _In_ KPROCESSOR_MODE PreviousMode,
-    _In_ PKTRAP_FRAME TrapFrame,
-    _In_ PKEXCEPTION_FRAME ExceptionFrame,
-    _Out_ PBOOLEAN Handled
-);
-
-VOID
-NTAPI
-KdpPrintToCallbacks(
-    _In_ ULONG ComponentId,
-    _In_ ULONG Level,
-    _In_reads_bytes_(Length) PCHAR String,
-    _In_ USHORT Length,
-    _In_ KPROCESSOR_MODE PreviousMode
-);
-
-BOOLEAN
-NTAPI
-KdpPromptBuffersAccessible(
-    _In_reads_bytes_(PromptLength) PCHAR PromptString,
-    _In_ USHORT PromptLength,
-    _In_ PCHAR ResponseString,
-    _In_ USHORT MaximumResponseLength,
-    _In_ KPROCESSOR_MODE PreviousMode
-);
-
-USHORT
-NTAPI
-KdpPrompt(
-    _In_reads_bytes_(PromptLength) PCHAR PromptString,
-    _In_ USHORT PromptLength,
-    _Out_writes_bytes_(MaximumResponseLength) PCHAR ResponseString,
-    _In_ USHORT MaximumResponseLength,
-    _In_ KPROCESSOR_MODE PreviousMode,
-    _In_ PKTRAP_FRAME TrapFrame,
-    _In_ PKEXCEPTION_FRAME ExceptionFrame
-);
-
-NTSTATUS
-NTAPI
-KdPullRemoteFile(
-    _In_ PUNICODE_STRING FileName
-);
-
 #define KD_FILE_REQUEST_PULL    1
+
 #define KD_FILE_REQUEST_RELOAD  2
 
-NTSTATUS
+extern BOOLEAN KdpPrintDeferred;
+
+extern DBGKD_GET_VERSION64 KdVersionBlock;
+
+extern KDDEBUGGER_DATA64 KdDebuggerDataBlock;
+
+extern LIST_ENTRY KdpDebuggerDataListHead;
+
+extern KSPIN_LOCK KdpDataSpinLock;
+
+extern LARGE_INTEGER KdPerformanceCounterRate;
+
+extern LARGE_INTEGER KdTimerStart;
+
+extern ULONG KdDisableCount;
+
+extern KD_CONTEXT KdpContext;
+
+extern PKDEBUG_ROUTINE KiDebugRoutine;
+
+extern BOOLEAN KdBreakAfterSymbolLoad;
+
+extern BOOLEAN KdPitchDebugger;
+
+extern BOOLEAN KdAutoEnableOnEvent;
+
+extern BOOLEAN KdBlockEnable;
+
+extern BOOLEAN KdIgnoreUmExceptions;
+
+extern BOOLEAN KdPreviouslyEnabled;
+
+extern BOOLEAN KdpDebuggerStructuresInitialized;
+
+extern BOOLEAN KdEnteredDebugger;
+
+extern KDPC KdpTimeSlipDpc;
+
+extern KTIMER KdpTimeSlipTimer;
+
+extern WORK_QUEUE_ITEM KdpTimeSlipWorkItem;
+
+extern LONG KdpTimeSlipPending;
+
+extern PKEVENT KdpTimeSlipEvent;
+
+extern KSPIN_LOCK KdpTimeSlipEventLock;
+
+extern BOOLEAN KdpPortLocked;
+
+extern BOOLEAN KdpControlCPressed;
+
+extern BOOLEAN KdpContextSent;
+
+extern KSPIN_LOCK KdpDebuggerLock;
+
+extern volatile PKPRCB KdpPortOwnerPrcb;
+
+extern LARGE_INTEGER KdTimerStop, KdTimerStart, KdTimerDifference;
+
+#if defined(_M_ARM64)
+ULONGLONG
 NTAPI
-KdQueueFileRequest(
-    _In_ ULONG Kind,
-    _In_z_ PCSTR Name
-);
+KdpQueryDebugTimestamp(VOID);
+#else
+#define KdpQueryDebugTimestamp() KeQueryInterruptTime()
+#endif
+
+extern CHAR KdpMessageBuffer[KDP_MSG_BUFFER_SIZE];
+
+extern CHAR KdpPathBuffer[KDP_MSG_BUFFER_SIZE];
+
+extern CHAR KdPrintDefaultCircularBuffer[KD_DEFAULT_LOG_BUFFER_SIZE];
+
+extern PCHAR KdPrintWritePointer;
+
+extern ULONG KdPrintRolloverCount;
+
+extern PCHAR KdPrintCircularBuffer;
+
+extern ULONG KdPrintBufferSize;
+
+extern ULONG KdPrintBufferChanges;
+
+extern KSPIN_LOCK KdpPrintSpinLock;
+
+extern BREAKPOINT_ENTRY KdpBreakpointTable[KD_BREAKPOINT_MAX];
+
+extern KD_BREAKPOINT_TYPE KdpBreakpointInstruction;
+
+extern BOOLEAN KdpOweBreakpoint;
+
+extern BOOLEAN BreakpointsSuspended;
+
+extern ULONG KdpNumInternalBreakpoints;
+
+extern ULONG_PTR KdpCurrentSymbolStart, KdpCurrentSymbolEnd;
+
+extern ULONG TraceDataBuffer[40];
+
+extern ULONG TraceDataBufferPosition;
+
+#define MAX_KD_COMPONENT_TABLE_ENTRIES  (DPFLTR_ENDOFTABLE_ID + 1)
+
+extern ULONG KdComponentTableSize;
+
+extern PULONG KdComponentTable[MAX_KD_COMPONENT_TABLE_ENTRIES];
+
+#define KD_COMPONENTS(Component) \
+    Component(SYSTEM) Component(SMSS) Component(SETUP) Component(NTFS) Component(FSTUB) Component(CRASHDUMP) \
+    Component(CDAUDIO) Component(CDROM) Component(CLASSPNP) Component(DISK) Component(REDBOOK) Component(STORPROP) \
+    Component(SCSIPORT) Component(SCSIMINIPORT) Component(CONFIG) Component(I8042PRT) Component(SERMOUSE) Component(LSERMOUS) \
+    Component(KBDHID) Component(MOUHID) Component(KBDCLASS) Component(MOUCLASS) Component(TWOTRACK) Component(WMILIB) \
+    Component(ACPI) Component(AMLI) Component(HALIA64) Component(VIDEO) Component(SVCHOST) Component(VIDEOPRT) \
+    Component(TCPIP) Component(DMSYNTH) Component(NTOSPNP) Component(FASTFAT) Component(SAMSS) Component(PNPMGR) \
+    Component(NETAPI) Component(SCSERVER) Component(SCCLIENT) Component(SERIAL) Component(SERENUM) Component(UHCD) \
+    Component(RPCPROXY) Component(AUTOCHK) Component(DCOMSS) Component(UNIMODEM) Component(SIS) Component(FLTMGR) \
+    Component(WMICORE) Component(BURNENG) Component(IMAPI) Component(SXS) Component(FUSION) Component(IDLETASK) \
+    Component(SOFTPCI) Component(TAPE) Component(MCHGR) Component(IDEP) Component(PCIIDE) Component(FLOPPY) \
+    Component(FDC) Component(TERMSRV) Component(W32TIME) Component(PREFETCHER) Component(RSFILTER) Component(FCPORT) \
+    Component(PCI) Component(DMIO) Component(DMCONFIG) Component(DMADMIN) Component(WSOCKTRANSPORT) Component(VSS) \
+    Component(PNPMEM) Component(PROCESSOR) Component(DMSERVER) Component(SR) Component(INFINIBAND) Component(IHVDRIVER) \
+    Component(IHVVIDEO) Component(IHVAUDIO) Component(IHVNETWORK) Component(IHVSTREAMING) Component(IHVBUS) Component(HPS) \
+    Component(RTLTHREADPOOL) Component(LDR) Component(TCPIP6) Component(ISAPNP) Component(SHPC) Component(STORPORT) \
+    Component(STORMINIPORT) Component(PRINTSPOOLER) Component(VSSDYNDISK) Component(VERIFIER) Component(VDS) Component(VDSBAS) \
+    Component(VDSDYN) Component(VDSDYNDR) Component(VDSLDR) Component(VDSUTIL) Component(DFRGIFC) Component(DEFAULT) \
+    Component(MM) Component(DFSC) Component(WOW64) Component(ALPC) Component(WDI) Component(PERFLIB) \
+    Component(KTM) Component(IOSTRESS) Component(HEAP) Component(WHEA) Component(USERGDI) Component(MMCSS) \
+    Component(TPM) Component(THREADORDER) Component(ENVIRON) Component(EMS) Component(WDT) Component(FVEVOL) \
+    Component(NDIS) Component(NVCTRACE) Component(LUAFV) Component(APPCOMPAT) Component(USBSTOR) Component(SBP2PORT) \
+    Component(COVERAGE) Component(CACHEMGR) Component(MOUNTMGR) Component(CFR) Component(TXF) Component(KSECDD) \
+    Component(FLTREGRESS) Component(MPIO) Component(MSDSM) Component(UDFS) Component(PSHED) Component(STORVSP) \
+    Component(LSASS) Component(SSPICLI) Component(CNG) Component(EXFAT) Component(FILETRACE) Component(XSAVE) \
+    Component(SE) Component(DRIVEEXTENDER) Component(POWER) Component(CRASHDUMPXHCI) Component(GPIO) Component(REFS) \
+    Component(WER) Component(CAPIMG) Component(VPCI) Component(STORAGECLASSMEMORY) Component(FSLIB) Component(ENDOFTABLE)
+
+#define KD_DECLARE_MASK(Name) extern ULONG Kd_##Name##_Mask;
+KD_COMPONENTS(KD_DECLARE_MASK)
+
+extern ULONG Kd_WIN2000_Mask;
 
 VOID
 NTAPI
-KdInitializeFileService(
-    VOID
-);
+KdSystemRootAvailable(VOID);
 
-VOID
-KdpResetFileIoHost(
-    VOID
-);
-
-VOID
+#ifdef REMOTE_ASSISTANCE
+BOOLEAN
 NTAPI
-KdpSymbol(
-    IN PSTRING DllPath,
-    IN PKD_SYMBOLS_INFO SymbolInfo,
-    IN BOOLEAN Unload,
-    IN KPROCESSOR_MODE PreviousMode,
-    IN PCONTEXT ContextRecord,
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKEXCEPTION_FRAME ExceptionFrame
-);
-
-VOID
-NTAPI
-KdpCommandString(
-    IN PSTRING NameString,
-    IN PSTRING CommandString,
-    IN KPROCESSOR_MODE PreviousMode,
-    IN PCONTEXT ContextRecord,
-    IN PKTRAP_FRAME TrapFrame,
-    IN PKEXCEPTION_FRAME ExceptionFrame
-);
-
-//
-// State Change Notifications
-//
-VOID
-NTAPI
-KdpReportLoadSymbolsStateChange(
-    IN PSTRING PathName,
-    IN PKD_SYMBOLS_INFO SymbolInfo,
-    IN BOOLEAN Unload,
-    IN OUT PCONTEXT Context
-);
-
-VOID
-NTAPI
-KdpReportCommandStringStateChange(
-    IN PSTRING NameString,
-    IN PSTRING CommandString,
-    IN OUT PCONTEXT Context
-);
+KdDisplayTransportKey(
+    _In_ BOOLEAN DarkPalette);
+#endif
 
 BOOLEAN
 NTAPI
-KdpReportExceptionStateChange(
-    IN PEXCEPTION_RECORD ExceptionRecord,
-    IN OUT PCONTEXT Context,
-    IN BOOLEAN SecondChanceException
-);
-
-//
-// Breakpoint Support
-//
-ULONG
-NTAPI
-KdpAddBreakpoint(
-    IN PVOID Address
-);
-
-VOID
-NTAPI
-KdSetOwedBreakpoints(
-    VOID
-);
+KdBugCheckDebuggerRequested(VOID);
 
 BOOLEAN
 NTAPI
-KdpDeleteBreakpoint(
-    IN ULONG BpEntry
-);
+KdBugCheckBreakInPending(VOID);
+
+VOID
+NTAPI
+KdEnableBugCheckDebugger(VOID);
 
 BOOLEAN
 NTAPI
-KdpDeleteBreakpointRange(
-    IN PVOID Base,
-    IN PVOID Limit
-);
+KdScreenIsBootLog(VOID);
+
+BOOLEAN
+NTAPI
+KdShowShutdownLog(VOID);
 
 VOID
-NTAPI
-KdpSuspendBreakPoint(
-    IN ULONG BpEntry
-);
+KdpResetFileIoHost(VOID);
 
-VOID
-NTAPI
-KdpRestoreAllBreakpoints(
-    VOID
-);
-
-VOID
-NTAPI
-KdpSuspendAllBreakPoints(
-    VOID
-);
-
-//
-// Routine to determine if it is safe to disable the debugger
-//
-NTSTATUS
-NTAPI
-KdpAllowDisable(
-    VOID
-);
-
-//
-// Safe memory read & write Support
-//
-NTSTATUS
-NTAPI
-KdpCopyMemoryChunks(
-    _In_ ULONG64 Address,
-    _In_ PVOID Buffer,
-    _In_ ULONG TotalSize,
-    _In_ ULONG ChunkSize,
-    _In_ ULONG Flags,
-    _Out_opt_ PULONG ActualSize
-);
+BOOLEAN
+KdpFileRequestInProgress(VOID);
 
 NTSTATUS
 NTAPI
-KdpCopyProcessMemoryChunks(
-    _In_opt_ PEPROCESS Process,
-    _In_ ULONG64 Address,
-    _In_ PVOID Buffer,
-    _In_ ULONG TotalSize,
-    _In_ ULONG ChunkSize,
-    _In_ ULONG Flags,
-    _Out_opt_ PULONG ActualSize
-);
+KdpAllowDisable(VOID);
 
-//
-// Internal memory handling routines for KD isolation
-//
-VOID
-NTAPI
-KdpMoveMemory(
-    _In_ PVOID Destination,
-    _In_ PVOID Source,
-    _In_ SIZE_T Length
-);
-
-VOID
-NTAPI
-KdpZeroMemory(
-    _In_ PVOID Destination,
-    _In_ SIZE_T Length
-);
-
-//
-// Low Level Support Routines for the KD API
-//
-
-//
-// Version
-//
-VOID
-NTAPI
-KdpSysGetVersion(
-    _Out_ PDBGKD_GET_VERSION64 Version);
-
-//
-// Context
-//
 VOID
 NTAPI
 KdpGetStateChange(
-    IN PDBGKD_MANIPULATE_STATE64 State,
-    IN PCONTEXT Context
-);
+    _In_ PDBGKD_MANIPULATE_STATE64 State,
+    _In_ PCONTEXT Context);
 
 VOID
 NTAPI
 KdpSetContextState(
-    IN PDBGKD_ANY_WAIT_STATE_CHANGE WaitStateChange,
-    IN PCONTEXT Context
-);
+    _In_ PDBGKD_ANY_WAIT_STATE_CHANGE WaitStateChange,
+    _In_ PCONTEXT Context);
 
-//
-// MSR
-//
+NTSTATUS
+NTAPI
+KdpSysCheckLowMemory(
+    _In_ ULONG Flags);
+
 NTSTATUS
 NTAPI
 KdpSysReadMsr(
@@ -556,89 +266,185 @@ KdpSysWriteMsr(
     _In_ ULONG Msr,
     _In_ PULONGLONG MsrValue);
 
-//
-// Bus
-//
-NTSTATUS
+VOID
 NTAPI
-KdpSysReadBusData(
-    _In_ BUS_DATA_TYPE BusDataType,
-    _In_ ULONG BusNumber,
-    _In_ ULONG SlotNumber,
-    _In_ ULONG Offset,
-    _Out_writes_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _Out_ PULONG ActualLength);
+KdSetOwedBreakpoints(VOID);
+
+ULONG
+NTAPI
+KdpAddBreakpoint(
+    _In_ PVOID Address);
+
+BOOLEAN
+NTAPI
+KdpDeleteBreakpoint(
+    _In_ ULONG BpEntry);
+
+BOOLEAN
+NTAPI
+KdpDeleteBreakpointRange(
+    _In_ PVOID Base,
+    _In_ PVOID Limit);
+
+VOID
+NTAPI
+KdpRestoreAllBreakpoints(VOID);
+
+VOID
+NTAPI
+KdpSuspendAllBreakPoints(VOID);
+
+VOID
+NTAPI
+KdpSuspendBreakPoint(
+    _In_ ULONG BpEntry);
 
 NTSTATUS
 NTAPI
-KdpSysWriteBusData(
-    _In_ BUS_DATA_TYPE BusDataType,
-    _In_ ULONG BusNumber,
-    _In_ ULONG SlotNumber,
-    _In_ ULONG Offset,
-    _In_reads_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _Out_ PULONG ActualLength);
-
-//
-// Control Space
-//
-NTSTATUS
-NTAPI
-KdpSysReadControlSpace(
-    _In_ ULONG Processor,
-    _In_ ULONG64 BaseAddress,
-    _Out_writes_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _Out_ PULONG ActualLength);
+KdDisableDebuggerWithLock(
+    _In_ BOOLEAN NeedLock);
 
 NTSTATUS
 NTAPI
-KdpSysWriteControlSpace(
-    _In_ ULONG Processor,
-    _In_ ULONG64 BaseAddress,
-    _In_reads_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _Out_ PULONG ActualLength);
+KdEnableDebuggerWithLock(
+    _In_ BOOLEAN NeedLock);
 
-//
-// I/O Space
-//
+BOOLEAN
+NTAPI
+KdEnterDebugger(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+
+VOID
+NTAPI
+KdExitDebugger(
+    _In_ BOOLEAN Enable);
+
+KCONTINUE_STATUS
+NTAPI
+KdReportProcessorChange(VOID);
+
+VOID
+NTAPI
+KdpReportCommandStringStateChange(
+    _In_ PSTRING NameString,
+    _In_ PSTRING CommandString,
+    _Inout_ PCONTEXT Context);
+
+BOOLEAN
+NTAPI
+KdpReportExceptionStateChange(
+    _In_ PEXCEPTION_RECORD ExceptionRecord,
+    _Inout_ PCONTEXT Context,
+    _In_ BOOLEAN SecondChanceException);
+
+VOID
+NTAPI
+KdpReportLoadSymbolsStateChange(
+    _In_ PSTRING PathName,
+    _In_ PKD_SYMBOLS_INFO SymbolInfo,
+    _In_ BOOLEAN Unload,
+    _Inout_ PCONTEXT Context);
+
+BOOLEAN
+NTAPI
+KdIsThisAKdTrap(
+    _In_ PEXCEPTION_RECORD ExceptionRecord,
+    _In_ PCONTEXT Context,
+    _In_ KPROCESSOR_MODE PreviousMode);
+
+BOOLEAN
+NTAPI
+KdpStub(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _In_ PEXCEPTION_RECORD ExceptionRecord,
+    _In_ PCONTEXT ContextRecord,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ BOOLEAN SecondChanceException);
+
+BOOLEAN
+NTAPI
+KdpTrap(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _In_ PEXCEPTION_RECORD ExceptionRecord,
+    _In_ PCONTEXT ContextRecord,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ BOOLEAN SecondChanceException);
+
+VOID
+NTAPI
+KdInitializeFileService(VOID);
+
 NTSTATUS
 NTAPI
-KdpSysReadIoSpace(
-    _In_ INTERFACE_TYPE InterfaceType,
-    _In_ ULONG BusNumber,
-    _In_ ULONG AddressSpace,
-    _In_ ULONG64 IoAddress,
-    _Out_writes_bytes_(DataSize) PVOID DataValue,
-    _In_ ULONG DataSize,
-    _Out_ PULONG ActualDataSize);
+KdPullRemoteFile(
+    _In_ PUNICODE_STRING FileName);
 
 NTSTATUS
 NTAPI
-KdpSysWriteIoSpace(
-    _In_ INTERFACE_TYPE InterfaceType,
-    _In_ ULONG BusNumber,
-    _In_ ULONG AddressSpace,
-    _In_ ULONG64 IoAddress,
-    _In_reads_bytes_(DataSize) PVOID DataValue,
-    _In_ ULONG DataSize,
-    _Out_ PULONG ActualDataSize);
+KdQueueFileRequest(
+    _In_ ULONG Kind,
+    _In_z_ PCSTR Name);
 
-//
-// Low Memory
-//
 NTSTATUS
 NTAPI
-KdpSysCheckLowMemory(
-    IN ULONG Flags
-);
+KdpCopyMemoryChunks(
+    _In_ ULONG64 Address,
+    _In_ PVOID Buffer,
+    _In_ ULONG TotalSize,
+    _In_ ULONG ChunkSize,
+    _In_ ULONG Flags,
+    _Out_opt_ PULONG ActualSize);
 
-//
-// Internal routine for sending strings directly to the debugger
-//
+NTSTATUS
+NTAPI
+KdpCopyProcessMemoryChunks(
+    _In_opt_ PEPROCESS Process,
+    _In_ ULONG64 Address,
+    _In_ PVOID Buffer,
+    _In_ ULONG TotalSize,
+    _In_ ULONG ChunkSize,
+    _In_ ULONG Flags,
+    _Out_opt_ PULONG ActualSize);
+
+VOID
+NTAPI
+KdpMoveMemory(
+    _In_ PVOID Destination,
+    _In_ PVOID Source,
+    _In_ SIZE_T Length);
+
+VOID
+NTAPI
+KdpZeroMemory(
+    _In_ PVOID Destination,
+    _In_ SIZE_T Length);
+
+VOID
+NTAPI
+KdLogDbgPrint(
+    _In_ PSTRING String);
+
+VOID
+NTAPI
+KdStartPrintWriter(VOID);
+
+VOID
+NTAPI
+KdStopPrintWriter(VOID);
+
+VOID
+NTAPI
+KdpCommandString(
+    _In_ PSTRING NameString,
+    _In_ PSTRING CommandString,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ PCONTEXT ContextRecord,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+
 VOID
 __cdecl
 KdpDprintf(
@@ -652,17 +458,7 @@ KdpPrintString(
 
 VOID
 NTAPI
-KdLogDbgPrint(
-    _In_ PSTRING String);
-
-ULONG
-NTAPI
-KdpCopyPrintBuffer(
-    _Out_writes_bytes_(BufferSize) PCHAR Buffer,
-    _In_ ULONG BufferSize,
-    _Out_ PULONG RolloverCount);
-
-extern BOOLEAN KdpPrintDeferred;
+KdpResetPrintLock(VOID);
 
 BOOLEAN
 NTAPI
@@ -670,11 +466,87 @@ KdpShowPrintLog(VOID);
 
 VOID
 NTAPI
-KdStartPrintWriter(VOID);
+KdpSymbol(
+    _In_ PSTRING DllPath,
+    _In_ PKD_SYMBOLS_INFO SymbolInfo,
+    _In_ BOOLEAN Unload,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ PCONTEXT ContextRecord,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+
+BOOLEAN
+NTAPI
+KdpPollBreakInWithPortLock(VOID);
 
 VOID
 NTAPI
-KdStopPrintWriter(VOID);
+KdpPortLock(VOID);
+
+VOID
+NTAPI
+KdpPortUnlock(VOID);
+
+VOID
+NTAPI
+KdpSysGetVersion(
+    _Out_ PDBGKD_GET_VERSION64 Version);
+
+BOOLEAN
+NTAPI
+KdInitSystem(
+    _In_ ULONG BootPhase,
+    _In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock);
+
+VOID
+NTAPI
+KdUpdateDataBlock(VOID);
+
+VOID
+NTAPI
+KdUpdateTimeSlipEvent(
+    _In_opt_ PKEVENT Event);
+
+VOID
+NTAPI
+KdpTimeSlipDpcRoutine(
+    _In_ PKDPC Dpc,
+    _In_ PVOID DeferredContext,
+    _In_ PVOID SystemArgument1,
+    _In_ PVOID SystemArgument2);
+
+VOID
+NTAPI
+KdpTimeSlipWork(
+    _In_ PVOID Context);
+
+VOID
+NTAPI
+KdInitializeBootLog(
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock);
+
+ULONG
+NTAPI
+KdQueryTransportKey(
+    _Out_writes_z_(Size) PCHAR Buffer,
+    _In_ ULONG Size);
+
+ULONG
+NTAPI
+KdQueryTransportStatus(
+    _Out_writes_z_(Size) PCHAR Buffer,
+    _In_ ULONG Size);
+
+VOID
+NTAPI
+KdShutdownBootLog(VOID);
+
+ULONG
+NTAPI
+KdpCopyPrintBuffer(
+    _Out_writes_bytes_(BufferSize) PCHAR Buffer,
+    _In_ ULONG BufferSize,
+    _Out_ PULONG RolloverCount);
 
 ULONG
 NTAPI
@@ -690,44 +562,173 @@ KdpCopyPrintBufferTail(
     _Out_writes_bytes_(BufferSize) PCHAR Buffer,
     _In_ ULONG BufferSize);
 
-//
-// Global KD Data
-//
-extern DBGKD_GET_VERSION64 KdVersionBlock;
-extern KDDEBUGGER_DATA64 KdDebuggerDataBlock;
-extern LIST_ENTRY KdpDebuggerDataListHead;
-extern KSPIN_LOCK KdpDataSpinLock;
-extern LARGE_INTEGER KdPerformanceCounterRate;
-extern LARGE_INTEGER KdTimerStart;
-extern ULONG KdDisableCount;
-extern KD_CONTEXT KdpContext;
-extern PKDEBUG_ROUTINE KiDebugRoutine;
-extern BOOLEAN KdBreakAfterSymbolLoad;
-extern BOOLEAN KdPitchDebugger;
-extern BOOLEAN KdAutoEnableOnEvent;
-extern BOOLEAN KdBlockEnable;
-extern BOOLEAN KdIgnoreUmExceptions;
-extern BOOLEAN KdPreviouslyEnabled;
-extern BOOLEAN KdpDebuggerStructuresInitialized;
-extern BOOLEAN KdEnteredDebugger;
-extern KDPC KdpTimeSlipDpc;
-extern KTIMER KdpTimeSlipTimer;
-extern WORK_QUEUE_ITEM KdpTimeSlipWorkItem;
-extern LONG KdpTimeSlipPending;
-extern PKEVENT KdpTimeSlipEvent;
-extern KSPIN_LOCK KdpTimeSlipEventLock;
-extern BOOLEAN KdpPortLocked;
-extern BOOLEAN KdpControlCPressed;
-extern BOOLEAN KdpContextSent;
-extern KSPIN_LOCK KdpDebuggerLock;
-extern volatile PKPRCB KdpPortOwnerPrcb;
-extern LARGE_INTEGER KdTimerStop, KdTimerStart, KdTimerDifference;
+BOOLEAN
+NTAPI
+KdpInitializeBootPageFileCrashDump(
+    _In_ PCUNICODE_STRING BootDeviceName);
 
-//
-// Debugger-lock ownership test. On DBG builds KxAcquireSpinLock encodes the
-// owner as (KTHREAD | 1) in the lock word; on release builds no owner is
-// recorded, so the test can never match and compiles to FALSE.
-//
+BOOLEAN
+NTAPI
+KdpInitializeCrashDump(
+    _In_ HANDLE DumpFileHandle);
+
+BOOLEAN
+NTAPI
+KdpInitializeCrashDumpCore(
+    _In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock);
+
+BOOLEAN
+NTAPI
+KdpInitializeDedicatedCrashDump(
+    _In_ PFILE_OBJECT BootFileObject);
+
+VOID
+NTAPI
+KdpLogWatchdogCheck(
+    _In_ ULONGLONG CurrentInterruptTime);
+
+VOID
+NTAPI
+KdpLogWatchdogDisable(VOID);
+
+VOID
+NTAPI
+KdpLogWatchdogInitialize(
+    _In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock);
+
+VOID
+NTAPI
+KdpLogWatchdogNotePrint(VOID);
+
+VOID
+NTAPI
+KdpLogWatchdogResume(VOID);
+
+VOID
+NTAPI
+KdpLogWatchdogSuspend(VOID);
+
+NTSTATUS
+NTAPI
+KdpPrint(
+    _In_ ULONG ComponentId,
+    _In_ ULONG Level,
+    _In_reads_bytes_(Length) PCHAR String,
+    _In_ USHORT Length,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame,
+    _Out_ PBOOLEAN Handled);
+
+VOID
+NTAPI
+KdpPrintToCallbacks(
+    _In_ ULONG ComponentId,
+    _In_ ULONG Level,
+    _In_reads_bytes_(Length) PCHAR String,
+    _In_ USHORT Length,
+    _In_ KPROCESSOR_MODE PreviousMode);
+
+USHORT
+NTAPI
+KdpPrompt(
+    _In_reads_bytes_(PromptLength) PCHAR PromptString,
+    _In_ USHORT PromptLength,
+    _Out_writes_bytes_(MaximumResponseLength) PCHAR ResponseString,
+    _In_ USHORT MaximumResponseLength,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+
+BOOLEAN
+NTAPI
+KdpPromptBuffersAccessible(
+    _In_reads_bytes_(PromptLength) PCHAR PromptString,
+    _In_ USHORT PromptLength,
+    _In_ PCHAR ResponseString,
+    _In_ USHORT MaximumResponseLength,
+    _In_ KPROCESSOR_MODE PreviousMode);
+
+VOID
+NTAPI
+KdpPublishCrashDumpArtifacts(VOID);
+
+BOOLEAN
+NTAPI
+KdpReleaseCrashDumpFile(VOID);
+
+NTSTATUS
+NTAPI
+KdpSysReadBusData(
+    _In_ BUS_DATA_TYPE BusDataType,
+    _In_ ULONG BusNumber,
+    _In_ ULONG SlotNumber,
+    _In_ ULONG Offset,
+    _Out_writes_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Length,
+    _Out_ PULONG ActualLength);
+
+NTSTATUS
+NTAPI
+KdpSysReadControlSpace(
+    _In_ ULONG Processor,
+    _In_ ULONG64 BaseAddress,
+    _Out_writes_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Length,
+    _Out_ PULONG ActualLength);
+
+NTSTATUS
+NTAPI
+KdpSysReadIoSpace(
+    _In_ INTERFACE_TYPE InterfaceType,
+    _In_ ULONG BusNumber,
+    _In_ ULONG AddressSpace,
+    _In_ ULONG64 IoAddress,
+    _Out_writes_bytes_(DataSize) PVOID DataValue,
+    _In_ ULONG DataSize,
+    _Out_ PULONG ActualDataSize);
+
+NTSTATUS
+NTAPI
+KdpSysWriteBusData(
+    _In_ BUS_DATA_TYPE BusDataType,
+    _In_ ULONG BusNumber,
+    _In_ ULONG SlotNumber,
+    _In_ ULONG Offset,
+    _In_reads_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Length,
+    _Out_ PULONG ActualLength);
+
+NTSTATUS
+NTAPI
+KdpSysWriteControlSpace(
+    _In_ ULONG Processor,
+    _In_ ULONG64 BaseAddress,
+    _In_reads_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Length,
+    _Out_ PULONG ActualLength);
+
+NTSTATUS
+NTAPI
+KdpSysWriteIoSpace(
+    _In_ INTERFACE_TYPE InterfaceType,
+    _In_ ULONG BusNumber,
+    _In_ ULONG AddressSpace,
+    _In_ ULONG64 IoAddress,
+    _In_reads_bytes_(DataSize) PVOID DataValue,
+    _In_ ULONG DataSize,
+    _Out_ PULONG ActualDataSize);
+
+NTSTATUS
+NTAPI
+KdpWriteBootLogAtCrash(
+    _In_opt_ struct _ROS_STORAGE_DUMP_INTERFACE *Storage,
+    _In_opt_ PFILE_OBJECT DumpFileObject);
+
+NTSTATUS
+NTAPI
+KdpWriteCrashDump(VOID);
+
 FORCEINLINE
 BOOLEAN
 KdpDebuggerLockOwnedByCurrentThread(VOID)
@@ -738,221 +739,3 @@ KdpDebuggerLockOwnedByCurrentThread(VOID)
     return FALSE;
 #endif
 }
-
-//
-// Timestamp source for the debug-output prefix
-//
-#if defined(_M_ARM64)
-ULONGLONG
-NTAPI
-KdpQueryDebugTimestamp(VOID);
-#else
-#define KdpQueryDebugTimestamp() KeQueryInterruptTime()
-#endif
-
-VOID NTAPI KdpLogWatchdogInitialize(_In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock);
-VOID NTAPI KdpLogWatchdogDisable(VOID);
-VOID NTAPI KdpLogWatchdogNotePrint(VOID);
-VOID NTAPI KdpLogWatchdogSuspend(VOID);
-VOID NTAPI KdpLogWatchdogResume(VOID);
-VOID NTAPI KdpLogWatchdogCheck(_In_ ULONGLONG CurrentInterruptTime);
-
-extern CHAR KdpMessageBuffer[KDP_MSG_BUFFER_SIZE];
-extern CHAR KdpPathBuffer[KDP_MSG_BUFFER_SIZE];
-
-extern CHAR KdPrintDefaultCircularBuffer[KD_DEFAULT_LOG_BUFFER_SIZE];
-extern PCHAR KdPrintWritePointer;
-extern ULONG KdPrintRolloverCount;
-extern PCHAR KdPrintCircularBuffer;
-extern ULONG KdPrintBufferSize;
-extern ULONG KdPrintBufferChanges;
-extern KSPIN_LOCK KdpPrintSpinLock;
-
-VOID
-NTAPI
-KdpResetPrintLock(VOID);
-
-extern BREAKPOINT_ENTRY KdpBreakpointTable[KD_BREAKPOINT_MAX];
-extern KD_BREAKPOINT_TYPE KdpBreakpointInstruction;
-extern BOOLEAN KdpOweBreakpoint;
-extern BOOLEAN BreakpointsSuspended;
-extern ULONG KdpNumInternalBreakpoints;
-extern ULONG_PTR KdpCurrentSymbolStart, KdpCurrentSymbolEnd;
-extern ULONG TraceDataBuffer[40];
-extern ULONG TraceDataBufferPosition;
-
-//
-// Debug Filter Component Table
-//
-#define MAX_KD_COMPONENT_TABLE_ENTRIES  (DPFLTR_ENDOFTABLE_ID + 1)
-extern ULONG KdComponentTableSize;
-extern PULONG KdComponentTable[MAX_KD_COMPONENT_TABLE_ENTRIES];
-
-//
-// Debug Filter Masks
-//
-extern ULONG Kd_WIN2000_Mask;
-extern ULONG Kd_SYSTEM_Mask;
-extern ULONG Kd_SMSS_Mask;
-extern ULONG Kd_SETUP_Mask;
-extern ULONG Kd_NTFS_Mask;
-extern ULONG Kd_FSTUB_Mask;
-extern ULONG Kd_CRASHDUMP_Mask;
-extern ULONG Kd_CDAUDIO_Mask;
-extern ULONG Kd_CDROM_Mask;
-extern ULONG Kd_CLASSPNP_Mask;
-extern ULONG Kd_DISK_Mask;
-extern ULONG Kd_REDBOOK_Mask;
-extern ULONG Kd_STORPROP_Mask;
-extern ULONG Kd_SCSIPORT_Mask;
-extern ULONG Kd_SCSIMINIPORT_Mask;
-extern ULONG Kd_CONFIG_Mask;
-extern ULONG Kd_I8042PRT_Mask;
-extern ULONG Kd_SERMOUSE_Mask;
-extern ULONG Kd_LSERMOUS_Mask;
-extern ULONG Kd_KBDHID_Mask;
-extern ULONG Kd_MOUHID_Mask;
-extern ULONG Kd_KBDCLASS_Mask;
-extern ULONG Kd_MOUCLASS_Mask;
-extern ULONG Kd_TWOTRACK_Mask;
-extern ULONG Kd_WMILIB_Mask;
-extern ULONG Kd_ACPI_Mask;
-extern ULONG Kd_AMLI_Mask;
-extern ULONG Kd_HALIA64_Mask;
-extern ULONG Kd_VIDEO_Mask;
-extern ULONG Kd_SVCHOST_Mask;
-extern ULONG Kd_VIDEOPRT_Mask;
-extern ULONG Kd_TCPIP_Mask;
-extern ULONG Kd_DMSYNTH_Mask;
-extern ULONG Kd_NTOSPNP_Mask;
-extern ULONG Kd_FASTFAT_Mask;
-extern ULONG Kd_SAMSS_Mask;
-extern ULONG Kd_PNPMGR_Mask;
-extern ULONG Kd_NETAPI_Mask;
-extern ULONG Kd_SCSERVER_Mask;
-extern ULONG Kd_SCCLIENT_Mask;
-extern ULONG Kd_SERIAL_Mask;
-extern ULONG Kd_SERENUM_Mask;
-extern ULONG Kd_UHCD_Mask;
-extern ULONG Kd_RPCPROXY_Mask;
-extern ULONG Kd_AUTOCHK_Mask;
-extern ULONG Kd_DCOMSS_Mask;
-extern ULONG Kd_UNIMODEM_Mask;
-extern ULONG Kd_SIS_Mask;
-extern ULONG Kd_FLTMGR_Mask;
-extern ULONG Kd_WMICORE_Mask;
-extern ULONG Kd_BURNENG_Mask;
-extern ULONG Kd_IMAPI_Mask;
-extern ULONG Kd_SXS_Mask;
-extern ULONG Kd_FUSION_Mask;
-extern ULONG Kd_IDLETASK_Mask;
-extern ULONG Kd_SOFTPCI_Mask;
-extern ULONG Kd_TAPE_Mask;
-extern ULONG Kd_MCHGR_Mask;
-extern ULONG Kd_IDEP_Mask;
-extern ULONG Kd_PCIIDE_Mask;
-extern ULONG Kd_FLOPPY_Mask;
-extern ULONG Kd_FDC_Mask;
-extern ULONG Kd_TERMSRV_Mask;
-extern ULONG Kd_W32TIME_Mask;
-extern ULONG Kd_PREFETCHER_Mask;
-extern ULONG Kd_RSFILTER_Mask;
-extern ULONG Kd_FCPORT_Mask;
-extern ULONG Kd_PCI_Mask;
-extern ULONG Kd_DMIO_Mask;
-extern ULONG Kd_DMCONFIG_Mask;
-extern ULONG Kd_DMADMIN_Mask;
-extern ULONG Kd_WSOCKTRANSPORT_Mask;
-extern ULONG Kd_VSS_Mask;
-extern ULONG Kd_PNPMEM_Mask;
-extern ULONG Kd_PROCESSOR_Mask;
-extern ULONG Kd_DMSERVER_Mask;
-extern ULONG Kd_SR_Mask;
-extern ULONG Kd_INFINIBAND_Mask;
-extern ULONG Kd_IHVDRIVER_Mask;
-extern ULONG Kd_IHVVIDEO_Mask;
-extern ULONG Kd_IHVAUDIO_Mask;
-extern ULONG Kd_IHVNETWORK_Mask;
-extern ULONG Kd_IHVSTREAMING_Mask;
-extern ULONG Kd_IHVBUS_Mask;
-extern ULONG Kd_HPS_Mask;
-extern ULONG Kd_RTLTHREADPOOL_Mask;
-extern ULONG Kd_LDR_Mask;
-extern ULONG Kd_TCPIP6_Mask;
-extern ULONG Kd_ISAPNP_Mask;
-extern ULONG Kd_SHPC_Mask;
-extern ULONG Kd_STORPORT_Mask;
-extern ULONG Kd_STORMINIPORT_Mask;
-extern ULONG Kd_PRINTSPOOLER_Mask;
-extern ULONG Kd_VSSDYNDISK_Mask;
-extern ULONG Kd_VERIFIER_Mask;
-extern ULONG Kd_VDS_Mask;
-extern ULONG Kd_VDSBAS_Mask;
-extern ULONG Kd_VDSDYN_Mask;   // Specified in Vista+
-extern ULONG Kd_VDSDYNDR_Mask;
-extern ULONG Kd_VDSLDR_Mask;   // Specified in Vista+
-extern ULONG Kd_VDSUTIL_Mask;
-extern ULONG Kd_DFRGIFC_Mask;
-extern ULONG Kd_DEFAULT_Mask;
-extern ULONG Kd_MM_Mask;
-extern ULONG Kd_DFSC_Mask;
-extern ULONG Kd_WOW64_Mask;
-//
-// Components specified in Vista+, some of which we also use in ReactOS
-//
-extern ULONG Kd_ALPC_Mask;
-extern ULONG Kd_WDI_Mask;
-extern ULONG Kd_PERFLIB_Mask;
-extern ULONG Kd_KTM_Mask;
-extern ULONG Kd_IOSTRESS_Mask;
-extern ULONG Kd_HEAP_Mask;
-extern ULONG Kd_WHEA_Mask;
-extern ULONG Kd_USERGDI_Mask;
-extern ULONG Kd_MMCSS_Mask;
-extern ULONG Kd_TPM_Mask;
-extern ULONG Kd_THREADORDER_Mask;
-extern ULONG Kd_ENVIRON_Mask;
-extern ULONG Kd_EMS_Mask;
-extern ULONG Kd_WDT_Mask;
-extern ULONG Kd_FVEVOL_Mask;
-extern ULONG Kd_NDIS_Mask;
-extern ULONG Kd_NVCTRACE_Mask;
-extern ULONG Kd_LUAFV_Mask;
-extern ULONG Kd_APPCOMPAT_Mask;
-extern ULONG Kd_USBSTOR_Mask;
-extern ULONG Kd_SBP2PORT_Mask;
-extern ULONG Kd_COVERAGE_Mask;
-extern ULONG Kd_CACHEMGR_Mask;
-extern ULONG Kd_MOUNTMGR_Mask;
-extern ULONG Kd_CFR_Mask;
-extern ULONG Kd_TXF_Mask;
-extern ULONG Kd_KSECDD_Mask;
-extern ULONG Kd_FLTREGRESS_Mask;
-extern ULONG Kd_MPIO_Mask;
-extern ULONG Kd_MSDSM_Mask;
-extern ULONG Kd_UDFS_Mask;
-extern ULONG Kd_PSHED_Mask;
-extern ULONG Kd_STORVSP_Mask;
-extern ULONG Kd_LSASS_Mask;
-extern ULONG Kd_SSPICLI_Mask;
-extern ULONG Kd_CNG_Mask;
-extern ULONG Kd_EXFAT_Mask;
-extern ULONG Kd_FILETRACE_Mask;
-extern ULONG Kd_XSAVE_Mask;
-extern ULONG Kd_SE_Mask;
-extern ULONG Kd_DRIVEEXTENDER_Mask;
-//
-// Components specified in Windows 8
-//
-extern ULONG Kd_POWER_Mask;
-extern ULONG Kd_CRASHDUMPXHCI_Mask;
-extern ULONG Kd_GPIO_Mask;
-extern ULONG Kd_REFS_Mask;
-extern ULONG Kd_WER_Mask;
-//
-// Components specified in Windows 10
-//
-extern ULONG Kd_CAPIMG_Mask;
-extern ULONG Kd_VPCI_Mask;
-extern ULONG Kd_STORAGECLASSMEMORY_Mask;
-extern ULONG Kd_FSLIB_Mask;

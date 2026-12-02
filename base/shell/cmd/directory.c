@@ -237,6 +237,19 @@ static void WCMD_getfileowner(WCHAR *filename, WCHAR *owner, int ownerlen) {
     return;
 }
 
+static void output_reparse_name(const WCHAR *names, USHORT offset, USHORT length, DWORD available)
+{
+    WCHAR *name;
+
+    if (offset % sizeof(WCHAR) || length % sizeof(WCHAR) || (DWORD)offset + length > available)
+        return;
+    name = xalloc(length + sizeof(WCHAR));
+    memcpy(name, (const BYTE *)names + offset, length);
+    name[length / sizeof(WCHAR)] = 0;
+    WCMD_output(L" [%1]", name);
+    free(name);
+}
+
 static void output_reparse_target(const WCHAR *dir, const WCHAR *filename)
 {
     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
@@ -257,15 +270,19 @@ static void output_reparse_target(const WCHAR *dir, const WCHAR *filename)
 
     if (DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer, sizeof(buffer), &size, NULL))
     {
-        if (data->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+        if (data->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT &&
+            size >= FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer))
         {
-            size_t offset = data->MountPointReparseBuffer.PrintNameOffset / sizeof(WCHAR);
-            WCMD_output(L" [%1]", data->MountPointReparseBuffer.PathBuffer + offset);
+            output_reparse_name(data->MountPointReparseBuffer.PathBuffer, data->MountPointReparseBuffer.PrintNameOffset,
+                                data->MountPointReparseBuffer.PrintNameLength,
+                                size - FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer));
         }
-        else if (data->ReparseTag == IO_REPARSE_TAG_SYMLINK)
+        else if (data->ReparseTag == IO_REPARSE_TAG_SYMLINK &&
+                 size >= FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer))
         {
-            size_t offset = data->SymbolicLinkReparseBuffer.PrintNameOffset / sizeof(WCHAR);
-            WCMD_output(L" [%1]", data->SymbolicLinkReparseBuffer.PathBuffer + offset);
+            output_reparse_name(data->SymbolicLinkReparseBuffer.PathBuffer, data->SymbolicLinkReparseBuffer.PrintNameOffset,
+                                data->SymbolicLinkReparseBuffer.PrintNameLength,
+                                size - FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer));
         }
     }
     else
@@ -358,7 +375,11 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
     if (!bare) {
        if (level != 0 && (entry_count > 0)) return_code = WCMD_output_asis(L"\r\n");
        if (!recurse || ((entry_count > 0) && done_header==FALSE)) {
+#ifdef __REACTOS__
+           WCMD_output (L" Directory of %1\n\n", real_path);
+#else
            WCMD_output (L"Directory of %1\n\n", real_path);
+#endif
            done_header = TRUE;
        }
     }
@@ -370,9 +391,8 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
   /* Handle case where everything is filtered out */
   if (entry_count > 0) {
 
-    /* Sort the list of files. Without /O the order is the file system's,
-     * as on Windows: qsort is not stable, so with a comparison that finds
-     * every entry equal it would shuffle them. */
+    /* Without /O the entries keep the order the file system returned them in */
+    /* FIXME: entries that compare equal under /O can be reordered, qsort is not stable */
     if (dirOrder != Unspecified || orderGroupDirs)
         qsort (fd, entry_count, sizeof(WIN32_FIND_DATAW), WCMD_dir_sort);
 
@@ -507,6 +527,11 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
      }
     }
 
+#ifdef __REACTOS__
+    if (!bare && return_code == NO_ERROR && entry_count > 0) {
+       WCMD_output (L"%1!16d! File(s)%2!15s! bytes\n", file_count, WCMD_filesize64 (byte_count.QuadPart));
+    }
+#else
     if (!bare && return_code == NO_ERROR) {
        if (file_count == 1) {
          WCMD_output (L"       1 file %1!25s! bytes\n", WCMD_filesize64 (byte_count.QuadPart));
@@ -515,10 +540,16 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
          WCMD_output (L"%1!8d! files %2!24s! bytes\n", file_count, WCMD_filesize64 (byte_count.QuadPart));
        }
     }
+#endif
     byte_total = byte_total + byte_count.QuadPart;
     file_total = file_total + file_count;
     dir_total = dir_total + dir_count;
 
+#ifdef __REACTOS__
+    if (!bare && !recurse && return_code == NO_ERROR && entry_count > 0) {
+       WCMD_output (L"%1!16d! Dir(s)", dir_count);
+    }
+#else
     if (!bare && !recurse && return_code == NO_ERROR) {
        if (dir_count == 1) {
            WCMD_output (L"%1!8d! directory         ", 1);
@@ -526,6 +557,7 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
            WCMD_output (L"%1!8d! directories", dir_count);
        }
     }
+#endif
   }
   free(fd);
 
@@ -593,8 +625,12 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
   /* Handle case where everything is filtered out */
   if ((file_total + dir_total == 0) && (level == 0)) {
     return_code = ERROR_FILE_NOT_FOUND;
+#ifdef __REACTOS__
+    WCMD_output_stderr (WCMD_LoadMessage (WCMD_DIRFILENOTFOUND));
+#else
     SetLastError (return_code);
     WCMD_print_error ();
+#endif
   }
 
   *outputparms = parms;
@@ -619,7 +655,11 @@ static void WCMD_dir_trailer(const WCHAR *path) {
         WCMD_output (L"\n     Total files listed:\n%1!8d! files%2!25s! bytes\n", file_total, WCMD_filesize64 (byte_total));
         WCMD_output (L"%1!8d! directories %2!18s! bytes free\n\n", dir_total, WCMD_filesize64 (freebytes.QuadPart));
       } else {
+#ifdef __REACTOS__
+        WCMD_output (L"%1!16s! bytes free\n", WCMD_filesize64 (freebytes.QuadPart));
+#else
         WCMD_output (L" %1!18s! bytes free\n\n", WCMD_filesize64 (freebytes.QuadPart));
+#endif
       }
     }
 }
@@ -958,7 +998,7 @@ RETURN_CODE WCMD_directory(WCHAR *args)
     if (argN && argN[0] != '/') {
 
       WINE_TRACE("Found parm '%s'\n", wine_dbgstr_w(thisArg));
-      if (thisArg[1] == ':' && thisArg[2] == '\\') {
+      if ((thisArg[1] == ':' && thisArg[2] == '\\') || (thisArg[0] == '\\' && thisArg[1] == '\\')) {
         lstrcpyW(fullname, thisArg);
       } else if (thisArg[1] == ':' && thisArg[2] != '\\') {
         WCHAR envvar[4];
@@ -1058,7 +1098,8 @@ RETURN_CODE WCMD_directory(WCHAR *args)
          drive[2] = L'\\';
          drive[3] = L'\0';
          trailerReqd = TRUE;
-         if (!WCMD_print_volume_information(drive)) {
+         /* FIXME: the volume header of a path of two backslashes is not printed */
+         if ((drive[0] != L'\\' || drive[1] != L'\\') && !WCMD_print_volume_information(drive)) {
            return_code = ERROR_INVALID_PARAMETER;
            goto exit;
          }

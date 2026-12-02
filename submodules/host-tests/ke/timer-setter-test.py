@@ -31,11 +31,11 @@ static void KiWaitTest(PVOID Object, LONG Increment) { (void)Object; (void)Incre
 static void KiRearmPeriodicTimer(PKTIMER Timer) { (void)Timer; CHECK(!"periodic"); }
 static BOOLEAN KeInsertQueueDpc(PKDPC Dpc, PVOID A, PVOID B) { (void)Dpc; (void)A; (void)B; return TRUE; }
 '''
-for file, name in [('ke_x.h', 'KiRemoveEntryTimer'), ('ktimer.c', 'KiInsertTimerTable'), ('ktimer.c', 'KiSignalTimer'),
-                   ('ktimer.c', 'KiCompleteTimer'), ('ke_x.h', 'KxInsertTimer'), ('ke_x.h', 'KiComputeDueTime'),
-                   ('ke_x.h', 'KxRemoveTreeTimer'), ('ktimer.c', 'KeSetTimerEx'), ('ktimer.c', 'KeCancelTimer'),
-                   ('clockint.c', 'KeSetSystemTime')]:
+for file, name in [('ke_x.h', 'KiUnlinkTimerFromTable'), ('ke_x.h', 'KiRemoveEntryTimer'), ('ktimer.c', 'KiInsertTimerTable'), ('ktimer.c', 'KiSignalTimer'),
+                   ('ktimer.c', 'KiCompleteTimer'), ('ke_x.h', 'KxInsertTimer'), ('ke_x.h', 'KiDueTimeToDeadline'), ('ke_x.h', 'KiComputeDueTime'),
+                   ('ke_x.h', 'KxRemoveTreeTimer'), ('ktimer.c', 'KeSetTimerEx'), ('ktimer.c', 'KeCancelTimer')]:
     fixture += src.definition(file, name)
+fixture += src.system_time_setter()
 fixture += r'''
 static void *SetTimer(void *Timer) {
     LARGE_INTEGER Due;

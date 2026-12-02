@@ -37,32 +37,35 @@ d3d12_signal_event(HANDLE event)
 }
 
 static HRESULT
-d3d12_get_adapter_luid(IUnknown *adapter, LUID *luid)
+d3d12_get_adapter(IUnknown *adapter, IDXGIAdapter **dxgi_adapter, LUID *luid)
 {
     IDXGIFactory1 *factory;
-    IDXGIAdapter *dxgi_adapter;
     DXGI_ADAPTER_DESC desc;
     HRESULT hr;
 
+    *dxgi_adapter = NULL;
     if (adapter)
     {
-        hr = IUnknown_QueryInterface(adapter, &IID_IDXGIAdapter, (void **)&dxgi_adapter);
+        hr = IUnknown_QueryInterface(adapter, &IID_IDXGIAdapter, (void **)dxgi_adapter);
     }
     else
     {
         if (FAILED(hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)))
             return hr;
-        hr = IDXGIFactory1_EnumAdapters(factory, 0, &dxgi_adapter);
+        hr = IDXGIFactory1_EnumAdapters(factory, 0, dxgi_adapter);
         IDXGIFactory1_Release(factory);
     }
     if (FAILED(hr))
         return hr;
 
-    hr = IDXGIAdapter_GetDesc(dxgi_adapter, &desc);
-    IDXGIAdapter_Release(dxgi_adapter);
-    if (SUCCEEDED(hr))
-        *luid = desc.AdapterLuid;
-    return hr;
+    if (FAILED(hr = IDXGIAdapter_GetDesc(*dxgi_adapter, &desc)))
+    {
+        IDXGIAdapter_Release(*dxgi_adapter);
+        *dxgi_adapter = NULL;
+        return hr;
+    }
+    *luid = desc.AdapterLuid;
+    return S_OK;
 }
 
 static HRESULT
@@ -84,10 +87,11 @@ d3d12_create_vkd3d_device(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_feature_l
     struct vkd3d_instance_create_info instance_create_info;
     struct vkd3d_device_create_info device_create_info;
     struct vkd3d_application_info application_info;
+    IDXGIAdapter *dxgi_adapter;
     LUID luid;
     HRESULT hr;
 
-    if (FAILED(hr = d3d12_get_adapter_luid(adapter, &luid)))
+    if (FAILED(hr = d3d12_get_adapter(adapter, &dxgi_adapter, &luid)))
         return hr;
 
     memset(&application_info, 0, sizeof(application_info));
@@ -116,6 +120,7 @@ d3d12_create_vkd3d_device(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_feature_l
     device_create_info.next = &optional_device_extensions_info;
     device_create_info.minimum_feature_level = minimum_feature_level;
     device_create_info.instance_create_info = &instance_create_info;
+    device_create_info.parent = (IUnknown *)dxgi_adapter;
     device_create_info.adapter_luid = luid;
     if (configuration)
     {
@@ -124,7 +129,9 @@ d3d12_create_vkd3d_device(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_feature_l
         device_create_info.next = &device_configuration;
     }
 
-    return vkd3d_create_device(&device_create_info, iid, device);
+    hr = vkd3d_create_device(&device_create_info, iid, device);
+    IDXGIAdapter_Release(dxgi_adapter);
+    return hr;
 }
 
 static HRESULT
@@ -218,6 +225,9 @@ static struct d3d12_dred_settings *impl_from_ID3D12DeviceRemovedExtendedDataSett
 static HRESULT STDMETHODCALLTYPE
 d3d12_dred_settings_QueryInterface(ID3D12DeviceRemovedExtendedDataSettings2 *iface, REFIID iid, void **out)
 {
+    if (!out)
+        return E_POINTER;
+
     if (IsEqualGUID(iid, &IID_ID3D12DeviceRemovedExtendedDataSettings2)
             || IsEqualGUID(iid, &IID_ID3D12DeviceRemovedExtendedDataSettings1)
             || IsEqualGUID(iid, &IID_ID3D12DeviceRemovedExtendedDataSettings)
@@ -347,6 +357,9 @@ static struct d3d12_sdk_configuration *impl_from_ID3D12SDKConfiguration1(ID3D12S
 static HRESULT STDMETHODCALLTYPE
 d3d12_sdk_configuration_QueryInterface(ID3D12SDKConfiguration1 *iface, REFIID iid, void **out)
 {
+    if (!out)
+        return E_POINTER;
+
     if (IsEqualGUID(iid, &IID_ID3D12SDKConfiguration1) || IsEqualGUID(iid, &IID_ID3D12SDKConfiguration)
             || IsEqualGUID(iid, &IID_IUnknown))
     {
@@ -485,6 +498,9 @@ HRESULT WINAPI
 D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *root_signature_desc, D3D_ROOT_SIGNATURE_VERSION version,
                             ID3DBlob **blob, ID3DBlob **error_blob)
 {
+    if (!root_signature_desc)
+        return E_INVALIDARG;
+
     return vkd3d_serialize_root_signature(root_signature_desc, version, blob, error_blob);
 }
 
@@ -529,6 +545,9 @@ static HRESULT STDMETHODCALLTYPE
 d3d12_device_factory_QueryInterface(ID3D12DeviceFactory *iface, REFIID iid, void **out)
 {
     struct d3d12_device_factory *factory = impl_from_ID3D12DeviceFactory(iface);
+
+    if (!out)
+        return E_POINTER;
 
     if (IsEqualGUID(iid, &IID_ID3D12DeviceFactory) || IsEqualGUID(iid, &IID_IUnknown))
     {

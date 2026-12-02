@@ -185,6 +185,14 @@ HRESULT security_get_sd( IWbemClassObject *obj, IWbemContext *context, IWbemClas
 }
 
 
+#ifdef __REACTOS__
+/* The class for the repository namespaces, which keep no __SystemSecurity of their own */
+HRESULT security_get_class( IWbemClassObject **class )
+{
+    return get_object( WBEMPROX_NAMESPACE_CIMV2, L"__SystemSecurity", class );
+}
+#endif
+
 HRESULT security_set_sd( IWbemClassObject *obj, IWbemContext *context, IWbemClassObject *in, IWbemClassObject **out )
 {
     VARIANT retval;

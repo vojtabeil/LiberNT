@@ -570,7 +570,6 @@ static VOID FASTCALL User32SetImeActivenessOfWindow(HWND hWnd, BOOL bActive)
 
 VOID FASTCALL CtfLoadThreadLayout(PIMEUI pimeui)
 {
-    IMM_FN(CtfImmTIMActivate)(pimeui->hKL);
     pimeui->hKL = GetKeyboardLayout(0);
     IMM_FN(ImmLoadIME)(pimeui->hKL);
     pimeui->hwndUI = NULL;
@@ -1102,6 +1101,7 @@ ImeWndProc_common(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, BOOL unicod
 
         case WM_DESTROY:
             User32DestroyImeUIWindow(pimeui);
+            IMM_FN(CtfImmLastEnabledWndDestroy)(FALSE);
             return 0;
 
         case WM_NCDESTROY:

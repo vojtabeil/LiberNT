@@ -49,7 +49,7 @@
 
 
 /* Setup library headers */
-// #include <reactos/rosioctl.h>
+// #include <libernt/rosioctl.h>
 #include <../lib/setuplib.h>
 
 
@@ -85,6 +85,7 @@ typedef struct _SETUPDATA
     BOOL bUnattendTried;
     BOOL bMustReboot;
 
+    HFONT hBodyFont;
     HFONT hTitleFont;
     HFONT hBoldFont;
 
@@ -371,6 +372,10 @@ SetResText(
     _In_ HWND hWnd,
     _In_ UINT uID);
 
+VOID
+SetupApplyDialogFont(
+    _In_ HWND hwndDlg);
+
 INT_PTR
 CALLBACK
 LanguagePageProc(
@@ -460,12 +465,68 @@ BOOL
 IsValidSetupUserName(
     _In_ PCWSTR Name);
 
+BOOL
+GetBuiltinAdministratorName(
+    _Out_writes_(cchName) PWSTR Name,
+    _In_ DWORD cchName);
+
 VOID
 LoadPrintfW(
     _Out_writes_(cchText) PWSTR Text,
     _In_ SIZE_T cchText,
     _In_ UINT uID,
     ...);
+
+/* filesec.c */
+typedef struct _FILESEC_POLICY FILESEC_POLICY, *PFILESEC_POLICY;
+
+typedef struct _FILESEC_ITEM
+{
+    PCWSTR Path;
+    BOOLEAN Directory;
+} FILESEC_ITEM, *PFILESEC_ITEM;
+
+DWORD
+FileSecurityLoadPolicy(
+    _Out_ PFILESEC_POLICY *Policy);
+
+VOID
+FileSecurityFreePolicy(
+    _In_opt_ PFILESEC_POLICY Policy);
+
+PSECURITY_DESCRIPTOR
+FileSecurityFindDescriptor(
+    _In_ PFILESEC_POLICY Policy,
+    _In_ PCWSTR Path,
+    _In_ BOOLEAN Directory);
+
+NTSTATUS
+FileSecurityApply(
+    _In_ PFILESEC_POLICY Policy,
+    _In_ PCWSTR VolumeRoot,
+    _In_ PCWSTR InstallationDirectory,
+    _In_ BOOLEAN WholeVolume);
+
+NTSTATUS
+InstallApplyFileSecurity(
+    _In_ PCWSTR VolumeRoot,
+    _In_ PCWSTR InstallationDirectory,
+    _In_ BOOLEAN WholeVolume);
+
+NTSTATUS
+FileSecurityApplyItems(
+    _In_ PFILESEC_POLICY Policy,
+    _In_ PCWSTR VolumeRoot,
+    _In_ PCWSTR InstallationDirectory,
+    _In_ ULONG Count,
+    _In_reads_(Count) const FILESEC_ITEM *Items);
+
+NTSTATUS
+InstallApplyFileSecurityToItems(
+    _In_ PCWSTR VolumeRoot,
+    _In_ PCWSTR InstallationDirectory,
+    _In_ ULONG Count,
+    _In_reads_(Count) const FILESEC_ITEM *Items);
 
 INT
 SetupMessage(

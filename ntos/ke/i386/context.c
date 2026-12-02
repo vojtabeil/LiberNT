@@ -1,37 +1,29 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         BSD - See COPYING.ARM in the top level directory
- * FILE:            ntoskrnl/ke/i386/context.c
- * PURPOSE:         Context Switching Related Code
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later),
+ *              with portions under the BSD license in COPYING.ARM
+ * PURPOSE:     i386 extended state save and restore around context switches
+ * COPYRIGHT:   Copyright ReactOS Portable Systems Group
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *******************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
 
-/* GLOBALS ********************************************************************/
-
-/* FUNCTIONS ******************************************************************/
-
 VOID
 NTAPI
-KiSwapProcess(IN PKPROCESS NewProcess,
-              IN PKPROCESS OldProcess)
+KiSwapProcess(
+    _In_ PKPROCESS NewProcess,
+    _In_ PKPROCESS OldProcess)
 {
     PKIPCR Pcr = (PKIPCR)KeGetPcr();
-#ifdef CONFIG_SMP
     LONG SetMember;
 
-    /* Update active processor mask */
     SetMember = (LONG)Pcr->SetMember;
-    InterlockedXor((PLONG)&NewProcess->ActiveProcessors, SetMember);
-    InterlockedXor((PLONG)&OldProcess->ActiveProcessors, SetMember);
-#endif
+    InterlockedXor((PLONG)KiProcessActiveProcessors(NewProcess), SetMember);
+    InterlockedXor((PLONG)KiProcessActiveProcessors(OldProcess), SetMember);
 
-    /* Check for new LDT */
     if (NewProcess->LdtDescriptor.LimitLow != OldProcess->LdtDescriptor.LimitLow)
     {
         if (NewProcess->LdtDescriptor.LimitLow)
@@ -47,12 +39,9 @@ KiSwapProcess(IN PKPROCESS NewProcess,
         }
     }
 
-    /* Update CR3 */
     __writecr3(KPROCESS_DTB0(NewProcess));
 
-    /* Clear GS */
     Ke386SetGs(0);
 
-    /* Update IOPM offset */
     Pcr->TSS->IoMapBase = NewProcess->IopmOffset;
 }

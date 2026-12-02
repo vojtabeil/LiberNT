@@ -57,6 +57,7 @@ extern PATTACHINFO gpai;
 
 /* General */
 CODE_SEG("INIT") NTSTATUS NTAPI InitInputImpl(PDRIVER_OBJECT DriverObject);
+VOID NTAPI FreeInputImpl(VOID);
 VOID NTAPI RawInputThreadMain(VOID);
 BOOL FASTCALL IntBlockInput(PTHREADINFO W32Thread, BOOL BlockIt);
 NTSTATUS FASTCALL UserAttachThreadInput(PTHREADINFO,PTHREADINFO,BOOL);
@@ -77,6 +78,8 @@ VOID NTAPI UserProcessKeyboardInput(PKEYBOARD_INPUT_DATA pKeyInput);
 BOOL NTAPI UserSendKeyboardInput(KEYBDINPUT *pKbdInput, BOOL bInjected);
 PKL NTAPI UserHklToKbl(HKL hKl);
 BOOL NTAPI UserSetDefaultInputLang(HKL hKl);
+VOID FASTCALL co_IntSyncForegroundKeyboardLayout(_Inout_ PTHREADINFO pti);
+VOID FASTCALL IntSetForegroundKeyboardLayout(_In_ HKL hKL);
 extern DWORD gdwLanguageToggleKey;
 extern DWORD gdwLayoutToggleKey;
 extern BOOL gbEnableHexNumpad;
@@ -170,6 +173,7 @@ typedef struct _TOUCH_CONTACT
     ULONG Y;
     BOOLEAN InContact;
     BOOLEAN Confidence;
+    BOOLEAN Screen;
 } TOUCH_CONTACT, *PTOUCH_CONTACT;
 struct _POINTER_TOUCH_SOURCE;
 NTSTATUS NTAPI InitTouchInputImpl(PDRIVER_OBJECT DriverObject);
@@ -185,6 +189,9 @@ VOID FASTCALL co_PointerRouteMessage(PTHREADINFO pti, MSG *Msg, LONG_PTR ExtraIn
 VOID FASTCALL PointerDefWindowProc(PWND Wnd, UINT Msg, WPARAM wParam);
 BOOL FASTCALL PointerGetTouchInfoList(UINT32 PointerId, ULONG PointerType, SIZE_T EntrySize, PULONG EntriesCount,
                                       PULONG PointerCount, PVOID PointerInfo);
+BOOL FASTCALL PointerInitializeTouchInjection(PPROCESSINFO ppi, UINT32 MaxCount, DWORD Mode);
+BOOL FASTCALL PointerInjectTouchInput(PPROCESSINFO ppi, UINT32 Count, const POINTER_TOUCH_INFO *Contacts);
+VOID FASTCALL PointerCleanupProcess(PPROCESSINFO ppi);
 BOOL NTAPI UserSendTouchMouseInput(MOUSEINPUT *pmi);
 
 /* IMM */

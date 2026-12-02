@@ -1661,8 +1661,23 @@ void WINAPI NdrServerCall( PRPC_MESSAGE msg )
  */
 void WINAPI NdrServerCallAll( PRPC_MESSAGE msg )
 {
-    FIXME("%p stub\n", msg);
+    /* A /protocol all server carries the NDR20 procedure strings next to the NDR64 ones,
+       and the DCE NDR transfer syntax is the only one LiberNT negotiates */
+    TRACE("%p\n", msg);
+    NdrServerCall2( msg );
 }
+
+#ifdef _WIN64
+/***********************************************************************
+ *            Ndr64AsyncServerCallAll [RPCRT4.@]
+ */
+void WINAPI Ndr64AsyncServerCallAll( PRPC_MESSAGE msg )
+{
+    /* as NdrServerCallAll, for asynchronous procedures */
+    TRACE("%p\n", msg);
+    NdrAsyncServerCall( msg );
+}
+#endif
 
 /* Helper for ndr_async_client_call, to factor out the part that may or may not be
  * guarded by a try/except block. */
@@ -1684,7 +1699,7 @@ static void do_ndr_async_client_call( const MIDL_STUB_DESC *pStubDesc, PFORMAT_S
     RPC_STATUS status;
 
     /* Later NDR language versions probably won't be backwards compatible */
-    if (pStubDesc->Version > 0x60001)
+    if (pStubDesc->Version > 0x60002)
     {
         FIXME("Incompatible stub description version: 0x%lx\n", pStubDesc->Version);
         RpcRaiseException(RPC_X_WRONG_STUB_VERSION);
@@ -1928,7 +1943,7 @@ RPC_STATUS NdrpCompleteAsyncClientCall(RPC_ASYNC_STATE *pAsync, void *Reply)
 #endif
     else
     {
-        status = I_RpcReceive(pStubMsg->RpcMsg);
+        status = I_RpcReceive(pStubMsg->RpcMsg, 0);
         if (status != RPC_S_OK)
             goto cleanup;
         pStubMsg->BufferLength = pStubMsg->RpcMsg->BufferLength;

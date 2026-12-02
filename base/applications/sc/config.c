@@ -260,6 +260,21 @@ BOOL SetConfig(LPCTSTR *ServiceArgs, INT ArgCount)
         goto done;
     }
 
+    if (ServiceInfo.dwStartType != SERVICE_NO_CHANGE)
+    {
+        SERVICE_DELAYED_AUTO_START_INFO DelayedInfo;
+
+        /* An explicit start type ends a delayed auto-start, start= delayed-auto sets it */
+        DelayedInfo.fDelayedAutostart = ServiceInfo.bDelayedAutoStart;
+        if (!ChangeServiceConfig2(hService, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &DelayedInfo) &&
+            ServiceInfo.bDelayedAutoStart)
+        {
+            _tprintf(_T("[SC] ChangeServiceConfig2 FAILED %lu:\n\n"), GetLastError());
+            bResult = FALSE;
+            goto done;
+        }
+    }
+
     _tprintf(_T("[SC] ChangeServiceConfig SUCCESS\n\n"));
 
 done:

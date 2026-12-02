@@ -271,67 +271,39 @@ GetComputerNameExW(COMPUTER_NAME_FORMAT NameType,
                                                nSize);
 
         case ComputerNameDnsFullyQualified:
-            ResultString.Length = 0;
-            ResultString.MaximumLength = (USHORT)*nSize * sizeof(WCHAR);
-            ResultString.Buffer = lpBuffer;
+        {
+            /*
+             * Host name, plus "." and the primary DNS suffix when there is one.
+             * A workgroup computer has no suffix, so Windows returns the plain
+             * host name (no trailing dot). Sizes are in characters; on
+             * ERROR_MORE_DATA *nSize receives the size including the NUL.
+             */
+            WCHAR Host[256], Domain[256];
+            DWORD HostLen = ARRAYSIZE(Host), DomainLen = ARRAYSIZE(Domain), Needed;
 
-            RtlZeroMemory(QueryTable, sizeof(QueryTable));
-            RtlInitUnicodeString(&DomainPart, NULL);
+            if (!GetComputerNameExW(ComputerNameDnsHostname, Host, &HostLen))
+                return FALSE;
+            if (!GetComputerNameExW(ComputerNameDnsDomain, Domain, &DomainLen))
+                DomainLen = 0;
 
-            QueryTable[0].Name = L"HostName";
-            QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
-            QueryTable[0].EntryContext = &DomainPart;
-
-            Status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
-                                            L"\\Registry\\Machine\\System"
-                                            L"\\CurrentControlSet\\Services\\Tcpip"
-                                            L"\\Parameters",
-                                            QueryTable,
-                                            NULL,
-                                            NULL);
-
-            if (NT_SUCCESS(Status))
+            Needed = HostLen + (DomainLen ? DomainLen + 1 : 0);
+            if (lpBuffer == NULL || *nSize <= Needed)
             {
-                Status = RtlAppendUnicodeStringToString(&ResultString, &DomainPart);
-                HostSize = DomainPart.Length;
-
-                if (!NT_SUCCESS(Status))
-                {
-                    ret = FALSE;
-                }
-
-                RtlAppendUnicodeToString(&ResultString, L".");
-                RtlFreeUnicodeString(&DomainPart);
-
-                RtlInitUnicodeString(&DomainPart, NULL);
-                QueryTable[0].Name = L"Domain";
-                QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
-                QueryTable[0].EntryContext = &DomainPart;
-
-                Status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
-                                                L"\\Registry\\Machine\\System"
-                                                L"\\CurrentControlSet\\Services\\Tcpip"
-                                                L"\\Parameters",
-                                                QueryTable,
-                                                NULL,
-                                                NULL);
-
-                if (NT_SUCCESS(Status))
-                {
-                    Status = RtlAppendUnicodeStringToString(&ResultString, &DomainPart);
-                    if ((!NT_SUCCESS(Status)) || (!ret))
-                    {
-                        *nSize = HostSize + DomainPart.Length;
-                        SetLastError(ERROR_MORE_DATA);
-                        RtlFreeUnicodeString(&DomainPart);
-                        return FALSE;
-                    }
-                    RtlFreeUnicodeString(&DomainPart);
-                    *nSize = ResultString.Length / sizeof(WCHAR) - 1;
-                    return TRUE;
-                }
+                *nSize = Needed + 1;
+                SetLastError(ERROR_MORE_DATA);
+                return FALSE;
             }
-            return FALSE;
+
+            RtlCopyMemory(lpBuffer, Host, HostLen * sizeof(WCHAR));
+            if (DomainLen)
+            {
+                lpBuffer[HostLen] = L'.';
+                RtlCopyMemory(&lpBuffer[HostLen + 1], Domain, DomainLen * sizeof(WCHAR));
+            }
+            lpBuffer[Needed] = UNICODE_NULL;
+            *nSize = Needed;
+            return TRUE;
+        }
 
         case ComputerNameDnsHostname:
             return GetComputerNameFromRegistry(L"\\Registry\\Machine\\System\\CurrentControlSet"

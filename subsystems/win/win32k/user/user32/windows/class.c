@@ -716,18 +716,18 @@ IntGetClassLongA(PWND Wnd, PCLS Class, int nIndex, UINT Size)
                 Ret = (ULONG_PTR)Class->cbclsExtra;
                 break;
 
-            case GCL_HBRBACKGROUND:
+            case GCLP_HBRBACKGROUND:
                 Ret = (ULONG_PTR)Class->hbrBackground;
                 if (Ret != 0 && Ret < 0x4000)
                     Ret = (ULONG_PTR)GetSysColorBrush((ULONG)Ret - 1);
                 break;
 
-            case GCL_HMODULE:
+            case GCLP_HMODULE:
                 //ERR("Cls 0x%x GCL_HMODULE 0x%x\n", Wnd->pcls, Class->hModule);
                 Ret = (ULONG_PTR)Class->hModule;
                 break;
 
-            case GCL_MENUNAME:
+            case GCLP_MENUNAME:
                 Ret = (ULONG_PTR)Class->lpszClientAnsiMenuName;
                 if (Ret && Class->MenuNameIsString)
                     Ret = (ULONG_PTR)SharedPtrToUser((PVOID)Ret);
@@ -801,7 +801,7 @@ IntGetClassLongW(PWND Wnd, PCLS Class, int nIndex, UINT Size)
                     Ret = (ULONG_PTR)GetSysColorBrush((ULONG)Ret - 1);
                 break;
 
-            case GCL_HMODULE:
+            case GCLP_HMODULE:
                 Ret = (ULONG_PTR)Class->hModule;
                 break;
 
@@ -1146,7 +1146,7 @@ GetClassWord(
     WS_EX_LEFTSCROLLBAR | WS_EX_RTLREADING | WS_EX_RIGHT | WS_EX_CONTEXTHELP | \
     WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_TOOLWINDOW | WS_EX_MDICHILD | \
     WS_EX_TRANSPARENT | WS_EX_ACCEPTFILES | WS_EX_TOPMOST | WS_EX_NOPARENTNOTIFY | \
-    WS_EX_DRAGDETECT | WS_EX_DLGMODALFRAME \
+    WS_EX_DRAGDETECT | WS_EX_DLGMODALFRAME | WS_EX_NOREDIRECTIONBITMAP \
 )
 
 LONG_PTR IntGetWindowLong( HWND hwnd, INT offset, UINT size, BOOL unicode )
@@ -1183,7 +1183,9 @@ LONG_PTR IntGetWindowLong( HWND hwnd, INT offset, UINT size, BOOL unicode )
 
     if (offset >= 0 && wndPtr->fnid != FNID_DESKTOP)
     {
-        if (offset > (int)(wndPtr->cbwndExtra - size))
+        if ((ULONG)offset < FNID_PRIVATE_EXTRA_SIZE(wndPtr->fnid) ||
+            (ULONG)offset > wndPtr->cbwndExtra ||
+            (wndPtr->cbwndExtra - (ULONG)offset) < size)
         {
             WARN("Invalid offset %d\n", offset );
             SetLastError( ERROR_INVALID_INDEX );
@@ -1588,7 +1590,7 @@ SetClassLongA(HWND hWnd,
 
     /* FIXME - portability!!!! */
 
-    if (nIndex == GCL_MENUNAME && lpStr != NULL)
+    if (nIndex == GCLP_MENUNAME && lpStr != NULL)
     {
         if (!IS_INTRESOURCE(lpStr))
         {
@@ -1657,7 +1659,7 @@ SetClassLongW(HWND hWnd,
 
     /* FIXME - portability!!!! */
 
-    if (nIndex == GCL_MENUNAME && lpStr != NULL)
+    if (nIndex == GCLP_MENUNAME && lpStr != NULL)
     {
         if (!IS_INTRESOURCE(lpStr))
             RtlInitUnicodeString(&Value, lpStr);

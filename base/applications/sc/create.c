@@ -98,6 +98,18 @@ BOOL Create(LPCTSTR *ServiceArgs, INT ArgCount)
         goto done;
     }
 
+    if (ServiceInfo.bDelayedAutoStart)
+    {
+        SERVICE_DELAYED_AUTO_START_INFO DelayedInfo = { TRUE };
+
+        if (!ChangeServiceConfig2(hService, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &DelayedInfo))
+        {
+            _tprintf(_T("[SC] ChangeServiceConfig2 FAILED %lu:\n\n"), GetLastError());
+            bRet = FALSE;
+            goto done;
+        }
+    }
+
     _tprintf(_T("[SC] CreateService SUCCESS\n\n"));
 
 done:

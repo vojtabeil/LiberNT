@@ -4,8 +4,8 @@
 #include <initguid.h>
 #include <devpkey.h>
 #include <poclass.h>
-#include <reactos/drivers/reshubio.h>
-#include <reactos/drivers/inteli2c.h>
+#include <libernt/drivers/reshubio.h>
+#include <libernt/drivers/inteli2c.h>
 #include <wdmguid.h>
 
 #define NDEBUG
@@ -1308,7 +1308,8 @@ BuspCreateRequirementsListFromAcpiResources(
                 {
                     ULONG Interrupt = irq->Interrupts[i];
 
-                    RequirementDescriptor->Option = (i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE;
+                    /* A current descriptor consumes every interrupt it lists; a possible one offers a choice */
+                    RequirementDescriptor->Option = (CurrentRes || i == 0) ? IO_RESOURCE_PREFERRED : IO_RESOURCE_ALTERNATIVE;
                     RequirementDescriptor->Type = CmResourceTypeInterrupt;
                     RequirementDescriptor->ShareDisposition =
                         (BuspShouldForceSharedInterrupt(DeviceData, Interrupt) ||
@@ -1414,6 +1415,8 @@ BuspCreateRequirementsListFromAcpiResources(
                 RequirementDescriptor->u.Port.Length = io->AddressLength;
                 RequirementDescriptor->u.Port.MinimumAddress.QuadPart = io->Minimum;
                 RequirementDescriptor->u.Port.MaximumAddress.QuadPart = io->Maximum + io->AddressLength - 1;
+                if (IsPciRoot)
+                    RequirementDescriptor->Flags |= CM_RESOURCE_PORT_WINDOW_DECODE;
                 RequirementDescriptor++;
                 break;
             }
@@ -1430,6 +1433,8 @@ BuspCreateRequirementsListFromAcpiResources(
                 RequirementDescriptor->u.Port.Length = io->AddressLength;
                 RequirementDescriptor->u.Port.MinimumAddress.QuadPart = io->Address;
                 RequirementDescriptor->u.Port.MaximumAddress.QuadPart = io->Address + io->AddressLength - 1;
+                if (IsPciRoot)
+                    RequirementDescriptor->Flags |= CM_RESOURCE_PORT_WINDOW_DECODE;
                 RequirementDescriptor++;
                 break;
             }
@@ -3483,6 +3488,29 @@ Bus_PDO_PnP (
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return status;
 }
+/* Windows 11 starts these raw: acpi.sys itself drives containers, the RTC, the EC, fans, buttons, the lid and thermal zones */
+static
+BOOLEAN
+AcpiIsRawDeviceId(
+    _In_ PCSTR HardwareId)
+{
+    static const PCSTR RawIds[] =
+    {
+        "PNP0A05", "PNP0A06", "PNP0B00", "ACPI0010", "PNP0C09",
+        ACPI_FAN_HID, "PNP0C0C", ACPI_BUTTON_HID_LID, "PNP0C0E", ACPI_THERMAL_HID,
+        ACPI_BUTTON_HID_POWERF, ACPI_BUTTON_HID_SLEEPF,
+    };
+    ULONG Index;
+
+    ASSERT(HardwareId != NULL);
+    for (Index = 0; Index < RTL_NUMBER_OF(RawIds); Index++)
+    {
+        if (!_stricmp(HardwareId, RawIds[Index]))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 
 NTSTATUS
 Bus_PDO_QueryDeviceCaps(
@@ -3554,7 +3582,8 @@ Bus_PDO_QueryDeviceCaps(
     {
        AcpiWakeQueryCapabilities(device, deviceCapabilities);
        deviceCapabilities->LockSupported = device->flags.lockable;
-       deviceCapabilities->EjectSupported = device->flags.ejectable;
+       /* Windows 11 offers no processor for ejection, even one with _EJ0 */
+       deviceCapabilities->EjectSupported = device->flags.ejectable && !BuspIsProcessorDevice(device);
        deviceCapabilities->HardwareDisabled = !device->status.enabled && !device->status.functional;
        deviceCapabilities->Removable = device->flags.removable;
        deviceCapabilities->SurpriseRemovalOK = device->flags.surprise_removal_ok;
@@ -3567,18 +3596,10 @@ Bus_PDO_QueryDeviceCaps(
         deviceCapabilities->DockDevice = TRUE;
     DPRINT("DockDevice: %u\n", deviceCapabilities->DockDevice);
 
-    if (!device ||
-        (device->flags.hardware_id &&
-         (strstr(device->pnp.hardware_id, ACPI_BUTTON_HID_LID) ||
-          strstr(device->pnp.hardware_id, ACPI_THERMAL_HID) ||
-          strstr(device->pnp.hardware_id, ACPI_FAN_HID) ||
-          strstr(device->pnp.hardware_id, ACPI_PROCESSOR_HID))))
-    {
-        /* Allow ACPI to control lid, thermal zone, fan, processor, or fixed feature button */
+    if (!device || (device->flags.hardware_id && AcpiIsRawDeviceId(device->pnp.hardware_id)))
         deviceCapabilities->RawDeviceOK = TRUE;
-    }
 
-    deviceCapabilities->SilentInstall = FALSE;
+    deviceCapabilities->SilentInstall = TRUE;
     deviceCapabilities->UINumber = (ULONG)-1;
 
     return STATUS_SUCCESS;
@@ -3652,6 +3673,26 @@ Bus_PDO_QueryDeviceId(
 
     stack = IoGetCurrentIrpStackLocation(Irp);
 
+    if (stack->Parameters.QueryId.IdType == BusQueryDeviceID ||
+        stack->Parameters.QueryId.IdType == BusQueryHardwareIDs)
+    {
+        if (DeviceData->AcpiHandle)
+            acpi_bus_get_device(DeviceData->AcpiHandle, &Device);
+
+        if (Device != NULL && BuspIsProcessorDevice(Device))
+        {
+            status = AcpiProcessorQueryId(stack->Parameters.QueryId.IdType, &buffer);
+            if (status != STATUS_NOT_FOUND)
+            {
+                if (NT_SUCCESS(status))
+                    Irp->IoStatus.Information = (ULONG_PTR)buffer;
+                return status;
+            }
+            status = STATUS_SUCCESS;
+        }
+        Device = NULL;
+    }
+
     switch (stack->Parameters.QueryId.IdType) {
 
     case BusQueryDeviceID:
@@ -3660,12 +3701,7 @@ Bus_PDO_QueryDeviceId(
         if (DeviceData->AcpiHandle)
             acpi_bus_get_device(DeviceData->AcpiHandle, &Device);
 
-        if (Device && BuspIsProcessorDevice(Device) && ProcessorIdString != NULL)
-        {
-            length = (ULONG)wcslen(ProcessorIdString);
-            wcscpy(temp, ProcessorIdString);
-        }
-        else if (Device && Device->pnp.hardware_id)
+        if (Device && Device->pnp.hardware_id)
         {
             length = (ULONG)swprintf(temp,
                                      RTL_NUMBER_OF(temp),
@@ -3740,31 +3776,23 @@ Bus_PDO_QueryDeviceId(
             DPRINT("Device name: %s\n", Device->pnp.device_name);
             DPRINT("Hardware ID: %s\n", Device->pnp.hardware_id);
 
-            if (BuspIsProcessorDevice(Device) && ProcessorHardwareIds.Buffer != NULL)
-            {
-                length = ProcessorHardwareIds.Length / sizeof(WCHAR);
-                src = ProcessorHardwareIds.Buffer;
-            }
-            else
-            {
-                length += BuspFormatVendorDeviceId(&temp[length],
-                                                   RTL_NUMBER_OF(temp) - length,
-                                                   Device->pnp.hardware_id);
-                length += (ULONG)swprintf(&temp[length],
-                                          RTL_NUMBER_OF(temp) - length,
-                                          L"ACPI\\%hs",
-                                          Device->pnp.hardware_id);
-                temp[length++] = UNICODE_NULL;
+            length += BuspFormatVendorDeviceId(&temp[length],
+                                               RTL_NUMBER_OF(temp) - length,
+                                               Device->pnp.hardware_id);
+            length += (ULONG)swprintf(&temp[length],
+                                      RTL_NUMBER_OF(temp) - length,
+                                      L"ACPI\\%hs",
+                                      Device->pnp.hardware_id);
+            temp[length++] = UNICODE_NULL;
 
-                length += (ULONG)swprintf(&temp[length],
-                                          RTL_NUMBER_OF(temp) - length,
-                                          L"*%hs",
-                                          Device->pnp.hardware_id);
-                temp[length++] = UNICODE_NULL;
-                temp[length++] = UNICODE_NULL;
-                src = temp;
-                NT_ASSERT(length * sizeof(WCHAR) <= sizeof(temp));
-            }
+            length += (ULONG)swprintf(&temp[length],
+                                      RTL_NUMBER_OF(temp) - length,
+                                      L"*%hs",
+                                      Device->pnp.hardware_id);
+            temp[length++] = UNICODE_NULL;
+            temp[length++] = UNICODE_NULL;
+            src = temp;
+            NT_ASSERT(length * sizeof(WCHAR) <= sizeof(temp));
 
             buffer = ExAllocatePoolWithTag(PagedPool, length * sizeof(WCHAR), 'IpcA');
             if (!buffer) { status = STATUS_INSUFFICIENT_RESOURCES; break; }

@@ -3,7 +3,7 @@ PROJECT(DEVMGR)
 spec2def(devmgr.dll devmgr.spec ADD_IMPORTLIB)
 
 include_directories(
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/dll
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/dll
     includes)
 
 list(APPEND SOURCE
@@ -11,6 +11,7 @@ list(APPEND SOURCE
     api.cpp
     properties/advprop.cpp
     properties/devprblm.cpp
+    properties/devstatus.cpp
     properties/hwpage.cpp
     properties/hwresource.cpp
     properties/misc.cpp

@@ -974,6 +974,12 @@ typedef LONG_PTR
                             /* Seen during WM_CREATE on error exit too. */
 #define FNID_FREED   0x8000 /* Window being Freed... */
 
+#define FNID_PRIVATE_EXTRA_SIZE(fnid) \
+    ((((fnid) & ~(FNID_DDEML | FNID_DESTROY | FNID_FREED)) == FNID_MENU) ? \
+        (ULONG)(sizeof(MENUWND) - sizeof(WND)) : \
+     (((fnid) & ~(FNID_DDEML | FNID_DESTROY | FNID_FREED)) == FNID_SCROLLBAR) ? \
+        (ULONG)(sizeof(SBWND) - sizeof(WND)) : 0UL)
+
 #define ICLASS_TO_MASK(iCls) (1 << ((iCls)))
 
 #define GETPFNCLIENTA(fnid) \
@@ -1007,14 +1013,9 @@ typedef LONG_PTR
 #define ICLS_SWITCH       20
 #define ICLS_ICONTITLE    21
 #define ICLS_TOOLTIPS     22
-#if (_WIN32_WINNT <= 0x0501)
-#define ICLS_UNKNOWN      22
-#define ICLS_NOTUSED      23
-#else
 #define ICLS_SYSSHADOW    23
 #define ICLS_HWNDMESSAGE  24
 #define ICLS_NOTUSED      25
-#endif
 #define ICLS_END          31
 
 #define COLOR_LAST COLOR_MENUBAR
@@ -1214,7 +1215,7 @@ typedef struct _SHAREDINFO
     WNDMSG DefWindowSpecMsgs;
 } SHAREDINFO, *PSHAREDINFO;
 
-/* See also the USERSRV_API_CONNECTINFO #define in include/reactos/subsys/win/winmsg.h */
+/* See also the USERSRV_API_CONNECTINFO #define in include/libernt/subsys/win/winmsg.h */
 typedef struct _USERCONNECT
 {
     ULONG ulVersion;
@@ -2102,7 +2103,7 @@ BOOL
 NTAPI
 NtUserDestroyInputContext(_In_ HIMC hIMC);
 
-BOOLEAN
+BOOL
 NTAPI
 NtUserDestroyWindow(
     HWND Wnd);
@@ -2637,7 +2638,7 @@ NTAPI
 NtUserGetThreadState(
     DWORD Routine);
 
-BOOLEAN
+BOOL
 NTAPI
 NtUserGetTitleBarInfo(
     HWND hwnd,
@@ -2661,6 +2662,18 @@ HDC
 NTAPI
 NtUserGetWindowDC(
     HWND hWnd);
+
+BOOL
+NTAPI
+NtUserGetWindowDisplayAffinity(
+    _In_ HWND hWnd,
+    _Out_ PDWORD pdwAffinity);
+
+BOOL
+NTAPI
+NtUserSetWindowDisplayAffinity(
+    _In_ HWND hWnd,
+    _In_ DWORD dwAffinity);
 
 BOOL
 NTAPI
@@ -2836,6 +2849,15 @@ NTAPI
 NtUserDisplayConfigGetDeviceInfo(
     _Inout_ PVOID pPacket);
 
+LONG
+APIENTRY
+NtUserSetDisplayConfig(
+    _In_ UINT32 numPathArrayElements,
+    _In_reads_opt_(numPathArrayElements) DISPLAYCONFIG_PATH_INFO *pathArray,
+    _In_ UINT32 numModeInfoArrayElements,
+    _In_reads_opt_(numModeInfoArrayElements) DISPLAYCONFIG_MODE_INFO *modeInfoArray,
+    _In_ UINT32 flags);
+
 BOOL
 NTAPI
 NtUserEnableMouseInPointer(
@@ -2890,6 +2912,18 @@ NtUserGetProp(
 BOOL
 NTAPI
 NtUserIsMouseInPointerEnabled(VOID);
+
+BOOL
+NTAPI
+NtUserInitializeTouchInjection(
+    _In_ UINT32 MaxCount,
+    _In_ DWORD Mode);
+
+BOOL
+NTAPI
+NtUserInjectTouchInput(
+    _In_ UINT32 Count,
+    _In_reads_(Count) const POINTER_TOUCH_INFO *Contacts);
 
 ULONG
 NTAPI

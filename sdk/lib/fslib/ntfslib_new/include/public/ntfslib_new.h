@@ -84,6 +84,7 @@ enum FileRecordNumbers
 #define FILE_PERM_NOT_INDXED 0x2000
 #define FILE_PERM_ENCRYPTED  0x4000
 #define FILE_PERM_RECALL_ON_OPEN 0x00040000
+#define FILE_PERM_EA             0x00040000
 
 typedef struct
 {
@@ -141,6 +142,7 @@ typedef NtfsVolume* PNtfsVolume;
 #define NTFS_IO_REPARSE_TAG_SYMLINK ((UINT32)0xA000000C)
 #define NTFS_IO_REPARSE_TAG_WOF ((UINT32)0x80000017)
 #define NTFS_SYMLINK_FLAG_RELATIVE ((UINT32)0x00000001)
+#define NTFS_WOF_PROVIDER_WIM ((UINT32)1)
 #define NTFS_WOF_PROVIDER_FILE ((UINT32)2)
 #define NTFS_WOF_HIDDEN_ATTRIBUTES ((ULONG)(FILE_PERM_SPARSE | FILE_PERM_REPARSE_PT | FILE_PERM_RECALL_ON_OPEN))
 #define NTFS_WOF_COMPRESSION_XPRESS4K ((UINT32)0)
@@ -327,6 +329,11 @@ NtfsDirectoryReadNext(
     _In_ BOOLEAN RestartScan,
     _Out_ PNtfsDirectoryEntry Entry);
 
+typedef NTSTATUS (*PNtfsDirectoryNameCallback)(void* Context, ULONGLONG Reference, const FileNameEx* Name);
+
+NTSTATUS
+NtfsDirectoryVisitNames(PNtfsVolume Volume, PNtfsFileRecord File, PNtfsDirectoryNameCallback Callback, void* Context);
+
 /* FileRecord functions */
 PNtfsFileRecord
 NtfsFileRecordCreate(
@@ -415,6 +422,22 @@ NtfsFileRecordSetAutomaticTimestampMask(
 
 UINT32
 NtfsFileRecordGetAutomaticTimestampMask(
+    _In_ NtfsFileRecord *FileRecord);
+
+/* Entry changes through this directory record leave its write and change times to the caller. */
+NTSTATUS
+NtfsFileRecordDeferDirectoryTimes(
+    _In_ NtfsFileRecord *FileRecord,
+    _In_ BOOLEAN Defer);
+
+/* Deferred size, EA and time copies reach the names at a flush; ending deferral flushes. */
+NTSTATUS
+NtfsFileRecordDeferFileNameUpdates(
+    _In_ NtfsFileRecord *FileRecord,
+    _In_ BOOLEAN Defer);
+
+NTSTATUS
+NtfsFileRecordFlushFileNameUpdates(
     _In_ NtfsFileRecord *FileRecord);
 
 NTSTATUS
@@ -545,6 +568,17 @@ NtfsFileRecordReadSecurityDescriptor(
     _In_opt_ PUCHAR Buffer,
     _Inout_ PULONG BufferLength);
 
+/* Same as NtfsFileRecordReadSecurityDescriptor without disk access: STATUS_RETRY when the descriptor is not cached. */
+NTSTATUS
+NtfsFileRecordReadCachedSecurityDescriptor(
+    _In_ NtfsFileRecord *FileRecord,
+    _In_opt_ PUCHAR Buffer,
+    _Inout_ PULONG BufferLength);
+
+BOOLEAN
+NtfsFileRecordHasAttributeList(
+    _In_ NtfsFileRecord *FileRecord);
+
 /*
  * Replaces the file's security with a validated self-relative descriptor
  * stored in the legacy per-file $SECURITY_DESCRIPTOR attribute and
@@ -622,9 +656,42 @@ NtfsFileRecordSetFileDataSize(
     _In_opt_ PWSTR StreamName,
     _In_ ULONGLONG NewSize);
 
+NTSTATUS
+NtfsFileRecordSetWriteSize(_In_ PNtfsFileRecord File, _In_ AttributeType Type,
+                           _In_opt_ PWSTR Name, _In_ ULONGLONG EndOffset, _In_ ULONGLONG AllocationFloor);
+
 ULONGLONG
 NtfsFileRecordGetAllocationSignature(
     _In_ NtfsFileRecord *FileRecord);
+
+struct DataRun;
+
+struct DataRun *
+NtfsFileRecordSnapshotRuns(_In_ NtfsFileRecord *FileRecord, _In_ PAttribute Attribute);
+
+typedef NTSTATUS NTFS_WRITE_VOLUME_ROUTINE(_In_opt_ void *Context, _In_ ULONG BytesPerSector,
+                                           _In_ ULONGLONG Offset, _In_ ULONG Length, _Inout_ PUCHAR Buffer);
+
+typedef NTSTATUS NTFS_TRANSFER_RESIDENT_WRITE(_In_ void *Context, _In_ struct DataRun *Runs,
+                                              _In_opt_ PUCHAR Prefix, _In_ ULONG PrefixLength);
+
+NTSTATUS
+NtfsFileRecordWriteResident(_In_ NtfsFileRecord *File, _In_ PUCHAR Buffer, _In_ ULONG Length, _In_ ULONGLONG Offset,
+                            _In_ NTFS_TRANSFER_RESIDENT_WRITE *Transfer, _In_ void *Context, _Out_ PBOOLEAN Handled);
+
+NTSTATUS
+NtfsWriteReservedRuns(_In_ NtfsVolume *Volume, _In_ struct DataRun *Runs,
+                      _In_opt_ PUCHAR Prefix, _In_ ULONG PrefixLength, _In_ ULONGLONG Offset,
+                      _In_reads_bytes_(Length) PUCHAR Buffer, _In_ ULONG Length, _In_ NTFS_WRITE_VOLUME_ROUTINE *Write);
+
+NTSTATUS
+NtfsWriteAndFreeRunSnapshot(_In_ NtfsVolume *Volume, _In_ struct DataRun *Runs, _In_ ULONGLONG Valid,
+                            _In_ ULONGLONG Offset, _In_reads_bytes_(Length) PUCHAR Data, _In_ ULONG Length,
+                            _In_opt_ NTFS_WRITE_VOLUME_ROUTINE *Write);
+
+NTSTATUS
+NtfsGetAttributeRecordRange(_In_ PNtfsFileRecord File, _In_ PAttribute Attribute,
+                            _Out_ PULONGLONG Offset, _Out_ PULONG Length);
 
 NTSTATUS
 NtfsFileRecordGetDiskRange(
@@ -780,6 +847,9 @@ NtfsMasterFileTableIsDescendantDirectory(
     _In_ ULONGLONG AncestorReference,
     _Out_ PBOOLEAN Descendant);
 
+BOOLEAN
+NtfsGetAllocationRecordOffset(_In_ PNtfsMasterFileTable Mft, _Out_ PULONGLONG Offset, _Out_ PULONG Size);
+
 NTSTATUS
 NtfsMasterFileTableGetFileRecordFromQuery(
     _In_ PNtfsMasterFileTable Mft,
@@ -844,6 +914,35 @@ NtfsMasterFileTableCreateFile(
     _Out_ PNtfsFileRecord* File);
 
 /*
+ * Creates a file whose unnamed data stream is a sparse placeholder of Size
+ * bytes backed externally through the given WOF reparse point.
+ */
+NTSTATUS
+NtfsMasterFileTableCreateWofFile(
+    _In_ PNtfsMasterFileTable Mft,
+    _In_reads_(QueryLength) PWCHAR Query,
+    _In_ ULONG QueryLength,
+    _In_ ULONG FileAttributes,
+    _In_ ULONGLONG Size,
+    _In_reads_bytes_(ReparseLength) const UCHAR* Reparse,
+    _In_ ULONG ReparseLength);
+
+/*
+ * As NtfsMasterFileTableCreateFile, with the new file's security descriptor
+ * applied while its record is built instead of inherited from the parent.
+ */
+NTSTATUS
+NtfsMasterFileTableCreateFileEx(
+    _In_ PNtfsMasterFileTable Mft,
+    _In_reads_(QueryLength) PWCHAR Query,
+    _In_ ULONG QueryLength,
+    _In_ BOOLEAN IsDirectory,
+    _In_ ULONG FileAttributes,
+    _In_opt_ const UCHAR* SecurityDescriptor,
+    _In_ ULONG SecurityDescriptorLength,
+    _Out_ PNtfsFileRecord* File);
+
+/*
  * Creates one entry in a directory whose record the caller already holds.
  * Name is one counted path component. NameKnownMissing may be TRUE only when
  * the caller has just checked the same parent while serializing namespace
@@ -860,6 +959,39 @@ NtfsMasterFileTableCreateFileInDirectory(
     _In_ BOOLEAN NameKnownMissing,
     _In_opt_ PCWSTR ShortName,
     _In_ ULONG ShortNameLength,
+    _Out_ PNtfsFileRecord* File);
+
+/* As NtfsMasterFileTableCreateFileInDirectory, with EAs present from the first record write. */
+NTSTATUS
+NtfsMasterFileTableCreateFileWithEas(
+    _In_ PNtfsMasterFileTable Mft,
+    _In_ PNtfsFileRecord Parent,
+    _In_reads_(NameLength) PWCHAR Name,
+    _In_ ULONG NameLength,
+    _In_ BOOLEAN IsDirectory,
+    _In_ ULONG FileAttributes,
+    _In_ BOOLEAN NameKnownMissing,
+    _In_reads_opt_(EaCount) const NtfsExtendedAttributeUpdate* Eas,
+    _In_ ULONG EaCount,
+    _Out_ PNtfsFileRecord* File);
+
+/*
+ * As NtfsMasterFileTableCreateFileInDirectory, with the new file's security
+ * descriptor applied while its record is built.
+ */
+NTSTATUS
+NtfsMasterFileTableCreateFileInDirectoryEx(
+    _In_ PNtfsMasterFileTable Mft,
+    _In_ PNtfsFileRecord Parent,
+    _In_reads_(NameLength) PWCHAR Name,
+    _In_ ULONG NameLength,
+    _In_ BOOLEAN IsDirectory,
+    _In_ ULONG FileAttributes,
+    _In_ BOOLEAN NameKnownMissing,
+    _In_opt_ PCWSTR ShortName,
+    _In_ ULONG ShortNameLength,
+    _In_opt_ const UCHAR* SecurityDescriptor,
+    _In_ ULONG SecurityDescriptorLength,
     _Out_ PNtfsFileRecord* File);
 
 /*
@@ -893,6 +1025,32 @@ NtfsMasterFileTableUnlinkFile(
     _In_ ULONG QueryLength,
     _In_ BOOLEAN RemoveDirectory,
     _In_opt_ PNtfsFileRecord CanonicalRecord);
+
+NTSTATUS
+NtfsMasterFileTableDeleteFileInDirectory(
+    _In_ PNtfsMasterFileTable Mft,
+    _Inout_ PNtfsFileRecord Parent,
+    _In_reads_(NameLength) PWCHAR Name,
+    _In_ ULONG NameLength,
+    _In_ BOOLEAN RemoveDirectory,
+    _In_opt_ PNtfsFileRecord CanonicalRecord,
+    _In_ BOOLEAN CanDeleteRecord,
+    _In_ BOOLEAN KeepUnlinkedRecord,
+    _Out_opt_ PBOOLEAN RecordDeleted);
+
+/* As NtfsMasterFileTableDeleteFileInDirectory, through a Child the caller has just looked up there and still owns. */
+NTSTATUS
+NtfsMasterFileTableDeleteChild(
+    _In_ PNtfsMasterFileTable Mft,
+    _Inout_ PNtfsFileRecord Parent,
+    _Inout_ PNtfsFileRecord Child,
+    _In_reads_(NameLength) PWCHAR Name,
+    _In_ ULONG NameLength,
+    _In_ BOOLEAN RemoveDirectory,
+    _In_opt_ PNtfsFileRecord CanonicalRecord,
+    _In_ BOOLEAN CanDeleteRecord,
+    _In_ BOOLEAN KeepUnlinkedRecord,
+    _Out_opt_ PBOOLEAN RecordDeleted);
 
 NTSTATUS
 NtfsMasterFileTableDeleteUnlinkedFile(
@@ -1081,6 +1239,11 @@ NtfsVolumeGetLFS(
 PNtfsMasterFileTable
 NtfsVolumeGetMft(
     _In_ PNtfsVolume DiskVolume);
+
+BOOLEAN
+NtfsVolumeIsWimDataSource(
+    _In_ PNtfsVolume DiskVolume,
+    _In_ ULONG RecordNumber);
 
 USHORT
 NtfsVolumeGetMajorVersion(

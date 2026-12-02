@@ -8,7 +8,8 @@
 
 #include <ntoskrnl.h>
 #include "pspriv.h"
-#include <reactos/wow64shared.h>
+#include <libernt/wow64shared.h>
+#include <libernt/cfgscp.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -241,6 +242,7 @@ PspAdoptIdleProcess(VOID)
 {
     PETHREAD Thread = PsGetCurrentThread();
 
+    ASSERT(Thread->Tcb.ApcState.Process == &KiInitialProcess.Pcb);
     PsIdleProcess = &KiInitialProcess;
 
     InitializeListHead(&PsIdleProcess->ThreadListHead);
@@ -282,13 +284,14 @@ PspBuildSystemProcess(VOID)
                             NULL,
                             KernelMode,
                             NULL,
-                            sizeof(EPROCESS),
+                            sizeof(EPROCESS) + KI_PROCESS_AFFINITY_EXTENSION,
                             0,
                             0,
                             (PVOID*)&Process);
     if (!NT_SUCCESS(Status)) return FALSE;
 
-    RtlZeroMemory(Process, sizeof(EPROCESS));
+    RtlZeroMemory(Process, sizeof(EPROCESS) + KI_PROCESS_AFFINITY_EXTENSION);
+    KiAttachProcessAffinity(&Process->Pcb, (PKI_PROCESS_AFFINITY)(Process + 1));
 
     InitializeListHead(&Process->ThreadListHead);
     InitializeListHead(&Process->JobLinks);
@@ -309,16 +312,21 @@ PspBuildSystemProcess(VOID)
 
     KeInitializeProcess(&Process->Pcb,
                         PROCESS_PRIORITY_NORMAL,
-                        (KAFFINITY)-1,
+                        NULL,
                         DirectoryTableBase,
                         FALSE);
     Process->Pcb.QuantumReset = 6;
     Process->PriorityClass = PROCESS_PRIORITY_CLASS_NORMAL;
     Process->SystemProcess = TRUE;
+    Process->Protection.Type = PsProtectedTypeProtected;
+    Process->Protection.Signer = PsProtectedSignerWinSystem;
+    ASSERT(Process->Protection.Level == 0x72);
     Process->Machine = IMAGE_FILE_MACHINE_NATIVE;
     Process->DefaultHardErrorProcessing = SEM_FAILCRITICALERRORS;
     RtlCopyMemory(Process->ImageFileName, "System", sizeof("System"));
     KeQuerySystemTime(&Process->CreateTime);
+    ASSERT(PspProcessSequenceNumber == 1);
+    Process->SequenceNumber = (ULONGLONG)PspProcessSequenceNumber;
 
     Status = PspInitializeProcessSecurity(Process, NULL);
     if (!NT_SUCCESS(Status))
@@ -677,6 +685,43 @@ PsLocateSystemDll(VOID)
  * Maps the native image into a process. A caller that does not need to know
  * where the image landed asks for no base back.
  */
+#ifdef _M_AMD64
+static NTSTATUS
+PspPublishSystemDllCfg(PEPROCESS Process, PVOID ImageBase)
+{
+    ULONG64 Page, Bitmap, Size;
+    PSYSTEM_DLL_INIT_BLOCK Block;
+    const LDRP_SCP_CFG_HEADER *Header;
+    KAPC_STATE ApcState;
+    BOOLEAN ExportSuppression;
+    NTSTATUS Status = MmGetSystemDllCfgInformation(Process, ImageBase, &Page, &Bitmap, &Size, &ExportSuppression);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Block = (PSYSTEM_DLL_INIT_BLOCK)((ULONG_PTR)ImageBase +
+             ((ULONG_PTR)PspSystemDllInitBlock - (ULONG_PTR)PspSystemDllBase));
+    Header = (const LDRP_SCP_CFG_HEADER *)(ULONG_PTR)Page;
+    KeStackAttachProcess(&Process->Pcb, &ApcState);
+    _SEH2_TRY
+    {
+        Block->CfgBitMap = Bitmap;
+        Block->CfgBitMapSize = Size;
+        Block->ScpCfgCheckFunction = Page + Header->CfgCheckRva;
+        Block->ScpCfgCheckESFunction = Page + Header->CfgCheckESRva;
+        Block->ScpCfgDispatchFunction = Page + Header->CfgDispatchRva;
+        Block->ScpCfgDispatchESFunction = Page + Header->CfgDispatchESRva;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    KeUnstackDetachProcess(&ApcState);
+    if (NT_SUCCESS(Status) && Bitmap)
+        PspStoreMitigationPolicy(Process, PSP_CONTROL_FLOW_GUARD_POLICY, ExportSuppression ? 3 : 1);
+    return Status;
+}
+#endif
+
 NTSTATUS
 NTAPI
 PspMapSystemDll(
@@ -709,6 +754,10 @@ PspMapSystemDll(
     if (DllBase != NULL) *DllBase = ImageBase;
     if (PspSystemDllBase == NULL) PspSystemDllBase = ImageBase;
 
+#ifdef _M_AMD64
+    if (PspSystemDllInitBlock)
+        return PspPublishSystemDllCfg(Process, ImageBase);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -774,9 +823,9 @@ PspInitializeSystemDll(VOID)
         KeUserCallbackDispatcher == NULL ||
         KeRaiseUserExceptionDispatcher == NULL ||
         PspRtlUserThreadStart == NULL ||
-        KeUserPopEntrySListEnd == NULL ||
-        KeUserPopEntrySListFault == NULL ||
-        KeUserPopEntrySListResume == NULL)
+        !KiArchSystemDllSListMarkersPresent(KeUserPopEntrySListEnd,
+                                            KeUserPopEntrySListFault,
+                                            KeUserPopEntrySListResume))
     {
         return STATUS_PROCEDURE_NOT_FOUND;
     }

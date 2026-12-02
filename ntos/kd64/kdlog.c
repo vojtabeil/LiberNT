@@ -9,7 +9,7 @@
 #include <ntdddisk.h>
 #define NDEBUG
 #include <debug.h>
-#include <reactos/drivers/dumpstor.h>
+#include <libernt/drivers/dumpstor.h>
 
 #define KDP_BOOT_LOG_CHUNK_SIZE (64 * 1024)
 #define KDP_BOOT_LOG_POLL_MS 250
@@ -370,7 +370,7 @@ static NTSTATUS KdpBootLogQueryDevice(VOID)
                              (KdpBootLogStorage.WriteRoutine != NULL) &&
                              (KdpBootLogStorage.Flush != NULL);
     if (!KdpBootLogStorageReady)
-        DPRINT1("KD: Boot log has no crash-time storage path of its own (0x%08lx)\n", Status);
+        DPRINT("KD: Boot log has no crash-time storage path of its own (0x%08lx)\n", Status);
     return STATUS_SUCCESS;
 }
 

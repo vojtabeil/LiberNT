@@ -235,7 +235,8 @@ void __cdecl ept_map(handle_t h,
             (entry->iface.SyntaxVersion.MinorVersion >= iface.SyntaxVersion.MinorVersion) &&
             !memcmp(&entry->syntax, &syntax, sizeof(syntax)) &&
             !strcmp(entry->protseq, protseq) &&
-            ((!object && IsEqualGUID(&entry->object, &nil_object)) || IsEqualGUID(object, &entry->object)))
+            /* an entry registered without object UUIDs serves every object */
+            (IsEqualGUID(&entry->object, &nil_object) || (object && IsEqualGUID(object, &entry->object))))
         {
             if (*num_towers < max_towers)
             {

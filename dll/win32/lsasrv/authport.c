@@ -17,6 +17,165 @@ static HANDLE AuthPortHandle = NULL;
 
 /* FUNCTIONS ***************************************************************/
 
+/*
+ * NTLM local authentication. A client that authenticates to a server on this
+ * machine without explicit credentials registers its own token under the
+ * server challenge, and the server takes it when it gets the AUTHENTICATE
+ * message. Callers run under the logon session lock of the port thread.
+ */
+#define LSAP_NTLM_LOCAL_SLOTS 32
+#define LSAP_NTLM_LOCAL_LIFETIME (60LL * 10000000LL) /* 60 s */
+
+typedef struct _LSAP_NTLM_LOCAL_ENTRY
+{
+    UCHAR Challenge[LSA_NTLM_LOCAL_CHALLENGE_LENGTH];
+    HANDLE TokenHandle;
+    LARGE_INTEGER Created;
+} LSAP_NTLM_LOCAL_ENTRY;
+
+static LSAP_NTLM_LOCAL_ENTRY LsapNtlmLocalEntries[LSAP_NTLM_LOCAL_SLOTS];
+
+static
+VOID
+LsapNtlmLocalExpire(PLARGE_INTEGER Now)
+{
+    ULONG i;
+
+    for (i = 0; i < LSAP_NTLM_LOCAL_SLOTS; i++)
+    {
+        if (LsapNtlmLocalEntries[i].TokenHandle &&
+            Now->QuadPart - LsapNtlmLocalEntries[i].Created.QuadPart > LSAP_NTLM_LOCAL_LIFETIME)
+        {
+            NtClose(LsapNtlmLocalEntries[i].TokenHandle);
+            RtlZeroMemory(&LsapNtlmLocalEntries[i], sizeof(LsapNtlmLocalEntries[i]));
+        }
+    }
+}
+
+static
+NTSTATUS
+LsapNtlmLocalOpenClient(PLSA_API_MSG RequestMsg,
+                        PHANDLE ProcessHandle)
+{
+    OBJECT_ATTRIBUTES ObjectAttributes;
+
+    /* The SSPI calls come over the untrusted secur32 connection that has no
+       logon context, so open the caller by its client ID */
+    InitializeObjectAttributes(&ObjectAttributes, NULL, 0, NULL, NULL);
+    return NtOpenProcess(ProcessHandle,
+                         PROCESS_DUP_HANDLE,
+                         &ObjectAttributes,
+                         &RequestMsg->h.ClientId);
+}
+
+static
+NTSTATUS
+LsapNtlmLocalRegister(PLSA_API_MSG RequestMsg)
+{
+    SECURITY_QUALITY_OF_SERVICE Qos;
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    HANDLE ClientToken = NULL, Token = NULL;
+    LARGE_INTEGER Now;
+    ULONG i, Slot = 0;
+    HANDLE ProcessHandle;
+    NTSTATUS Status;
+
+    Status = LsapNtlmLocalOpenClient(RequestMsg, &ProcessHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* The client can only hand over a token it holds itself */
+    Status = NtDuplicateObject(ProcessHandle,
+                               RequestMsg->NtlmLocal.Request.TokenHandle,
+                               NtCurrentProcess(),
+                               &ClientToken,
+                               TOKEN_DUPLICATE | TOKEN_QUERY,
+                               0,
+                               0);
+    NtClose(ProcessHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Qos.Length = sizeof(Qos);
+    Qos.ImpersonationLevel = SecurityImpersonation;
+    Qos.ContextTrackingMode = SECURITY_STATIC_TRACKING;
+    Qos.EffectiveOnly = FALSE;
+    InitializeObjectAttributes(&ObjectAttributes, NULL, 0, NULL, NULL);
+    ObjectAttributes.SecurityQualityOfService = &Qos;
+    Status = NtDuplicateToken(ClientToken,
+                              TOKEN_ALL_ACCESS,
+                              &ObjectAttributes,
+                              FALSE,
+                              TokenImpersonation,
+                              &Token);
+    NtClose(ClientToken);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    NtQuerySystemTime(&Now);
+    LsapNtlmLocalExpire(&Now);
+    for (i = 0; i < LSAP_NTLM_LOCAL_SLOTS; i++)
+    {
+        if (!LsapNtlmLocalEntries[i].TokenHandle)
+        {
+            Slot = i;
+            break;
+        }
+        if (LsapNtlmLocalEntries[i].Created.QuadPart < LsapNtlmLocalEntries[Slot].Created.QuadPart)
+            Slot = i;
+    }
+    if (LsapNtlmLocalEntries[Slot].TokenHandle)
+        NtClose(LsapNtlmLocalEntries[Slot].TokenHandle);
+
+    RtlCopyMemory(LsapNtlmLocalEntries[Slot].Challenge,
+                  RequestMsg->NtlmLocal.Request.Challenge,
+                  LSA_NTLM_LOCAL_CHALLENGE_LENGTH);
+    LsapNtlmLocalEntries[Slot].TokenHandle = Token;
+    LsapNtlmLocalEntries[Slot].Created = Now;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+LsapNtlmLocalClaim(PLSA_API_MSG RequestMsg)
+{
+    LARGE_INTEGER Now;
+    HANDLE ClientHandle = NULL, ProcessHandle;
+    NTSTATUS Status;
+    ULONG i;
+
+    NtQuerySystemTime(&Now);
+    LsapNtlmLocalExpire(&Now);
+    for (i = 0; i < LSAP_NTLM_LOCAL_SLOTS; i++)
+    {
+        if (LsapNtlmLocalEntries[i].TokenHandle &&
+            RtlEqualMemory(LsapNtlmLocalEntries[i].Challenge,
+                           RequestMsg->NtlmLocal.Request.Challenge,
+                           LSA_NTLM_LOCAL_CHALLENGE_LENGTH))
+        {
+            /* One use only: the entry goes away whether the copy works or not */
+            Status = LsapNtlmLocalOpenClient(RequestMsg, &ProcessHandle);
+            if (NT_SUCCESS(Status))
+            {
+                Status = NtDuplicateObject(NtCurrentProcess(),
+                                           LsapNtlmLocalEntries[i].TokenHandle,
+                                           ProcessHandle,
+                                           &ClientHandle,
+                                           0,
+                                           0,
+                                           DUPLICATE_SAME_ACCESS);
+                NtClose(ProcessHandle);
+            }
+            NtClose(LsapNtlmLocalEntries[i].TokenHandle);
+            RtlZeroMemory(&LsapNtlmLocalEntries[i], sizeof(LsapNtlmLocalEntries[i]));
+            if (NT_SUCCESS(Status))
+                RequestMsg->NtlmLocal.Reply.TokenHandle = ClientHandle;
+            return Status;
+        }
+    }
+    return STATUS_NO_SUCH_LOGON_SESSION;
+}
+
 static NTSTATUS
 LsapDeregisterLogonProcess(PLSA_API_MSG RequestMsg,
                            PLSAP_LOGON_CONTEXT LogonContext)
@@ -144,12 +303,15 @@ LsapCheckLogonProcess(PLSA_API_MSG RequestMsg,
             break;
 
         case YES:
-            Context->TrustedCaller = TRUE;
-            break;
-
         case CHECK:
         default:
-            Context->TrustedCaller = LsapIsTrustedClient(ProcessHandle);
+            if (!LsapIsTrustedClient(ProcessHandle))
+            {
+                RtlFreeHeap(RtlGetProcessHeap(), 0, Context);
+                NtClose(ProcessHandle);
+                return STATUS_PORT_CONNECTION_REFUSED;
+            }
+            Context->TrustedCaller = TRUE;
             break;
     }
 
@@ -322,6 +484,22 @@ AuthPortThreadRoutine(PVOID Param)
                     case LSASS_REQUEST_LOGON_USER:
                         RequestMsg.Status = LsapLogonUser(&RequestMsg,
                                                           LogonContext);
+                        ReplyMsg = &RequestMsg;
+                        break;
+
+                    case LSASS_REQUEST_SSPI_NETWORK_LOGON:
+                        RequestMsg.Status = LsapSspiNetworkLogon(&RequestMsg,
+                                                                 LogonContext);
+                        ReplyMsg = &RequestMsg;
+                        break;
+
+                    case LSASS_REQUEST_NTLM_LOCAL_REGISTER:
+                        RequestMsg.Status = LsapNtlmLocalRegister(&RequestMsg);
+                        ReplyMsg = &RequestMsg;
+                        break;
+
+                    case LSASS_REQUEST_NTLM_LOCAL_CLAIM:
+                        RequestMsg.Status = LsapNtlmLocalClaim(&RequestMsg);
                         ReplyMsg = &RequestMsg;
                         break;
 

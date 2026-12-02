@@ -166,7 +166,7 @@ PoDisableSleepStates(
     PopUpdateSleepCapabilities();
     KeReleaseGuardedMutex(&PopStateHandlerLock);
 
-    DPRINT1("Sleep states 0x%lx disabled, reason %u\n", SleepMask, Reason);
+    DPRINT("Sleep states 0x%lx disabled, reason %u\n", SleepMask, Reason);
     *Token = Disable;
     return STATUS_SUCCESS;
 }
@@ -185,7 +185,7 @@ PoReenableSleepStates(
     PopUpdateSleepCapabilities();
     KeReleaseGuardedMutex(&PopStateHandlerLock);
 
-    DPRINT1("Sleep states 0x%lx reenabled, reason %lu\n",
+    DPRINT("Sleep states 0x%lx reenabled, reason %lu\n",
             Disable->Information[1], Disable->Information[0]);
     ExFreePoolWithTag(Disable, POP_SLEEP_TAG);
 }
@@ -664,6 +664,8 @@ PopEnterConsoleSession(
     ULONG ConsoleId = RtlGetActiveConsoleId();
 
     *Session = NULL;
+    if (ConsoleId == MAXULONG)
+        return FALSE;
     if (PsGetProcessSessionIdEx(PsGetCurrentProcess()) == ConsoleId)
         return TRUE;
 
@@ -751,7 +753,7 @@ PopSleepIpiWorker(
     LARGE_INTEGER SleepEnd;
     NTSTATUS Status;
 
-    if (KeGetCurrentProcessorNumber() == 0)
+    if (KeGetCurrentPrcb()->Number == 0)
     {
         PopReadRealTimeClock(&SleepStart);
         KiSuspendClockTime();
@@ -762,7 +764,7 @@ PopSleepIpiWorker(
                                    Call->SystemContext,
                                    Call->NumberProcessors,
                                    &Call->Number);
-    if (KeGetCurrentProcessorNumber() == 0)
+    if (KeGetCurrentPrcb()->Number == 0)
     {
         PopReadRealTimeClock(&SleepEnd);
         KiResumeClockTime((SleepEnd.QuadPart > SleepStart.QuadPart) ? SleepEnd.QuadPart - SleepStart.QuadPart : 0);
@@ -886,7 +888,7 @@ PopSleepSystem(
     Status = PopSleepSendDevices(PowerDevice, IRP_MN_SET_POWER, SystemState, SystemAction);
     if (NT_SUCCESS(Status))
     {
-        Call.NumberProcessors = KeNumberProcessors;
+        Call.NumberProcessors = KeProcessorCount;
         Call.Number = 0;
         Call.Status = STATUS_UNSUCCESSFUL;
         InterlockedExchange64(&PopLastSleepTime, (LONG64)KeQueryInterruptTime());
@@ -897,6 +899,7 @@ PopSleepSystem(
         if (NT_SUCCESS(Status))
         {
             InterlockedExchange64(&PopLastWakeTime, (LONG64)KeQueryInterruptTime());
+            PopPpmResumeFromSystemState(SystemState);
             DPRINT1("Resumed from sleep state S%u\n", SystemState - PowerSystemWorking);
         }
         else

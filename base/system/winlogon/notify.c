@@ -9,7 +9,9 @@
 /* INCLUDES ******************************************************************/
 
 #include "winlogon.h"
-#include <reactos/wtssession.h>
+#include <winsvc.h>
+#include <winsvc_undoc.h>
+#include <libernt/wtssession.h>
 
 /* GLOBALS *******************************************************************/
 
@@ -459,7 +461,7 @@ CallNotificationDll(
             :
               [StackPtr]"=&S"(StackPtr), [Success]/*"=rm"*/"=@cce"(Success)
             :
-              [pNotifyHandler]"m"(pNotifyHandler), [Info]/*"m"(Info)*/"r"(&Info)
+              [pNotifyHandler]"r"(pNotifyHandler), [Info]/*"m"(Info)*/"r"(&Info)
             :
               /*"%esp", "%eax",*/ "cc", "memory"
         );
@@ -526,7 +528,14 @@ CallNotificationDlls(
         default: break;
     }
     if (Event && ProcessIdToSessionId(GetCurrentProcessId(), &SessionId))
+    {
+        WTSSESSION_NOTIFICATION SessionNotification;
+
         NtUserCallTwoParam(Event, SessionId, ROS_WTS_NOTIFY);
+        SessionNotification.cbSize = sizeof(SessionNotification);
+        SessionNotification.dwSessionId = SessionId;
+        I_ScSendTSMessage(SERVICE_CONTROL_SESSIONCHANGE, Event, sizeof(SessionNotification), &SessionNotification);
+    }
 
     /* Set up the notification info structure template */
     Info.Size = sizeof(Info);

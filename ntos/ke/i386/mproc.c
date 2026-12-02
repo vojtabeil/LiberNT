@@ -1,12 +1,11 @@
 /*
- * PROJECT:     ReactOS Kernel
- * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     Architecture specific source file to hold multiprocessor functions
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     i386 multiprocessor startup helpers
  * COPYRIGHT:   Copyright 2023 Justin Miller <justin.miller@reactos.org>
  *              Copyright 2023 Victor Perevertkin <victor.perevertkin@reactos.org>
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
 
@@ -32,9 +31,7 @@ typedef struct _AP_SETUP_STACK
 {
     PVOID ReturnAddr;
     PVOID KxLoaderBlock;
-} AP_SETUP_STACK, *PAP_SETUP_STACK; // Note: expected layout only for 32-bit x86
-
-/* FUNCTIONS *****************************************************************/
+} AP_SETUP_STACK, *PAP_SETUP_STACK;
 
 /* The double fault and NMI arrive through task gates: their TSS is a whole context */
 static
@@ -74,23 +71,19 @@ KeStartAllProcessors(VOID)
      * the number of detected processors on the system. */
     MaximumProcessors = KeMaximumProcessors;
 
-    /* Limit the number of processors we can start at run-time */
     if (KeNumprocSpecified)
         MaximumProcessors = min(MaximumProcessors, KeNumprocSpecified);
 
-    /* Limit also the number of processors we can start during boot-time */
     if (KeBootprocSpecified)
         MaximumProcessors = min(MaximumProcessors, KeBootprocSpecified);
 
-    // TODO: Support processor nodes
-
     /* Start ProcessorCount at 1 because we already have the boot CPU */
+    // TODO: Support processor nodes
     for (ProcessorCount = 1; ProcessorCount < MaximumProcessors; ++ProcessorCount)
     {
         KernelStack = NULL;
         DPCStack = NULL;
 
-        // Allocate structures for a new CPU.
         APInfo = ExAllocatePoolZero(NonPagedPool, sizeof(*APInfo), TAG_KERNEL);
         if (!APInfo)
             break;
@@ -104,7 +97,6 @@ KeStartAllProcessors(VOID)
         if (!DPCStack)
             break;
 
-        // Initalize a new PCR for the specific AP
         KiInitializePcr(ProcessorCount,
                         &APInfo->Pcr,
                         &APInfo->Idt[0],
@@ -113,7 +105,6 @@ KeStartAllProcessors(VOID)
                         (PKTHREAD)&APInfo->Thread,
                         DPCStack);
 
-        // Prepare descriptor tables
         KDESCRIPTOR bspGdt, bspIdt;
         __sgdt(&bspGdt.Limit);
         __sidt(&bspIdt.Limit);
@@ -125,7 +116,7 @@ KeStartAllProcessors(VOID)
         KiSetGdtDescriptorBase(KiGetGdtEntry(&APInfo->Gdt, KGDT_NMI_TSS), (ULONG_PTR)&APInfo->TssNMI);
 
         KiSetGdtDescriptorBase(KiGetGdtEntry(&APInfo->Gdt, KGDT_TSS), (ULONG_PTR)&APInfo->Tss);
-        // Clear TSS Busy flag (aka set the type to "TSS (Available)")
+
         KiGetGdtEntry(&APInfo->Gdt, KGDT_TSS)->HighWord.Bits.Type = I386_TSS;
 
         /* The boot TSS: ring 0 stack segment and I/O maps, as the boot processor's */
@@ -140,7 +131,6 @@ KeStartAllProcessors(VOID)
                               KiTrap02,
                               &APInfo->NMIStackData[DOUBLE_FAULT_STACK_SIZE]);
 
-        // Fill the processor state
         PKPROCESSOR_STATE ProcessorState = &APInfo->Pcr.Prcb->ProcessorState;
         RtlZeroMemory(ProcessorState, sizeof(*ProcessorState));
 
@@ -206,14 +196,13 @@ KeStartAllProcessors(VOID)
         DPCStack = NULL;
     }
 
-    // The last CPU didn't start - clean the data
     ProcessorCount--;
 
     /* Each started processor makes itself active once it can take an IPI */
     StartTime = KeQueryInterruptTime();
     for (Index = 1; Index <= ProcessorCount; Index++)
     {
-        while ((KeActiveProcessors & AFFINITY_MASK(Index)) == 0)
+        while ((KeActiveProcessors.Bitmap[0] & AFFINITY_MASK(Index)) == 0)
         {
             if ((KeQueryInterruptTime() - StartTime) >= AP_START_WAIT_TIME)
             {
@@ -237,5 +226,5 @@ KeStartAllProcessors(VOID)
         MmDeleteKernelStack(DPCStack, FALSE);
 
     DPRINT1("KeStartAllProcessors: Successful AP startup count is %lu, %u processor(s) active (mask 0x%lx)\n",
-            ProcessorCount, KeNumberProcessors, KeActiveProcessors);
+            ProcessorCount, KeNumberProcessors, KeActiveProcessors.Bitmap[0]);
 }

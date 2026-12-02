@@ -26,9 +26,9 @@
 #include "hotplug_work_core.h"
 #include "child_core.h"
 #include <ntstrsafe.h>
-#include <reactos/rddm/rxgkmonitor.h>
+#include <libernt/rddm/rxgkmonitor.h>
 #include <acpiioct.h>
-#include <reactos/drivers/acpi/acpipci.h>
+#include <libernt/drivers/acpi/acpipci.h>
 
 static CONST GUID DxgkpGuidDevinterfaceBrightness =
     { 0xFDE5BBA4, 0xB3F9, 0x46FB, { 0xBD, 0xAA, 0x07, 0x28, 0xCE, 0x31, 0x00, 0xB4 } };
@@ -195,12 +195,14 @@ DxgkpPublishChildConnection(
     _In_ ULONG ChildUid,
     _In_ DXGK_CHILD_DEVICE_HPD_AWARENESS ExpectedHpdAwareness,
     _In_ BOOLEAN ValidateHpdAwareness,
+    _In_ BOOLEAN RecordAbsentOutput,
     _In_ BOOLEAN Connected,
     _Out_opt_ PBOOLEAN Found)
 {
     PLIST_ENTRY Entry;
     KIRQL OldIrql;
     BOOLEAN Changed = FALSE;
+    BOOLEAN ChildFound = FALSE;
     BOOLEAN NewConnected = Connected ? TRUE : FALSE;
 
     if (Found != NULL)
@@ -213,8 +215,7 @@ DxgkpPublishChildConnection(
 
         if (Child->Descriptor.ChildUid != ChildUid || Child->Descriptor.ChildDeviceType != TypeVideoOutput || (ValidateHpdAwareness && Child->Descriptor.ChildCapabilities.HpdAwareness != ExpectedHpdAwareness))
             continue;
-        if (Found != NULL)
-            *Found = TRUE;
+        ChildFound = TRUE;
         if (Child->Connected != NewConnected)
         {
             Child->Connected = NewConnected;
@@ -228,7 +229,16 @@ DxgkpPublishChildConnection(
         }
         break;
     }
+    if (!ChildFound && RecordAbsentOutput)
+    {
+        ChildFound = DxgkChildRecordConnection(Adapter->ChildConnectionRecords,
+                                               Adapter->ChildConnectionRecordCount,
+                                               ChildUid, NewConnected, &Changed);
+    }
+    ASSERT(ChildFound || !Changed);
     KeReleaseSpinLock(&Adapter->ChildListLock, OldIrql);
+    if (Found != NULL)
+        *Found = ChildFound;
     return Changed;
 }
 
@@ -249,6 +259,7 @@ DxgkPnpIndicateChildConnection(
                    ChildUid,
                    HpdAwarenessUninitialized,
                    FALSE,
+                   TRUE,
                    Connected,
                    &Found);
     return Found ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
@@ -490,6 +501,7 @@ DxgkPnpBeginChildEnumerationEpoch(
     _In_ PDXGKRNL_ADAPTER Adapter)
 {
     PDXGK_CHILD_DESCRIPTOR OldDescriptors;
+    PDXGK_CHILD_CONNECTION_RECORD OldRecords;
     PLIST_ENTRY Entry;
     KIRQL OldIrql;
 
@@ -499,6 +511,9 @@ DxgkPnpBeginChildEnumerationEpoch(
     KeAcquireSpinLock(&Adapter->ChildListLock, &OldIrql);
     OldDescriptors = Adapter->ChildDescriptors;
     Adapter->ChildDescriptors = NULL;
+    OldRecords = Adapter->ChildConnectionRecords;
+    Adapter->ChildConnectionRecords = NULL;
+    Adapter->ChildConnectionRecordCount = 0;
     (VOID)DxgkHotPlugWorkCoreBeginEnumerationEpochLocked(&Adapter->ChildEnumerationEpoch, &Adapter->ChildRelationsEnumerated);
     for (Entry = Adapter->ChildListHead.Flink; Entry != &Adapter->ChildListHead; Entry = Entry->Flink)
     {
@@ -514,7 +529,17 @@ DxgkPnpBeginChildEnumerationEpoch(
     KeReleaseSpinLock(&Adapter->ChildListLock, OldIrql);
     if (OldDescriptors != NULL)
         ExFreePoolWithTag(OldDescriptors, TAG_DXGK_RESOURCES);
+    if (OldRecords != NULL)
+        ExFreePoolWithTag(OldRecords, TAG_DXGK_RESOURCES);
 }
+
+static NTSTATUS
+DxgkpCallDisplayDetectControl(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKDDI_DISPLAYDETECTCONTROL DisplayDetectControl,
+    _In_ DXGK_DISPLAYDETECTCONTROLTYPE Type,
+    _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    _In_ BOOLEAN NonDestructiveOnly);
 
 static NTSTATUS
 DxgkpPollDisplayChildrenAdapter(
@@ -525,11 +550,13 @@ DxgkpPollDisplayChildrenAdapter(
 {
     PDXGKP_POLL_CHILD_SNAPSHOT Children = NULL;
     PDXGKDDI_QUERY_CHILD_STATUS QueryChildStatus;
+    PDXGKDDI_DISPLAYDETECTCONTROL DisplayDetectControl;
     NTSTATUS RebuildStatus;
     NTSTATUS Status;
     ULONG ChildCount = 0;
     ULONG Index;
     BOOLEAN ConnectionChanged = FALSE;
+    BOOLEAN DetectRequested = FALSE;
 
     PAGED_CODE();
     if (!DxgkBeginKmdTransaction(Adapter))
@@ -547,13 +574,20 @@ DxgkpPollDisplayChildrenAdapter(
     Status = DxgkpSnapshotChildrenForPoll(Adapter, PollInterruptible, &Children, &ChildCount);
     if (!NT_SUCCESS(Status) || ChildCount == 0)
         goto Cleanup;
+    DisplayDetectControl = DXGK_CB_FULL(Adapter, DxgkDdiDisplayDetectControl);
+    if (DxgkChildPollsThroughDetectControl(DisplayDetectControl != NULL,
+                                           DXGK_CB_FULL(Adapter, DxgkDdiQueryConnectionChange) != NULL))
+    {
+        Status = DxgkpCallDisplayDetectControl(Adapter, DisplayDetectControl, DXGK_DDCT_POLLALL, 0, NonDestructiveOnly);
+        DetectRequested = NT_SUCCESS(Status);
+        ChildCount = 0;
+    }
     QueryChildStatus = DXGK_CB(Adapter, DxgkDdiQueryChildStatus);
-    if (QueryChildStatus == NULL)
+    if (ChildCount != 0 && QueryChildStatus == NULL)
     {
         Status = STATUS_NOT_SUPPORTED;
         goto Cleanup;
     }
-    Status = STATUS_SUCCESS;
     for (Index = 0; Index < ChildCount; ++Index)
     {
         DXGK_CHILD_STATUS ChildStatus;
@@ -572,7 +606,7 @@ DxgkpPollDisplayChildrenAdapter(
         _SEH2_END;
         if (!NT_SUCCESS(Status))
             break;
-        if (DxgkpPublishChildConnection(Adapter, Children[Index].ChildUid, Children[Index].HpdAwareness, TRUE, ChildStatus.HotPlug.Connected, NULL))
+        if (DxgkpPublishChildConnection(Adapter, Children[Index].ChildUid, Children[Index].HpdAwareness, TRUE, FALSE, ChildStatus.HotPlug.Connected, NULL))
             ConnectionChanged = TRUE;
     }
 
@@ -580,6 +614,8 @@ Cleanup:
     DxgkEndKmdTransaction(Adapter);
     if (Children != NULL)
         ExFreePoolWithTag(Children, TAG_DXGK_RESOURCES);
+    if (DetectRequested)
+        (VOID)DxgkVidPnQueueConnectionChangeDrain(Adapter);
     if (ConnectionChanged)
     {
         RebuildStatus = STATUS_SUCCESS;
@@ -829,9 +865,11 @@ DxgkDispatchPnp(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP           Irp)
 {
+    NTSTATUS DisplayStatus;
+
     /* Route \Device\Video0 PnP IRPs to the display handler */
-    if (DxgkDisplayDispatchPnp(DeviceObject, Irp))
-        return STATUS_SUCCESS;
+    if (DxgkDisplayDispatchPnp(DeviceObject, Irp, &DisplayStatus))
+        return DisplayStatus;
 
     DXGKRNL_TRACE("DxgkDispatchPnp: MinorFunction=%u\n",
                   IoGetCurrentIrpStackLocation(Irp)->MinorFunction);
@@ -933,6 +971,16 @@ DxgkpChildReportable(
     if (!Child->Present || Child->EnumerationEpoch != ExpectedEpoch)
         return FALSE;
     return Child->Descriptor.ChildDeviceType != TypeVideoOutput || Child->Connected;
+}
+
+static BOOLEAN
+DxgkpChildWithheld(
+    _Inout_ PDXGK_CHILD_PDO_EXTENSION Child)
+{
+    /* A monitor that came back before the PnP manager saw it go leaves before its new device arrives */
+    if (Child->Reported && Child->Connected && Child->ConnectSequence != Child->ReportedConnectSequence)
+        Child->ReconnectPending = TRUE;
+    return Child->ReconnectPending;
 }
 
 static BOOLEAN
@@ -1344,7 +1392,9 @@ DxgkpQueryChildConnectionForEnumeration(
         *Connected = TRUE;
         return STATUS_SUCCESS;
     }
-    if (Descriptor->ChildCapabilities.HpdAwareness != HpdAwarenessPolled && Descriptor->ChildCapabilities.HpdAwareness != HpdAwarenessInterruptible)
+    if (!DxgkChildConnectionFromStatusQuery(Descriptor->ChildCapabilities.HpdAwareness,
+                                            DXGK_CB_FULL(Adapter, DxgkDdiDisplayDetectControl) != NULL &&
+                                            DXGK_CB_FULL(Adapter, DxgkDdiQueryConnectionChange) != NULL))
         return STATUS_SUCCESS;
     QueryChildStatus = DXGK_CB(Adapter, DxgkDdiQueryChildStatus);
     if (QueryChildStatus == NULL)
@@ -1353,7 +1403,10 @@ DxgkpQueryChildConnectionForEnumeration(
     ChildStatus.Type = StatusConnection;
     ChildStatus.ChildUid = Descriptor->ChildUid;
     if (!DxgkAcquireKmdCall(Adapter))
-        return STATUS_DELETE_PENDING;
+    {
+        /* A child keeps its last known connection while a GPU reset holds the miniport */
+        return DxgkResetHoldsMiniport(Adapter) ? STATUS_SUCCESS : STATUS_DELETE_PENDING;
+    }
     _SEH2_TRY
     {
         Status = QueryChildStatus(Adapter->MiniportDeviceContext, &ChildStatus, TRUE);
@@ -1389,7 +1442,9 @@ DxgkPnpCacheInitialChildRelations(
     _In_ PDXGKRNL_ADAPTER Adapter)
 {
     PDXGK_CHILD_DESCRIPTOR Children;
+    PDXGK_CHILD_CONNECTION_RECORD Records;
     ULONG ChildrenSize;
+    ULONG RecordCount;
     KIRQL OldIrql;
     NTSTATUS Status;
 
@@ -1407,22 +1462,117 @@ DxgkPnpCacheInitialChildRelations(
     Children = ExAllocatePoolWithTag(NonPagedPool, ChildrenSize, TAG_DXGK_RESOURCES);
     if (Children == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    Records = ExAllocatePoolZero(NonPagedPool, Adapter->NumberOfChildren * sizeof(*Records), TAG_DXGK_RESOURCES);
+    if (Records == NULL)
+    {
+        ExFreePoolWithTag(Children, TAG_DXGK_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     RtlZeroMemory(Children, ChildrenSize);
     Status = DXGK_CB(Adapter, DxgkDdiQueryChildRelations)(
                  Adapter->MiniportDeviceContext, Children, ChildrenSize);
     if (NT_SUCCESS(Status))
     {
         DxgkChildNormalizeDescriptors(Children, Adapter->NumberOfChildren + 1);
+        RecordCount = DxgkChildInitializeConnectionRecords(Children, Adapter->NumberOfChildren,
+                                                           Records, Adapter->NumberOfChildren);
         KeAcquireSpinLock(&Adapter->ChildListLock, &OldIrql);
         ASSERT(Adapter->ChildEnumerationEpoch != 0);
         ASSERT(Adapter->ChildDescriptors == NULL);
+        ASSERT(Adapter->ChildConnectionRecords == NULL && Adapter->ChildConnectionRecordCount == 0);
         Adapter->ChildDescriptors = Children;
+        Adapter->ChildConnectionRecords = Records;
+        Adapter->ChildConnectionRecordCount = RecordCount;
         KeReleaseSpinLock(&Adapter->ChildListLock, OldIrql);
         Children = NULL;
+        Records = NULL;
     }
     if (Children != NULL)
         ExFreePoolWithTag(Children, TAG_DXGK_RESOURCES);
+    if (Records != NULL)
+        ExFreePoolWithTag(Records, TAG_DXGK_RESOURCES);
     return Status;
+}
+
+static NTSTATUS
+DxgkpCallDisplayDetectControl(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKDDI_DISPLAYDETECTCONTROL DisplayDetectControl,
+    _In_ DXGK_DISPLAYDETECTCONTROLTYPE Type,
+    _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    _In_ BOOLEAN NonDestructiveOnly)
+{
+    DXGKARG_DISPLAYDETECTCONTROL Args;
+    NTSTATUS Status;
+
+    ASSERT(DisplayDetectControl != NULL);
+    ASSERT(Adapter->KmdExclusiveOwnerThread == PsGetCurrentThread() ||
+           Adapter->KmdTransactionOwnerThread == PsGetCurrentThread());
+    Args = DxgkChildMakeDisplayDetectControl(Type, TargetId, NonDestructiveOnly);
+    _SEH2_TRY
+    {
+        Status = DisplayDetectControl(Adapter->MiniportDeviceContext, &Args);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    DXGKRNL_TRACE("DxgkDdiDisplayDetectControl: adapter %p type %u -> 0x%08lX\n",
+                  Adapter, (UINT)Type, Status);
+    return Status;
+}
+
+NTSTATUS
+DxgkPnpEnableHotPlugDetection(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    PDXGKDDI_DISPLAYDETECTCONTROL DisplayDetectControl;
+    BOOLEAN HasVideoOutput;
+    KIRQL OldIrql;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    ASSERT(Adapter->State == DxgkAdapterStateStarting);
+    ASSERT(Adapter->KmdExclusiveOwnerThread == PsGetCurrentThread());
+    ASSERT(!Adapter->HotPlugDetectEnabled);
+    DisplayDetectControl = DXGK_CB_FULL(Adapter, DxgkDdiDisplayDetectControl);
+    if (DisplayDetectControl == NULL)
+        return STATUS_SUCCESS;
+    KeAcquireSpinLock(&Adapter->ChildListLock, &OldIrql);
+    HasVideoOutput = Adapter->ChildDescriptors != NULL &&
+                     DxgkChildHasVideoOutput(Adapter->ChildDescriptors, Adapter->NumberOfChildren + 1);
+    KeReleaseSpinLock(&Adapter->ChildListLock, OldIrql);
+    if (!HasVideoOutput)
+        return STATUS_SUCCESS;
+    Status = DxgkpCallDisplayDetectControl(Adapter, DisplayDetectControl, DXGK_DDCT_ENABLEHPD, D3DDDI_ID_ALL, FALSE);
+    if (!NT_SUCCESS(Status))
+    {
+        DXGKRNL_ERR("DxgkPnpEnableHotPlugDetection: adapter %p refused to enable hot-plug detection 0x%08lX\n",
+                    Adapter, Status);
+        return Status;
+    }
+    Adapter->HotPlugDetectEnabled = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID
+DxgkPnpDisableHotPlugDetection(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    PDXGKDDI_DISPLAYDETECTCONTROL DisplayDetectControl;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    ASSERT(Adapter->KmdExclusiveOwnerThread == PsGetCurrentThread());
+    if (!Adapter->HotPlugDetectEnabled)
+        return;
+    Adapter->HotPlugDetectEnabled = FALSE;
+    DisplayDetectControl = DXGK_CB_FULL(Adapter, DxgkDdiDisplayDetectControl);
+    ASSERT(DisplayDetectControl != NULL);
+    Status = DxgkpCallDisplayDetectControl(Adapter, DisplayDetectControl, DXGK_DDCT_DISABLEHPD, D3DDDI_ID_ALL, FALSE);
+    if (!NT_SUCCESS(Status))
+        DXGKRNL_WARN("DxgkPnpDisableHotPlugDetection: adapter %p failed 0x%08lX\n", Adapter, Status);
 }
 
 /*
@@ -1575,6 +1725,7 @@ DxgkpQueryBusRelations(
         PDXGK_CHILD_PDO_EXTENSION ExistingChild = NULL;
         PLIST_ENTRY Entry;
         ULONG64 BaselineGeneration = 0;
+        ULONG RecordSequence = 0;
         BOOLEAN ConnectionKnown = FALSE;
         BOOLEAN Connected = FALSE;
         BOOLEAN Found = FALSE;
@@ -1604,6 +1755,15 @@ DxgkpQueryBusRelations(
                 BaselineGeneration = ExistingChild->StateGeneration;
                 break;
             }
+        }
+        if (!Found)
+        {
+            PDXGK_CHILD_CONNECTION_RECORD Record =
+                DxgkChildFindConnectionRecord(Adapter->ChildConnectionRecords,
+                                              Adapter->ChildConnectionRecordCount, Desc->ChildUid);
+
+            if (Record != NULL)
+                RecordSequence = Record->Sequence;
         }
         KeReleaseSpinLock(&Adapter->ChildListLock, OldIrql);
 
@@ -1699,6 +1859,26 @@ DxgkpQueryBusRelations(
                 }
                 if (!Duplicate)
                 {
+                    PDXGK_CHILD_CONNECTION_RECORD Record =
+                        DxgkChildFindConnectionRecord(Adapter->ChildConnectionRecords,
+                                                      Adapter->ChildConnectionRecordCount, Desc->ChildUid);
+
+                    if (Record != NULL)
+                    {
+                        BOOLEAN Resolved = DxgkChildResolveEnumeratedConnection(
+                                               Desc->ChildCapabilities.HpdAwareness,
+                                               ConnectionKnown, Connected, Record, RecordSequence);
+
+                        if (Resolved != NewChild->Connected)
+                        {
+                            DXGKRNL_INFO("DxgkpQueryBusRelations: ChildUid %lu starts %s, as the miniport "
+                                         "reported before its child object existed\n",
+                                         Desc->ChildUid, Resolved ? "connected" : "disconnected");
+                            NewChild->Connected = Resolved;
+                            NewChild->EdidValid = FALSE;
+                        }
+                        Record->Observed = FALSE;
+                    }
                     InsertTailList(&Adapter->ChildListHead, &NewChild->ListEntry);
                     Adapter->ChildPdoCount++;
                     (VOID)DxgkHotPlugWorkCorePublishLocked(&Adapter->HotPlugGeneration);
@@ -1800,7 +1980,7 @@ DxgkpQueryBusRelations(
         {
             PDXGK_CHILD_PDO_EXTENSION Child =
                 CONTAINING_RECORD(Entry, DXGK_CHILD_PDO_EXTENSION, ListEntry);
-            if (DxgkpChildReportable(Child, ExpectedEpoch) && Child->DeviceObject != NULL)
+            if (DxgkpChildReportable(Child, ExpectedEpoch) && Child->DeviceObject != NULL && !DxgkpChildWithheld(Child))
                 Count++;
         }
         KeReleaseSpinLock(&Adapter->ChildListLock, OldIrql);
@@ -1838,12 +2018,19 @@ DxgkpQueryBusRelations(
         {
             PDXGK_CHILD_PDO_EXTENSION Child =
                 CONTAINING_RECORD(Entry, DXGK_CHILD_PDO_EXTENSION, ListEntry);
+            if (DxgkpChildWithheld(Child))
+            {
+                Child->Reported = FALSE;
+                continue;
+            }
             Child->Reported = FALSE;
             if (Idx < Count && DxgkpChildReportable(Child, ExpectedEpoch) && Child->DeviceObject != NULL)
             {
                 Rel->Objects[Idx] = Child->DeviceObject;
                 ObReferenceObject(Child->DeviceObject);
+                ASSERT(!Child->ReconnectPending);
                 Child->Reported = TRUE;
+                Child->ReportedConnectSequence = Child->ConnectSequence;
                 Idx++;
             }
         }
@@ -1979,6 +2166,12 @@ DxgkpChildPdoQueryId(
     return STATUS_SUCCESS;
 }
 
+/* The adapter and target a monitor hangs off, as Windows 11 publishes them on the monitor device. */
+static const DEVPROPKEY DxgkpMonitorGpuLuidKey =
+    { { 0xca085853, 0x16ce, 0x48aa, { 0xb1, 0x14, 0xde, 0x9c, 0x72, 0x33, 0x42, 0x23 } }, 1 };
+static const DEVPROPKEY DxgkpMonitorOutputIdKey =
+    { { 0xca085853, 0x16ce, 0x48aa, { 0xb1, 0x14, 0xde, 0x9c, 0x72, 0x33, 0x42, 0x23 } }, 2 };
+
 static VOID
 DxgkpChildPublishMonitor(
     _In_ PDEVICE_OBJECT Pdo,
@@ -1988,6 +2181,7 @@ DxgkpChildPublishMonitor(
     PDXGK_CHILD_PDO_OBJECT Object = (PDXGK_CHILD_PDO_OBJECT)Pdo->DeviceExtension;
     UCHAR Edid[128 * (1 + DXGKP_EDID_MAX_EXTENSIONS)];
     ULONG EdidLength;
+    ULONG OutputId;
     HANDLE Key;
     NTSTATUS Status;
 
@@ -1995,6 +2189,18 @@ DxgkpChildPublishMonitor(
 
     if (ChildExt->Descriptor.ChildDeviceType != TypeVideoOutput)
         return;
+
+    ASSERT(ChildExt->ParentAdapter != NULL);
+    OutputId = ChildExt->Descriptor.ChildUid;
+    Status = IoSetDevicePropertyData(Pdo, &DxgkpMonitorGpuLuidKey, LOCALE_NEUTRAL, 0, DEVPROP_TYPE_INT64,
+                                     sizeof(ChildExt->ParentAdapter->AdapterLuid),
+                                     &ChildExt->ParentAdapter->AdapterLuid);
+    if (NT_SUCCESS(Status))
+        Status = IoSetDevicePropertyData(Pdo, &DxgkpMonitorOutputIdKey, LOCALE_NEUTRAL, 0, DEVPROP_TYPE_UINT32,
+                                         sizeof(OutputId), &OutputId);
+    if (!NT_SUCCESS(Status))
+        DXGKRNL_WARN("DxgkpChildPublishMonitor: monitor properties for ChildUid %lu: 0x%08lX\n",
+                     ChildExt->Descriptor.ChildUid, Status);
 
     Status = IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key);
     if (NT_SUCCESS(Status))
@@ -2346,6 +2552,7 @@ DxgkpChildPdoPnpDispatch(
                           ChildExt->Descriptor.ChildUid);
 
             BOOLEAN Delete = TRUE;
+            BOOLEAN Reconnect = FALSE;
 
             DxgkpChildWithdrawMonitor(DeviceObject);
             if (ChildExt->ParentAdapter != NULL)
@@ -2353,15 +2560,24 @@ DxgkpChildPdoPnpDispatch(
                 KIRQL OldIrql;
                 KeAcquireSpinLock(&ChildExt->ParentAdapter->ChildListLock,
                                   &OldIrql);
+                ASSERT(!(ChildExt->Reported && ChildExt->ReconnectPending));
                 if (ChildExt->DeviceObject == DeviceObject)
                 {
                     if (ChildExt->Reported)
+                    {
                         Delete = FALSE;
+                    }
                     else
+                    {
                         ChildExt->DeviceObject = NULL;
+                        Reconnect = ChildExt->ReconnectPending;
+                        ChildExt->ReconnectPending = FALSE;
+                    }
                 }
                 KeReleaseSpinLock(&ChildExt->ParentAdapter->ChildListLock,
                                   OldIrql);
+                if (Reconnect)
+                    IoInvalidateDeviceRelations(ChildExt->ParentAdapter->PhysicalDeviceObject, BusRelations);
             }
 
             Status = STATUS_SUCCESS;

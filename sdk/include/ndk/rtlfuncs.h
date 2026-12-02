@@ -450,6 +450,24 @@ RtlRealPredecessor(
     _In_ PRTL_SPLAY_LINKS Links
 );
 
+NTSYSAPI
+VOID
+NTAPI
+RtlRbInsertNodeEx(
+    _Inout_ PRTL_RB_TREE Tree,
+    _In_opt_ PRTL_BALANCED_NODE Parent,
+    _In_ BOOLEAN Right,
+    _Out_ PRTL_BALANCED_NODE Node
+);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlRbRemoveNode(
+    _Inout_ PRTL_RB_TREE Tree,
+    _Inout_ PRTL_BALANCED_NODE Node
+);
+
 #define RtlIsLeftChild(Links) \
     (RtlLeftChild(RtlParent(Links)) == (PRTL_SPLAY_LINKS)(Links))
 
@@ -782,6 +800,34 @@ RtlGetThreadErrorMode(
 );
 
 NTSYSAPI
+CHAR
+NTAPI
+RtlQueryProcessPlaceholderCompatibilityMode(
+    VOID
+);
+
+NTSYSAPI
+CHAR
+NTAPI
+RtlQueryThreadPlaceholderCompatibilityMode(
+    VOID
+);
+
+NTSYSAPI
+CHAR
+NTAPI
+RtlSetProcessPlaceholderCompatibilityMode(
+    _In_ CHAR Mode
+);
+
+NTSYSAPI
+CHAR
+NTAPI
+RtlSetThreadPlaceholderCompatibilityMode(
+    _In_ CHAR Mode
+);
+
+NTSYSAPI
 HANDLE
 NTAPI
 RtlGetCurrentTransaction(
@@ -1008,7 +1054,7 @@ RtlExtendHeap(
 
 _Success_(return != 0)
 NTSYSAPI
-BOOLEAN
+LOGICAL
 NTAPI
 RtlFreeHeap(
     _In_ HANDLE HeapHandle,
@@ -1778,7 +1824,6 @@ RtlReleasePrivilege(
     _In_ PVOID ReturnedState
 );
 
-#if (NTDDI_VERSION >= NTDDI_VISTA)
 
 NTSYSAPI
 NTSTATUS
@@ -1790,7 +1835,6 @@ RtlRemovePrivileges(
     _In_ ULONG PrivilegeCount
 );
 
-#endif /* (NTDDI_VERSION >= NTDDI_VISTA) */
 
 _IRQL_requires_max_(APC_LEVEL)
 NTSYSAPI
@@ -2996,6 +3040,18 @@ RtlCreateProcessParametersEx (
 NTSYSAPI
 NTSTATUS
 NTAPI
+RtlCreateProcessReflection(
+    _In_ HANDLE ProcessHandle,
+    _In_ ULONG Flags,
+    _In_opt_ PVOID StartRoutine,
+    _In_opt_ PVOID StartContext,
+    _In_opt_ HANDLE EventHandle,
+    _Out_opt_ PRTLP_PROCESS_REFLECTION_REFLECTION_INFORMATION ReflectionInformation
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
 RtlCreateUserProcess(
     _In_ PUNICODE_STRING ImageFileName,
     _In_ ULONG Attributes,
@@ -3014,7 +3070,7 @@ RtlCreateUserProcess(
  * The Win7+ variant has a completely different parameter layout that
  * ReactOS does not implement.
  */
-#if (NTDDI_VERSION >= NTDDI_WIN7) && !defined(__REACTOS__)
+#if !defined(__REACTOS__)
 NTSYSAPI
 NTSTATUS
 NTAPI
@@ -3197,7 +3253,6 @@ RtlIsProcessorFeaturePresent(
     _In_ ULONG ProcessorFeature
 );
 
-#if (NTDDI_VERSION >= NTDDI_WIN7)
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSYSAPI
 ULONG64
@@ -3205,7 +3260,6 @@ NTAPI
 RtlGetEnabledExtendedFeatures(
     _In_ ULONG64 FeatureMask
 );
-#endif
 
 
 //
@@ -3407,6 +3461,28 @@ RtlGetCurrentDirectory_U(
 );
 
 NTSYSAPI
+NTSTATUS
+NTAPI
+RtlGetSearchPath(
+    _Outptr_ PWSTR *Path
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+RtlGetExePath(
+    _In_z_ PCWSTR Name,
+    _Outptr_ PWSTR *Path
+);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlReleasePath(
+    _In_ PWSTR Path
+);
+
+NTSYSAPI
 ULONG
 NTAPI
 RtlGetFullPathName_U(
@@ -3416,18 +3492,16 @@ RtlGetFullPathName_U(
     _Out_opt_ PWSTR *ShortName
 );
 
-#if (NTDDI_VERSION >= NTDDI_WIN7)
 NTSYSAPI
 NTSTATUS
 NTAPI
 RtlGetFullPathName_UEx(
-    _In_ PWSTR FileName,
+    _In_ PCWSTR FileName,
     _In_ ULONG BufferLength,
-    _Out_ PWSTR Buffer,
+    _Out_writes_bytes_(BufferLength) PWSTR Buffer,
     _Out_opt_ PWSTR *FilePart,
-    _Out_opt_ RTL_PATH_TYPE *InputPathType
+    _Out_opt_ PULONG BytesRequired
     );
-#endif
 
 NTSTATUS
 NTAPI
@@ -5238,7 +5312,6 @@ NTAPI
 RtlSetActiveConsoleId(_In_ ULONG ActiveConsoleId);
 #endif
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA)
 //
 // Synchronization functions
 //
@@ -5276,7 +5349,6 @@ RtlSleepConditionVariableSRW(
     _Inout_ PRTL_SRWLOCK SRWLock,
     _In_opt_ PLARGE_INTEGER TimeOut,
     _In_ ULONG Flags);
-#endif
 
 //
 // Synchronization functions
@@ -5651,7 +5723,6 @@ RtlGetNativeSystemInformation(
     _Out_opt_ PULONG ReturnLength
 );
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA) || (DLL_EXPORT_VERSION >= _WIN32_WINNT_VISTA)
 
 NTSYSAPI
 VOID
@@ -5686,9 +5757,7 @@ RtlRunOnceComplete(
     _In_ ULONG Flags,
     _In_opt_ PVOID Context);
 
-#endif
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA) || (defined(__REACTOS__) && defined(_NTDLLBUILD_))
 /* Put NTSYSAPI back when this will be really exported. Only statically linked for now */
 // NTSYSAPI
 VOID
@@ -5830,9 +5899,7 @@ RtlIsValidLocaleName(
 // Flags for RtlLocaleNameToLcid / RtlLcidToLocaleName / RtlIsValidLocaleName
 #define RTL_LOCALE_ALLOW_NEUTRAL_NAMES 0x00000002 // Return locales like "en" or "de"
 
-#endif /* Win Vista or ReactOS Ntdll build */
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN7) || (defined(__REACTOS__) && defined(_NTDLLBUILD_))
 
 // NTSYSAPI
 BOOLEAN
@@ -5844,7 +5911,6 @@ BOOLEAN
 NTAPI
 RtlTryAcquireSRWLockExclusive(PRTL_SRWLOCK SRWLock);
 
-#endif /* Win7 or ReactOS Ntdll build */
 
 #endif // NTOS_MODE_USER
 

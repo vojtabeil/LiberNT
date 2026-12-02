@@ -42,6 +42,7 @@ struct key
     BCRYPT_KEY_HANDLE bcrypt_key;
 #ifdef __REACTOS__
     BOOL finalized;
+    BOOL imported; /* key material came from NCryptImportKey */
     WCHAR *name;
     DWORD flags;
     UCHAR iv[16];

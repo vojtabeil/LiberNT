@@ -32,8 +32,8 @@
 #ifdef __REACTOS__
 #include "winnls.h"
 #include "resource.h"
-#include <reactos/dwmframe.h>
-#include <reactos/colorscheme.h>
+#include <libernt/dwmframe.h>
+#include <libernt/colorscheme.h>
 #include <dwmapi.h>
 #endif
 
@@ -146,7 +146,11 @@ static DWORD query_reg_path (HKEY hKey, LPCWSTR lpszValue,
  *
  * Set the current active theme from the registry
  */
+#ifdef __REACTOS__
+static void UXTHEME_LoadTheme(BOOL bKeepActive)
+#else
 static void UXTHEME_LoadTheme(void)
+#endif
 {
     HKEY hKey;
     DWORD buffsize;
@@ -178,6 +182,17 @@ static void UXTHEME_LoadTheme(void)
     else
         TRACE("Failed to open theme registry key\n");
 
+#ifdef __REACTOS__
+    if (bThemeActive && bKeepActive &&
+        MSSTYLES_IsActiveTheme(szCurrentTheme,
+                               szCurrentColor[0] ? szCurrentColor : NULL,
+                               szCurrentSize[0] ? szCurrentSize : NULL,
+                               szCurrentColor, ARRAY_SIZE(szCurrentColor),
+                               szCurrentSize, ARRAY_SIZE(szCurrentSize)))
+    {
+        return;
+    }
+#endif
     if(bThemeActive) {
         /* Make sure the theme requested is actually valid */
         hr = MSSTYLES_OpenThemeFile(szCurrentTheme,
@@ -382,10 +397,9 @@ static void UXTHEME_SaveUnthemedSystemMetrics(struct system_metrics *metrics)
  * loaded.
  * For efficiency reasons, only the last SystemParametersInfoW sets
  * SPIF_SENDWININICHANGE */
-static void UXTHEME_SaveSystemMetrics(struct system_metrics *metrics, BOOL send_syscolor_change)
+static void UXTHEME_SaveSystemColors(const struct system_metrics *metrics)
 {
-    int i, length, index[NUM_SYS_COLORS];
-    DPI_AWARENESS_CONTEXT old_context;
+    int i, length;
     WCHAR string[13];
     HKEY hkey;
 
@@ -402,6 +416,14 @@ static void UXTHEME_SaveSystemMetrics(struct system_metrics *metrics, BOOL send_
         }
         RegCloseKey(hkey);
     }
+}
+
+static void UXTHEME_SaveSystemMetrics(struct system_metrics *metrics, BOOL send_syscolor_change)
+{
+    int i, index[NUM_SYS_COLORS];
+    DPI_AWARENESS_CONTEXT old_context;
+
+    UXTHEME_SaveSystemColors(metrics);
 
     if (send_syscolor_change)
     {
@@ -540,7 +562,11 @@ void UXTHEME_InitSystem(HINSTANCE hInst)
     atDialogBrush        = GlobalAddAtomW(L"wine_dialog_brush");
     atDialogHook         = GlobalAddAtomW(L"uxtheme_dlg_hook");
 
+#ifdef __REACTOS__
+    UXTHEME_LoadTheme(FALSE);
+#else
     UXTHEME_LoadTheme();
+#endif
 #ifndef __REACTOS__
     ThemeHooksInstall();
 #endif
@@ -570,9 +596,14 @@ void UXTHEME_UninitSystem(void)
 void UXTHEME_ReloadTheme(BOOL load)
 {
     if (load)
-        UXTHEME_LoadTheme();
+        UXTHEME_LoadTheme(FALSE);
     else
         MSSTYLES_SetActiveTheme(NULL, FALSE);
+}
+
+void UXTHEME_LoadThemeIfChanged(void)
+{
+    UXTHEME_LoadTheme(TRUE);
 }
 #endif
 
@@ -724,10 +755,43 @@ void UXTHEME_ClearNonClientLiquidProperties(HWND hwnd)
     UXTHEME_ClearLiquidProperties(hwnd, DWM_BACKDROP_REGION_NONCLIENT);
 }
 
-static BOOL UXTHEME_UseLightClasses(LPCWSTR classList, DWORD flags)
+enum
+{
+    PreferredAppModeDefault,
+    PreferredAppModeAllowDark,
+    PreferredAppModeForceDark,
+    PreferredAppModeForceLight,
+    PreferredAppModeMax
+};
+
+BOOLEAN WINAPI ShouldAppsUseDarkMode(void);
+
+static LONG g_PreferredAppMode = PreferredAppModeDefault;
+static const WCHAR szAllowDarkModeProp[] = L"ReactOS.UxTheme.AllowDarkMode";
+
+static BOOL UXTHEME_AppUsesDarkContent(HWND hwnd)
+{
+    LONG Mode = ReadAcquire(&g_PreferredAppMode);
+    HWND Root;
+
+    if (Mode != PreferredAppModeForceDark && !(Mode == PreferredAppModeAllowDark && ShouldAppsUseDarkMode()))
+        return FALSE;
+    if (!hwnd)
+        return TRUE;
+    if (GetPropW(hwnd, szAllowDarkModeProp))
+        return TRUE;
+    Root = GetAncestor(hwnd, GA_ROOT);
+    return Root && Root != hwnd && GetPropW(Root, szAllowDarkModeProp);
+}
+
+static BOOL UXTHEME_UseLightClasses(HWND hwnd, LPCWSTR classList, DWORD flags)
 {
     if ((flags & OTD_NONCLIENT) && !lstrcmpiW(classList, L"WINDOW"))
         return DwmSettingsReadColorScheme() == DWM_COLOR_SCHEME_LIGHT;
+    if (ReadAcquire(&g_PreferredAppMode) == PreferredAppModeForceLight)
+        return TRUE;
+    if (UXTHEME_AppUsesDarkContent(hwnd))
+        return FALSE;
     return UXTHEME_UsesDefaultSysColors();
 }
 
@@ -912,7 +976,7 @@ static HTHEME open_theme_data(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT
 #ifdef __REACTOS__
         if (pszUseClassList)
             hTheme = MSSTYLES_OpenThemeClassForApp(pszAppName,
-                                                   UXTHEME_UseLightClasses(pszUseClassList, flags) ?
+                                                   UXTHEME_UseLightClasses(hwnd, pszUseClassList, flags) ?
                                                    L"ContentLight" : NULL,
                                                    pszUseClassList, dpi);
 #else
@@ -1054,9 +1118,19 @@ HRESULT WINAPI GetCurrentThemeName(LPWSTR pszThemeFileName, int dwMaxNameChars,
 {
     if(!bThemeActive)
         return E_PROP_ID_UNSUPPORTED;
+#ifdef __REACTOS__
+    if((pszThemeFileName && (dwMaxNameChars < 0 || (dwMaxNameChars > 0 && dwMaxNameChars <= lstrlenW(szCurrentTheme)))) ||
+       (pszColorBuff && (cchMaxColorChars < 0 || (cchMaxColorChars > 0 && cchMaxColorChars <= lstrlenW(szCurrentColor)))) ||
+       (pszSizeBuff && (cchMaxSizeChars < 0 || (cchMaxSizeChars > 0 && cchMaxSizeChars <= lstrlenW(szCurrentSize)))))
+        return E_NOT_SUFFICIENT_BUFFER;
+    if(pszThemeFileName && dwMaxNameChars > 0) lstrcpynW(pszThemeFileName, szCurrentTheme, dwMaxNameChars);
+    if(pszColorBuff && cchMaxColorChars > 0) lstrcpynW(pszColorBuff, szCurrentColor, cchMaxColorChars);
+    if(pszSizeBuff && cchMaxSizeChars > 0) lstrcpynW(pszSizeBuff, szCurrentSize, cchMaxSizeChars);
+#else
     if(pszThemeFileName) lstrcpynW(pszThemeFileName, szCurrentTheme, dwMaxNameChars);
     if(pszColorBuff) lstrcpynW(pszColorBuff, szCurrentColor, cchMaxColorChars);
     if(pszSizeBuff) lstrcpynW(pszSizeBuff, szCurrentSize, cchMaxSizeChars);
+#endif
     return S_OK;
 }
 
@@ -1117,7 +1191,11 @@ BOOL WINAPI IsThemePartDefined(HTHEME hTheme, int iPartId, int iStateId)
     }
 
     SetLastError(NO_ERROR);
+#ifdef __REACTOS__
+    return iPartId > 0 && !iStateId && MSSTYLES_FindPart(hTheme, iPartId);
+#else
     return !iStateId && MSSTYLES_FindPart(hTheme, iPartId);
+#endif
 }
 
 /***********************************************************************
@@ -1221,6 +1299,13 @@ HRESULT WINAPI OpenThemeFile(LPCWSTR pszThemeFileName, LPCWSTR pszColorName,
     TRACE("(%s,%s,%s,%p,%ld)\n", debugstr_w(pszThemeFileName),
           debugstr_w(pszColorName), debugstr_w(pszSizeName),
           hThemeFile, unknown);
+#ifdef __REACTOS__
+    if (!hThemeFile)
+        return E_POINTER;
+    *hThemeFile = NULL;
+    if (!pszThemeFileName)
+        return E_POINTER;
+#endif
     return MSSTYLES_OpenThemeFile(pszThemeFileName, pszColorName, pszSizeName, (PTHEME_FILE*)hThemeFile);
 }
 
@@ -1292,7 +1377,12 @@ HRESULT WINAPI ApplyTheme(HTHEMEFILE hThemeFile, char *unknown, HWND hWnd)
  *      ReapplyThemeSysMetrics                             (UXTHEME.@)
  *
  * Reapply the active theme's system colors to the live color table and
- * persist the resulting metrics, without a full theme activation
+ * persist them, without a full theme activation. Only the colors and the
+ * flat-menu flag come from the theme here: the non-client metrics and fonts
+ * are the per-user values already loaded at logon, and setting them again
+ * with SPI_SETNONCLIENTMETRICS would recalculate the frame of every window
+ * with a synchronous SetWindowPos, which a Windows logon never does and
+ * which waits on any window owner that is not pumping messages
  */
 HRESULT WINAPI ReapplyThemeSysMetrics(VOID)
 {
@@ -1311,7 +1401,11 @@ HRESULT WINAPI ReapplyThemeSysMetrics(VOID)
     }
 
     if (UXTHEME_GetSystemMetrics(&metrics))
-        UXTHEME_SaveSystemMetrics(&metrics, FALSE);
+    {
+        UXTHEME_SaveSystemColors(&metrics);
+        SystemParametersInfoW(SPI_SETFLATMENU, 0, (void *)(INT_PTR)metrics.flat_menu,
+                              SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    }
 
     return S_OK;
 }
@@ -1694,8 +1788,17 @@ BOOLEAN WINAPI ShouldAppsUseDarkMode(void)
  */
 BOOLEAN WINAPI AllowDarkModeForWindow(HWND hwnd, BOOLEAN allow)
 {
-    FIXME("%p %d: stub\n", hwnd, allow);
-    return FALSE;
+    TRACE("%p %d\n", hwnd, allow);
+
+    if (!IsWindow(hwnd))
+    {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (allow)
+        return SetPropW(hwnd, szAllowDarkModeProp, (HANDLE)1);
+    RemovePropW(hwnd, szAllowDarkModeProp);
+    return TRUE;
 }
 
 /**********************************************************************
@@ -1704,8 +1807,14 @@ BOOLEAN WINAPI AllowDarkModeForWindow(HWND hwnd, BOOLEAN allow)
  */
 int WINAPI SetPreferredAppMode(int app_mode)
 {
-    FIXME("%d: stub\n", app_mode);
-    return 0;
+    TRACE("%d\n", app_mode);
+
+    if (app_mode < PreferredAppModeDefault || app_mode >= PreferredAppModeMax)
+    {
+        /* FIXME: the Windows result for an out-of-range mode is not known; the mode is kept */
+        return ReadAcquire(&g_PreferredAppMode);
+    }
+    return InterlockedExchange(&g_PreferredAppMode, app_mode);
 }
 
 /**********************************************************************
@@ -1723,8 +1832,9 @@ void WINAPI FlushMenuThemes(void)
  */
 BOOLEAN WINAPI IsDarkModeAllowedForWindow(HWND hwnd)
 {
-    FIXME("%p: stub\n", hwnd);
-    return FALSE;
+    TRACE("%p\n", hwnd);
+
+    return IsWindow(hwnd) && GetPropW(hwnd, szAllowDarkModeProp) != NULL;
 }
 
 /**********************************************************************

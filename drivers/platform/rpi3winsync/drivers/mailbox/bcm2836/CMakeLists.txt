@@ -30,13 +30,13 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
         -Wno-unused-but-set-variable)
 endif()
 
-target_link_libraries(rpiq ntoskrnl_vista libcntpr ${PSEH_LIB})
+target_link_libraries(rpiq libcntpr ${PSEH_LIB})
 add_importlibs(rpiq ntoskrnl hal)
 
 add_cd_file(TARGET rpiq DESTINATION reactos/system32/drivers FOR all)
 
 # StampInf normally expands the architecture token in the synchronized INF.
-# Generate the equivalent ReactOS ARM64 install metadata in the output tree.
+# Generate the equivalent ReactOS ARM install metadata in the output tree.
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rpiq.inf.in" CONTENT [=[
 [Version]
 Signature = "$Windows NT$"
@@ -48,11 +48,17 @@ Provider = %ProviderString%
 DefaultDestDir = 12
 
 [Manufacturer]
-%MSFT% = Standard,NTarm64
+%MSFT% = Standard,NTarm,NTarm64
+
+[Standard.NTarm]
+%rpiq.DeviceDesc% = rpiq_Device, ACPI\BCM2849
+%rpiq.DeviceDesc% = rpiq_Device, ACPI\RPIQ
+%rpiq.DeviceDesc% = rpiq_Device, FDT\brcm_bcm2835-mbox
 
 [Standard.NTarm64]
 %rpiq.DeviceDesc% = rpiq_Device, ACPI\BCM2849
 %rpiq.DeviceDesc% = rpiq_Device, ACPI\RPIQ
+%rpiq.DeviceDesc% = rpiq_Device, FDT\brcm_bcm2835-mbox
 
 [rpiq_Device.NT]
 CopyFiles = Drivers_Dir

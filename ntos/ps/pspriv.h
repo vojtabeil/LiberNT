@@ -89,7 +89,23 @@ PspCreateImageProcess(
     _In_ PVOID Section,
     _In_opt_ HANDLE DebugPort,
     _In_opt_ const HANDLE *HandleList,
-    _In_ SIZE_T HandleCount);
+    _In_ SIZE_T HandleCount,
+    _In_ ULONGLONG MitigationOptions);
+
+typedef NTSTATUS (NTAPI *PPSP_LOOKUP_BY_ID)(
+    _In_ PCLIENT_ID ClientId,
+    _Out_ PVOID *Object);
+
+NTSTATUS
+NTAPI
+PspOpenObjectByIdOrName(
+    _Out_ PHANDLE ObjectHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_opt_ PCLIENT_ID ClientId,
+    _In_ POBJECT_TYPE ObjectType,
+    _In_ ACCESS_MASK AllAccess,
+    _In_ PPSP_LOOKUP_BY_ID Lookup);
 
 NTSTATUS
 NTAPI
@@ -215,6 +231,7 @@ PspAllocateProcess(
     _In_opt_ PVOID Section,
     _In_opt_ PACCESS_TOKEN Token,
     _In_ ULONG Flags,
+    _In_ ULONGLONG MitigationOptions,
     _Outptr_ PEPROCESS *NewProcess);
 
 NTSTATUS

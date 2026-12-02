@@ -47,16 +47,12 @@ MiControlReadPages(
     _In_opt_ PVOID Context,
     _In_ ULONG64 Offset,
     _In_ const ULONG *Frames,
-    _In_ ULONG PageCount)
+    _In_ ULONG PageCount,
+    _Out_ PULONG Transferred)
 {
     PMI_CONTROL_AREA Control = Context;
-    ULONG Transferred;
-    NTSTATUS Status;
 
-    Status = MiPagingIoFrames(Control->FileObject, Offset, Frames, PageCount, FALSE, &Transferred);
-    if (NT_SUCCESS(Status) && Transferred != PageCount * PAGE_SIZE)
-        return STATUS_END_OF_FILE;
-    return Status;
+    return MiPagingIoFrames(Control->FileObject, Offset, Frames, PageCount, FALSE, Transferred);
 }
 
 NTSTATUS
@@ -87,7 +83,7 @@ MiControlWriteFrames(
     PMI_CONTROL_AREA Control = Context;
     ULONG Transferred;
 
-    if (PageCount == 0 || PageCount > MI_MAX_FILE_WRITE_PAGES ||
+    if (PageCount == 0 || PageCount > MI_MAX_FILE_FLUSH_PAGES ||
         Length <= (PageCount - 1) * PAGE_SIZE || Length > PageCount * PAGE_SIZE)
         return STATUS_INVALID_PARAMETER;
 

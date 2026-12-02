@@ -104,8 +104,26 @@ static VOID TestQueueOrderAndDepth(VOID)
     { ULONG Observed = DxgkFlipCoreQueuedCount(&Queue); ok_eq_ulong(Observed, 0UL); }
 }
 
+static VOID TestScanoutStatus(VOID)
+{
+    { NTSTATUS Observed = DxgkFlipCoreScanoutStatus(STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE); ok_eq_hex(Observed, STATUS_GRAPHICS_PRESENT_OCCLUDED); }
+    { NTSTATUS Observed = DxgkFlipCoreScanoutStatus(STATUS_GRAPHICS_PRESENT_OCCLUDED); ok_eq_hex(Observed, STATUS_GRAPHICS_PRESENT_OCCLUDED); }
+    { NTSTATUS Observed = DxgkFlipCoreScanoutStatus(STATUS_SUCCESS); ok_eq_hex(Observed, STATUS_SUCCESS); }
+    { NTSTATUS Observed = DxgkFlipCoreScanoutStatus(STATUS_DEVICE_REMOVED); ok_eq_hex(Observed, STATUS_DEVICE_REMOVED); }
+}
+
+static VOID TestCompositorOcclusion(VOID)
+{
+    ok_bool_true(DxgkFlipCoreCompositorOccluded(FALSE, TRUE), "another device's exclusive ownership");
+    ok_bool_false(DxgkFlipCoreCompositorOccluded(TRUE, TRUE), "the compositor's own exclusive ownership");
+    ok_bool_false(DxgkFlipCoreCompositorOccluded(FALSE, FALSE), "another device's shared ownership");
+    ok_bool_false(DxgkFlipCoreCompositorOccluded(TRUE, FALSE), "the compositor's own shared ownership");
+}
+
 START_TEST(DxgkFlipQueue)
 {
+    TestScanoutStatus();
+    TestCompositorOcclusion();
     TestSourceOwnership();
     TestImmediateFlip();
     TestIntervalPacing();

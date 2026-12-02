@@ -921,6 +921,7 @@ W32KAPI HDC     WINAPI NtUserGetWindowDC( HWND hwnd );
 W32KAPI ULONG   WINAPI NtUserGetWindowDpiAwarenessContext( HWND hwnd );
 W32KAPI LONG    WINAPI NtUserGetWindowDpiHostingBehavior( HWND hwnd );
 W32KAPI BOOL    WINAPI NtUserGetWindowDisplayAffinity( HWND hwnd, DWORD *affinity );
+W32KAPI BOOL    WINAPI NtUserSetWindowDisplayAffinity( HWND hwnd, DWORD affinity );
 W32KAPI BOOL    WINAPI NtUserGetWindowPlacement( HWND hwnd, WINDOWPLACEMENT *placement );
 W32KAPI int     WINAPI NtUserGetWindowRgnEx( HWND hwnd, HRGN hrgn, UINT unk );
 W32KAPI BOOL    WINAPI NtUserHideCaret( HWND hwnd );
@@ -929,6 +930,7 @@ W32KAPI NTSTATUS WINAPI NtUserInitializeClientPfnArrays( const ntuser_client_fun
                                                          const ntuser_client_func_ptr *client_procsW,
                                                          const ntuser_client_func_ptr *client_workers, HINSTANCE user_module );
 W32KAPI BOOL    WINAPI NtUserInitializeTouchInjection( UINT max_count, UINT mode );
+W32KAPI BOOL    WINAPI NtUserInjectTouchInput( UINT32 count, const POINTER_TOUCH_INFO *contacts );
 W32KAPI HICON   WINAPI NtUserInternalGetWindowIcon( HWND hwnd, UINT type );
 W32KAPI INT     WINAPI NtUserInternalGetWindowText( HWND hwnd, WCHAR *text, INT count );
 W32KAPI BOOL    WINAPI NtUserIsChildWindowDpiMessageEnabled( HWND hwnd );
@@ -1003,6 +1005,8 @@ W32KAPI HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor );
 W32KAPI BOOL    WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNICODE_STRING *res_name,
                                                 struct cursoricon_desc *desc );
 W32KAPI BOOL    WINAPI NtUserSetCursorPos( INT x, INT y );
+W32KAPI LONG    WINAPI NtUserSetDisplayConfig( UINT32 path_count, DISPLAYCONFIG_PATH_INFO *paths, UINT32 mode_count,
+                                               DISPLAYCONFIG_MODE_INFO *modes, UINT32 flags );
 W32KAPI HWND    WINAPI NtUserSetFocus( HWND hwnd );
 W32KAPI BOOL    WINAPI NtUserSetForegroundWindow( HWND hwnd );
 W32KAPI void    WINAPI NtUserSetInternalWindowPos( HWND hwnd, UINT cmd, RECT *rect, POINT *pt );

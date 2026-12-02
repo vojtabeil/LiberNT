@@ -185,7 +185,7 @@ function(add_cd_file)
         endforeach()
         # manage dependency
         if(_CD_TARGET AND NOT _CD_OPTIONAL)
-            add_dependencies(bootcd ${_CD_TARGET} registry_inf)
+            add_dependencies(liberntiso ${_CD_TARGET} registry_inf)
         endif()
     endif() #end bootcd
 
@@ -194,7 +194,7 @@ function(add_cd_file)
     if(NOT __cd EQUAL -1)
         # manage dependency
         if(_CD_TARGET AND NOT _CD_OPTIONAL)
-            add_dependencies(bootcd ${_CD_TARGET} registry_inf)
+            add_dependencies(liberntiso ${_CD_TARGET} registry_inf)
             add_dependencies(livecd_files ${_CD_TARGET} registry_inf)
         endif()
         foreach(item ${_CD_FILE})
@@ -214,7 +214,7 @@ function(add_cd_file)
     if(NOT __cd EQUAL -1)
         # manage dependency
         if(_CD_TARGET AND NOT _CD_OPTIONAL)
-            add_dependencies(preinstall_partition ${_CD_TARGET} registry_inf)
+            add_dependencies(preinstall_files ${_CD_TARGET} registry_inf)
         endif()
         foreach(item ${_CD_FILE})
             if(_CD_NAME_ON_CD)
@@ -229,7 +229,7 @@ function(add_cd_file)
 endfunction()
 
 function(create_txtsetup_sif)
-    set(_source ${REACTOS_SOURCE_DIR}/boot/bootdata/txtsetup.sif)
+    set(_source ${REACTOS_SOURCE_DIR}/image/data/txtsetup.sif)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_source})
 
     file(GENERATE
@@ -409,15 +409,13 @@ endif()
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
     function(concatenate_files _output _file1)
-        file(TO_NATIVE_PATH "${_output}" _real_output)
-        file(TO_NATIVE_PATH "${_file1}" _file_list)
+        set(_file_list "$<SHELL_PATH:${_file1}>")
         foreach(_file ${ARGN})
-            file(TO_NATIVE_PATH "${_file}" _real_file)
-            set(_file_list "${_file_list} + ${_real_file}")
+            set(_file_list "${_file_list} + $<SHELL_PATH:${_file}>")
         endforeach()
         add_custom_command(
             OUTPUT ${_output}
-            COMMAND cmd.exe /C "copy /Y /B ${_file_list} ${_real_output} > nul"
+            COMMAND cmd.exe /C "copy /Y /B ${_file_list} $<SHELL_PATH:${_output}> > nul"
             DEPENDS ${_file1} ${ARGN})
     endfunction()
 else()
@@ -491,7 +489,16 @@ endfunction()
 function(add_kernel_ubsan TARGET)
     if(ENABLE_KERNEL_UBSAN)
         target_compile_options(${TARGET} PRIVATE
-            "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=shift,integer-divide-by-zero,signed-integer-overflow,bounds,bool,enum,vla-bound,builtin,float-cast-overflow,nonnull-attribute,returns-nonnull-attribute;-fno-autolink>")
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=shift,integer-divide-by-zero,signed-integer-overflow,bounds,bool,enum,vla-bound,builtin,float-cast-overflow,nonnull-attribute,returns-nonnull-attribute,pointer-overflow;-fno-autolink>")
+        target_compile_definitions(${TARGET} PRIVATE KERNEL_UBSAN)
+        if(KERNEL_UBSAN_NULL)
+            target_compile_options(${TARGET} PRIVATE
+                "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=null;-fno-autolink>")
+        endif()
+        if(KERNEL_UBSAN_ALIGNMENT)
+            target_compile_options(${TARGET} PRIVATE
+                "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=alignment;-fno-autolink>")
+        endif()
     endif()
 endfunction()
 
@@ -565,8 +572,15 @@ if(ENABLE_KERNEL_UBSAN)
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL add_kernel_library_ubsan)
 endif()
 
+set(LIBERNT_CODESIGN_CERT "" CACHE FILEPATH "Certificate that signs the built modules")
+set(LIBERNT_CODESIGN_KEY "" CACHE FILEPATH "Private key that signs the built modules")
+if(LIBERNT_CODESIGN_CERT AND LIBERNT_CODESIGN_KEY)
+    find_program(OSSLSIGNCODE_PROGRAM osslsigncode REQUIRED)
+    find_program(CODESIGN_PYTHON_EXECUTABLE NAMES python3 python REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+endif()
+
 function(set_module_type MODULE TYPE)
-    cmake_parse_arguments(__module "UNICODE" "IMAGEBASE;KMDF_VERSION;KMDF_MINIMUM_VERSION" "ENTRYPOINT" ${ARGN})
+    cmake_parse_arguments(__module "UNICODE;ANYHOST;HOSTBOUND" "IMAGEBASE;KMDF_VERSION;KMDF_MINIMUM_VERSION" "ENTRYPOINT" ${ARGN})
 
     if(__module_UNPARSED_ARGUMENTS)
         message(STATUS "set_module_type : unparsed arguments ${__module_UNPARSED_ARGUMENTS}, module : ${MODULE}")
@@ -608,8 +622,24 @@ function(set_module_type MODULE TYPE)
         endif()
     endif()
 
+    if(TYPE MATCHES "^(win32cui|win32gui|win32dll|win32ocx|cpl)$" AND NOT __module_HOSTBOUND AND
+       (__module_ANYHOST OR CMAKE_CURRENT_SOURCE_DIR MATCHES "/modules/rostests(/|$)"))
+        target_sources(${MODULE} PRIVATE $<TARGET_OBJECTS:libernt_anyhost>)
+    endif()
+
     # Set entry point
-    if(__module_ENTRYPOINT OR (__module_ENTRYPOINT STREQUAL "0"))
+    if(TYPE MATCHES "^(win32dll|win32ocx|cpl)$" AND (__module_ENTRYPOINT OR (__module_ENTRYPOINT STREQUAL "0")) AND
+       (__module_HOSTBOUND OR NOT (__module_ANYHOST OR CMAKE_CURRENT_SOURCE_DIR MATCHES "/modules/rostests(/|$)")) AND
+       NOT MODULE MATCHES "^ntdll")
+        add_library(${MODULE}_hostentry OBJECT ${REACTOS_SOURCE_DIR}/sdk/lib/crt/startup/hostentry.c)
+        add_dependencies(${MODULE}_hostentry psdk)
+        list(GET __module_ENTRYPOINT 0 _host_entry)
+        if(NOT _host_entry STREQUAL "0")
+            target_compile_definitions(${MODULE}_hostentry PRIVATE LIBERNT_HOST_ENTRY=${_host_entry})
+        endif()
+        target_sources(${MODULE} PRIVATE $<TARGET_OBJECTS:${MODULE}_hostentry> $<TARGET_OBJECTS:libernt_hostcheck>)
+        set_entrypoint(${MODULE} __libernt_host_entry 12)
+    elseif(__module_ENTRYPOINT OR (__module_ENTRYPOINT STREQUAL "0"))
         set_entrypoint(${MODULE} ${__module_ENTRYPOINT})
     elseif(${TYPE} STREQUAL nativecui)
         set_entrypoint(${MODULE} NtProcessStartup 4)
@@ -1005,7 +1035,7 @@ function(create_registry_hives)
 
     find_program(MKCOMREG_PYTHON_EXECUTABLE NAMES python3 python REQUIRED NO_CMAKE_FIND_ROOT_PATH)
     set(_syssetup_inf ${CMAKE_SOURCE_DIR}/media/inf/syssetup.inf)
-    set(_comreg_code_inf ${CMAKE_SOURCE_DIR}/boot/bootdata/comreg_code.inf)
+    set(_comreg_code_inf ${CMAKE_SOURCE_DIR}/image/data/comreg_code.inf)
     set(_comreg_inf ${CMAKE_BINARY_DIR}/boot/bootdata/comreg.inf)
     set(_comreg_list ${CMAKE_BINARY_DIR}/boot/bootdata/comreg_modules-$<CONFIG>.txt)
     get_property(_comreg_targets GLOBAL PROPERTY CI_SYSTEM_TARGETS)
@@ -1040,17 +1070,17 @@ function(create_registry_hives)
     # LiveCD hives
     list(APPEND _livecd_inf_files
         ${_registry_inf}
-        ${CMAKE_SOURCE_DIR}/boot/bootdata/livecd.inf
-        ${CMAKE_SOURCE_DIR}/boot/bootdata/caroots.inf)
+        ${CMAKE_SOURCE_DIR}/image/data/livecd.inf
+        ${CMAKE_SOURCE_DIR}/image/data/caroots.inf)
     if(REACTOS_USE_XPDM AND (SARCH STREQUAL "xbox"))
         list(APPEND _livecd_inf_files
-            ${CMAKE_SOURCE_DIR}/boot/bootdata/hiveinst_xbox.inf)
+            ${CMAKE_SOURCE_DIR}/image/data/hiveinst_xbox.inf)
     elseif(REACTOS_USE_XPDM AND (SARCH STREQUAL "pc98"))
         list(APPEND _livecd_inf_files
-            ${CMAKE_SOURCE_DIR}/boot/bootdata/hiveinst_pc98.inf)
+            ${CMAKE_SOURCE_DIR}/image/data/hiveinst_pc98.inf)
     else()
         list(APPEND _livecd_inf_files
-            ${CMAKE_SOURCE_DIR}/boot/bootdata/hiveinst.inf)
+            ${CMAKE_SOURCE_DIR}/image/data/hiveinst.inf)
     endif()
     foreach(_livecd_extra_registry_inf IN LISTS LIVECD_EXTRA_REGISTRY_INF)
         if(_livecd_extra_registry_inf STREQUAL "")
@@ -1061,9 +1091,9 @@ function(create_registry_hives)
     endforeach()
     list(APPEND _livecd_inf_files ${_comreg_inf})
     list(APPEND _livecd_inf_files
-        ${CMAKE_SOURCE_DIR}/boot/bootdata/app_launcher.inf)
+        ${CMAKE_SOURCE_DIR}/image/data/app_launcher.inf)
     if(ENABLE_WOW64)
-        list(APPEND _livecd_inf_files ${CMAKE_SOURCE_DIR}/boot/bootdata/hivewow64_live.inf)
+        list(APPEND _livecd_inf_files ${CMAKE_SOURCE_DIR}/image/data/hivewow64_live.inf)
     endif()
 
     add_custom_command(
@@ -1097,23 +1127,23 @@ function(create_registry_hives)
 
     list(APPEND _preinstall_inf_files
         ${_registry_inf}
-        ${CMAKE_SOURCE_DIR}/boot/bootdata/preinstall.inf
-        ${CMAKE_SOURCE_DIR}/boot/bootdata/caroots.inf)
+        ${CMAKE_SOURCE_DIR}/image/data/preinstall.inf
+        ${CMAKE_SOURCE_DIR}/image/data/caroots.inf)
     list(APPEND _preinstall_inf_files
-        ${CMAKE_SOURCE_DIR}/boot/bootdata/app_launcher.inf)
+        ${CMAKE_SOURCE_DIR}/image/data/app_launcher.inf)
     if(REACTOS_USE_XPDM AND (SARCH STREQUAL "xbox"))
         list(APPEND _preinstall_inf_files
-            ${CMAKE_SOURCE_DIR}/boot/bootdata/hiveinst_xbox.inf)
+            ${CMAKE_SOURCE_DIR}/image/data/hiveinst_xbox.inf)
     elseif(REACTOS_USE_XPDM AND (SARCH STREQUAL "pc98"))
         list(APPEND _preinstall_inf_files
-            ${CMAKE_SOURCE_DIR}/boot/bootdata/hiveinst_pc98.inf)
+            ${CMAKE_SOURCE_DIR}/image/data/hiveinst_pc98.inf)
     else()
         list(APPEND _preinstall_inf_files
-            ${CMAKE_SOURCE_DIR}/boot/bootdata/hiveinst.inf)
+            ${CMAKE_SOURCE_DIR}/image/data/hiveinst.inf)
     endif()
     list(APPEND _preinstall_inf_files ${_comreg_inf})
     if(ENABLE_WOW64)
-        list(APPEND _preinstall_inf_files ${CMAKE_SOURCE_DIR}/boot/bootdata/hivewow64_live.inf)
+        list(APPEND _preinstall_inf_files ${CMAKE_SOURCE_DIR}/image/data/hivewow64_live.inf)
     endif()
     get_property(_preinstall_registry_infs GLOBAL PROPERTY PREINSTALL_REGISTRY_INF_LIST)
     list(APPEND _preinstall_inf_files ${_preinstall_registry_infs})
@@ -1149,8 +1179,8 @@ function(create_registry_hives)
     if(NOT _bootloader_uefi AND (NOT ARCH STREQUAL "i386" OR NOT (SARCH STREQUAL "pc98" OR SARCH STREQUAL "xbox")))
         add_custom_command(
             OUTPUT ${CMAKE_BINARY_DIR}/boot/bootdata/BCD
-            COMMAND native-mkhive -h:BCD -u -d:${CMAKE_BINARY_DIR}/boot/bootdata ${CMAKE_BINARY_DIR}/boot/bootdata/hivebcd_utf16.inf
-            DEPENDS native-mkhive ${CMAKE_BINARY_DIR}/boot/bootdata/hivebcd_utf16.inf)
+            COMMAND native-mkhive -h:BCD -u -d:${CMAKE_BINARY_DIR}/boot/bootdata ${CMAKE_BINARY_DIR}/image/data/hivebcd_utf16.inf
+            DEPENDS native-mkhive ${CMAKE_BINARY_DIR}/image/data/hivebcd_utf16.inf)
 
         add_custom_target(bcd_hive
             DEPENDS ${CMAKE_BINARY_DIR}/boot/bootdata/BCD)

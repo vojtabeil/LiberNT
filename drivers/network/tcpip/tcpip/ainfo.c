@@ -7,6 +7,7 @@
  */
 
 #include "precomp.h"
+#include <libernt/drivers/qosmark.h>
 
 TDI_STATUS SetAddressFileInfo(TDIObjectID *ID,
                               PADDRESS_FILE AddrFile,
@@ -85,6 +86,16 @@ TDI_STATUS SetAddressFileInfo(TDIObjectID *ID,
 
          return TDI_SUCCESS;
 
+      case AO_OPTION_UDP_CONNRESET:
+         if (BufferSize < sizeof(ULONG))
+             return TDI_INVALID_PARAMETER;
+
+         LockObject(AddrFile);
+         AddrFile->NoPortUnreachable = (*(PULONG)Buffer == 0);
+         UnlockObject(AddrFile);
+
+         return TDI_SUCCESS;
+
       case AO_OPTION_UDP_SEND_MSG_SIZE:
          if (BufferSize < sizeof(ULONG))
              return TDI_INVALID_PARAMETER;
@@ -100,6 +111,10 @@ TDI_STATUS SetAddressFileInfo(TDIObjectID *ID,
       case AO_OPTION_IP_RECVTOS:
       case AO_OPTION_IP_RECVECN:
       case AO_OPTION_IP_RECVDSTADDR:
+      case AO_OPTION_IPV6_PKTINFO:
+      case AO_OPTION_IPV6_RECVHOPLIMIT:
+      case AO_OPTION_IPV6_RECVTCLASS:
+      case AO_OPTION_IPV6_RECVECN:
       {
          BOOLEAN Enable;
 
@@ -114,6 +129,10 @@ TDI_STATUS SetAddressFileInfo(TDIObjectID *ID,
             case AO_OPTION_IP_RECVTTL: AddrFile->RecvTtl = Enable; break;
             case AO_OPTION_IP_RECVTOS: AddrFile->RecvTos = Enable; break;
             case AO_OPTION_IP_RECVECN: AddrFile->RecvEcn = Enable; break;
+            case AO_OPTION_IPV6_PKTINFO: AddrFile->RecvPktInfo6 = Enable; break;
+            case AO_OPTION_IPV6_RECVHOPLIMIT: AddrFile->RecvHopLimit6 = Enable; break;
+            case AO_OPTION_IPV6_RECVTCLASS: AddrFile->RecvTclass6 = Enable; break;
+            case AO_OPTION_IPV6_RECVECN: AddrFile->RecvEcn6 = Enable; break;
             default: AddrFile->RecvDstAddr = Enable; break;
          }
          UnlockObject(AddrFile);
@@ -135,6 +154,19 @@ TDI_STATUS SetAddressFileInfo(TDIObjectID *ID,
 
          LockObject(AddrFile);
          AddrFile->TTL = *((PUCHAR)Buffer);
+         UnlockObject(AddrFile);
+
+         return TDI_SUCCESS;
+
+      case AO_OPTION_QOS_DSCP:
+         if (BufferSize < sizeof(ULONG) ||
+             (*(PULONG)Buffer != QOS_MARK_UNMARKED && *(PULONG)Buffer > QOS_MARK_DSCP_LAST))
+         {
+             return TDI_INVALID_PARAMETER;
+         }
+
+         LockObject(AddrFile);
+         AddrFile->QosTos = (*(PULONG)Buffer == QOS_MARK_UNMARKED) ? 0 : (UCHAR)(*(PULONG)Buffer << 2);
          UnlockObject(AddrFile);
 
          return TDI_SUCCESS;

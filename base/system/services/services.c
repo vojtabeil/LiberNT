@@ -21,7 +21,7 @@ int WINAPI RegisterServicesProcess(DWORD ServicesProcessId);
 
 /* GLOBALS ******************************************************************/
 
-/* Defined in include/reactos/services/services.h */
+/* Defined in include/libernt/services/services.h */
 // #define SCM_START_EVENT             L"SvcctrlStartEvent_A3752DX"
 #define SCM_AUTOSTARTCOMPLETE_EVENT L"SC_AutoStartComplete"
 
@@ -309,13 +309,7 @@ wWinMain(HINSTANCE hInstance,
 
     /* FIXME: more initialization */
 
-    /* Create the 'Last Known Good' control set */
-    dwError = ScmCreateLastKnownGoodControlSet();
-    if (dwError != ERROR_SUCCESS)
-    {
-        DPRINT1("SERVICES: Failed to create the 'Last Known Good' control set (Error %lu)\n", dwError);
-        goto done;
-    }
+    ScmReadBootConfigPolicy();
 
     /* Create the services database */
     dwError = ScmCreateServiceDatabase();

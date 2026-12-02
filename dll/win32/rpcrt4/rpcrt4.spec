@@ -37,7 +37,7 @@
 @ stub I_RpcBindingInqSecurityContext
 @ stdcall I_RpcBindingInqTransportType(ptr ptr)
 @ stub I_RpcBindingInqWireIdForSnego
-@ stub I_RpcBindingIsClientLocal
+@ stdcall I_RpcBindingIsClientLocal(ptr ptr)
 # 9x version of I_RpcBindingSetAsync has 3 arguments, not 2
 @ stdcall I_RpcBindingSetAsync(ptr ptr)
 @ stub I_RpcBindingToStaticStringBindingW
@@ -70,7 +70,7 @@
 @ stub I_RpcPauseExecution
 @ stub I_RpcProxyNewConnection
 @ stub I_RpcReallocPipeBuffer
-@ stdcall I_RpcReceive(ptr)
+@ stdcall I_RpcReceive(ptr long)
 @ stub I_RpcRecordCalloutFailure
 @ stub I_RpcReplyToClientWithStatus
 @ stub I_RpcRequestMutex
@@ -87,10 +87,10 @@
 @ stub I_RpcServerSetAddressChangeFn
 @ stdcall I_RpcServerStartListening(ptr)
 @ stdcall I_RpcServerStopListening()
-@ stub I_RpcServerUseProtseq2A
-@ stub I_RpcServerUseProtseq2W
-@ stub I_RpcServerUseProtseqEp2A
-@ stub I_RpcServerUseProtseqEp2W
+@ stdcall I_RpcServerUseProtseq2A(str str long ptr ptr)
+@ stdcall I_RpcServerUseProtseq2W(wstr wstr long ptr ptr)
+@ stdcall I_RpcServerUseProtseqEp2A(str str long str ptr ptr)
+@ stdcall I_RpcServerUseProtseqEp2W(wstr wstr long wstr ptr ptr)
 @ stub I_RpcSessionStrictContextHandle
 @ stub I_RpcSetAsyncHandle
 @ stub I_RpcSsDontSerializeContext
@@ -129,6 +129,10 @@
 @ stdcall NDRSContextUnmarshallEx(ptr ptr long)
 @ stub NDRcopy
 @ varargs -arch=win64 Ndr64AsyncClientCall(ptr long ptr)
+@ stub -arch=win64 Ndr64AsyncServerCall64
+@ stdcall -arch=win64 Ndr64AsyncServerCallAll(ptr)
+@ stub -arch=win64 Ndr64DcomAsyncClientCall
+@ stub -arch=win64 Ndr64DcomAsyncStubCall
 @ stdcall NdrAllocate(ptr long)
 @ varargs NdrAsyncClientCall(ptr ptr)
 @ stdcall NdrAsyncServerCall(ptr)
@@ -291,6 +295,7 @@
 @ stdcall NdrServerCall2(ptr)
 @ stdcall NdrServerCall(ptr)
 @ stdcall -arch=win64 NdrServerCallAll(ptr)
+@ stub -arch=win64 NdrServerCallNdr64
 @ stdcall NdrServerContextMarshall(ptr ptr ptr)
 @ stdcall NdrServerContextNewMarshall(ptr ptr ptr ptr)
 @ stdcall NdrServerContextNewUnmarshall(ptr ptr)
@@ -419,8 +424,8 @@
 @ stub RpcMgmtInqComTimeout
 @ stub RpcMgmtInqDefaultProtectLevel
 @ stdcall RpcMgmtInqIfIds(ptr ptr)
-@ stdcall -stub RpcMgmtInqServerPrincNameA(ptr long ptr)
-@ stdcall -stub RpcMgmtInqServerPrincNameW(ptr long ptr)
+@ stdcall RpcMgmtInqServerPrincNameA(ptr long ptr)
+@ stdcall RpcMgmtInqServerPrincNameW(ptr long ptr)
 @ stdcall RpcMgmtInqStats(ptr ptr)
 @ stdcall RpcMgmtIsServerListening(ptr)
 @ stdcall RpcMgmtSetAuthorizationFn(ptr)
@@ -446,11 +451,17 @@
 @ stdcall RpcRevertToSelf()
 @ stdcall RpcRevertToSelfEx(ptr)
 @ stdcall RpcServerInqBindings(ptr)
-@ stub RpcServerInqCallAttributesA
-@ stub RpcServerInqCallAttributesW
+@ stdcall RpcServerInqCallAttributesA(ptr ptr)
+@ stdcall RpcServerInqCallAttributesW(ptr ptr)
 @ stdcall RpcServerInqDefaultPrincNameA(long ptr)
 @ stdcall RpcServerInqDefaultPrincNameW(long ptr)
 @ stub RpcServerInqIf
+@ stdcall RpcServerInterfaceGroupActivate(ptr)
+@ stdcall RpcServerInterfaceGroupClose(ptr)
+@ stdcall RpcServerInterfaceGroupCreateA(ptr long ptr long long ptr ptr ptr)
+@ stdcall RpcServerInterfaceGroupCreateW(ptr long ptr long long ptr ptr ptr)
+@ stdcall RpcServerInterfaceGroupDeactivate(ptr long)
+@ stdcall RpcServerInterfaceGroupInqBindings(ptr ptr)
 @ stdcall RpcServerListen(long long long)
 @ stdcall RpcServerRegisterAuthInfoA(str  long ptr ptr)
 @ stdcall RpcServerRegisterAuthInfoW(wstr long ptr ptr)
@@ -471,7 +482,7 @@
 @ stdcall RpcServerUseProtseqEpExW(wstr long wstr ptr ptr)
 @ stdcall RpcServerUseProtseqEpW(wstr long wstr ptr)
 @ stub RpcServerUseProtseqExA
-@ stub RpcServerUseProtseqExW
+@ stdcall RpcServerUseProtseqExW(wstr long ptr ptr)
 @ stub RpcServerUseProtseqIfA
 @ stub RpcServerUseProtseqIfExA
 @ stub RpcServerUseProtseqIfExW

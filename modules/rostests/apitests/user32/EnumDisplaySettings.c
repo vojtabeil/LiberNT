@@ -9,6 +9,37 @@
 #define SIZEOF_DEVMODEW_400_A 148
 #define SIZEOF_DEVMODEW_500_A 156
 
+static void
+TestDisplayDevices(void)
+{
+    DISPLAY_DEVICEW Device;
+    DEVMODEW Mode;
+    DWORD Index;
+    BOOL Current;
+
+    for (Index = 0; ; Index++)
+    {
+        Device.cb = sizeof(Device);
+        if (!EnumDisplayDevicesW(NULL, Index, &Device, 0))
+            break;
+        ZeroMemory(&Mode, sizeof(Mode));
+        Mode.dmSize = sizeof(Mode);
+        Current = EnumDisplaySettingsW(Device.DeviceName, ENUM_CURRENT_SETTINGS, &Mode);
+        if (Device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
+        {
+            ok(Current, "%ls: no current settings (%lu)\n", Device.DeviceName, GetLastError());
+            ok(Mode.dmPelsWidth != 0, "%ls: attached with width 0\n", Device.DeviceName);
+            ok(Mode.dmPelsHeight != 0, "%ls: attached with height 0\n", Device.DeviceName);
+        }
+        else
+        {
+            ok(!Current, "%ls: detached with current settings %lux%lu\n", Device.DeviceName, Mode.dmPelsWidth,
+               Mode.dmPelsHeight);
+        }
+    }
+    ok(Index != 0, "no display device\n");
+}
+
 START_TEST(EnumDisplaySettings)
 {
     DEVMODEW dmW;
@@ -104,4 +135,6 @@ START_TEST(EnumDisplaySettings)
     ok(dmA.dmSize == SIZEOF_DEVMODEW_300_A, "%d\n", dmA.dmSize);
 
     DeleteDC(icDisplay);
+
+    TestDisplayDevices();
 }

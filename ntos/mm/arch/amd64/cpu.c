@@ -78,6 +78,12 @@ MiArchPteWrite(_Inout_ PMI_PTE Slot, _In_ MI_PTE Value)
     MI_AMD64_WRITE_RELEASE64(Slot, Value);
 }
 
+VOID
+MiArchPteReplaceTable(_Inout_ PMI_PTE Slot, _In_ MI_PTE Value)
+{
+    MiArchPteWrite(Slot, Value);
+}
+
 BOOLEAN
 MiArchPteCompareExchange(_Inout_ PMI_PTE Slot, _In_ MI_PTE Expected, _In_ MI_PTE Value)
 {
@@ -106,6 +112,6 @@ MiArchBootClearUserHalf(_In_ ULONG64 RootFrame)
     for (Index = 0; Index < 256; Index++)
         MiArchPteWrite(&Root[Index], 0);
     MiArchTlbInvalidateAll(TRUE);
-    DbgPrint("TLB shootdown: per-processor mailboxes on %u processors, INVPCID %s\n", KeNumberProcessors,
+    DbgPrint("TLB shootdown: per-processor mailboxes on %u processors, INVPCID %s\n", KeProcessorCount,
              (MiAmd64TlbCapabilities() & MI_AMD64_TLB_INVPCID) ? "available" : "not available");
 }

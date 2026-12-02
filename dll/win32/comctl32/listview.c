@@ -299,6 +299,10 @@ typedef struct tagLISTVIEW_INFO
   SIZE iconSpacing;
   SIZE iconStateSize;
   POINT currIconPos;        /* this is the position next icon will be placed */
+#ifdef __REACTOS__
+  RECT rcWorkAreas[LV_MAX_WORKAREAS];
+  UINT nWorkAreas;
+#endif
 
   /* header */
   HWND hwndHeader;
@@ -2156,7 +2160,11 @@ static void LISTVIEW_UpdateHeaderSize(const LISTVIEW_INFO *infoPtr, INT nNewScro
 
     SetWindowPos(infoPtr->hwndHeader,0,
         point[0].x,point[0].y,point[1].x,point[1].y,
+#ifdef __REACTOS__
+        ((infoPtr->dwStyle & LVS_NOCOLUMNHEADER) ? SWP_HIDEWINDOW : SWP_SHOWWINDOW) |
+#else
         (infoPtr->dwStyle & LVS_NOCOLUMNHEADER) ? SWP_HIDEWINDOW : SWP_SHOWWINDOW |
+#endif
         SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -2216,7 +2224,11 @@ static INT LISTVIEW_UpdateHScroll(LISTVIEW_INFO *infoPtr)
     TRACE("horzInfo=%s\n", debugscrollinfo(&horzInfo));
 
     /* Update the Header Control */
+#ifdef __REACTOS__
+    if (infoPtr->hwndHeader && LISTVIEW_IsHeaderEnabled(infoPtr))
+#else
     if (infoPtr->hwndHeader)
+#endif
     {
 	horzInfo.fMask = SIF_POS;
 	GetScrollInfo(infoPtr->hwndSelf, SB_HORZ, &horzInfo);
@@ -2854,10 +2866,79 @@ static DWORD LISTVIEW_MapIndexToId(const LISTVIEW_INFO *infoPtr, INT iItem)
  * RETURN:
  * None
  */
+#ifdef __REACTOS__
+static UINT LISTVIEW_GetWorkArea(const LISTVIEW_INFO *infoPtr, const POINT *pos, RECT *area)
+{
+    POINT Origin, pt;
+    UINT i, found = 0;
+
+    assert(infoPtr->nWorkAreas > 0 && infoPtr->nWorkAreas <= LV_MAX_WORKAREAS);
+    LISTVIEW_GetOrigin(infoPtr, &Origin);
+    pt = *pos;
+    if (infoPtr->uView == LV_VIEW_ICON)
+    {
+        pt.x += (infoPtr->nItemWidth - infoPtr->iconSize.cx) / 2;
+        pt.y += ICON_TOP_PADDING;
+    }
+    pt.x += Origin.x;
+    pt.y += Origin.y;
+    for (i = 0; i < infoPtr->nWorkAreas; i++)
+    {
+        if (PtInRect(&infoPtr->rcWorkAreas[i], pt))
+        {
+            found = i;
+            break;
+        }
+    }
+    *area = infoPtr->rcWorkAreas[found];
+    OffsetRect(area, -Origin.x, -Origin.y);
+    return found;
+}
+
+static void LISTVIEW_NextIconPosInArea(const LISTVIEW_INFO *infoPtr, const RECT *area, BOOL alignLeft,
+                                       POINT *cursor, LPPOINT lpPos)
+{
+    lpPos->x = area->left + cursor->x;
+    lpPos->y = area->top + cursor->y;
+    if (alignLeft)
+    {
+        cursor->y += infoPtr->nItemHeight;
+        if (cursor->y + infoPtr->nItemHeight <= area->bottom - area->top) return;
+        cursor->x += infoPtr->nItemWidth;
+        cursor->y = 0;
+    }
+    else
+    {
+        cursor->x += infoPtr->nItemWidth;
+        if (cursor->x + infoPtr->nItemWidth <= area->right - area->left) return;
+        cursor->x = 0;
+        cursor->y += infoPtr->nItemHeight;
+    }
+}
+
+static void LISTVIEW_NextIconPosInFirstArea(LISTVIEW_INFO *infoPtr, BOOL alignLeft, LPPOINT lpPos)
+{
+    POINT Origin;
+    RECT area;
+
+    LISTVIEW_GetOrigin(infoPtr, &Origin);
+    area = infoPtr->rcWorkAreas[0];
+    OffsetRect(&area, -Origin.x, -Origin.y);
+    LISTVIEW_NextIconPosInArea(infoPtr, &area, alignLeft, &infoPtr->currIconPos, lpPos);
+}
+#endif
+
 static void LISTVIEW_NextIconPosTop(LISTVIEW_INFO *infoPtr, LPPOINT lpPos)
 {
     INT nListWidth = infoPtr->rcList.right - infoPtr->rcList.left;
     
+#ifdef __REACTOS__
+    if (infoPtr->nWorkAreas)
+    {
+        LISTVIEW_NextIconPosInFirstArea(infoPtr, FALSE, lpPos);
+        return;
+    }
+#endif
     *lpPos = infoPtr->currIconPos;
     
     infoPtr->currIconPos.x += infoPtr->nItemWidth;
@@ -2883,6 +2964,13 @@ static void LISTVIEW_NextIconPosLeft(LISTVIEW_INFO *infoPtr, LPPOINT lpPos)
 {
     INT nListHeight = infoPtr->rcList.bottom - infoPtr->rcList.top;
     
+#ifdef __REACTOS__
+    if (infoPtr->nWorkAreas)
+    {
+        LISTVIEW_NextIconPosInFirstArea(infoPtr, TRUE, lpPos);
+        return;
+    }
+#endif
     *lpPos = infoPtr->currIconPos;
     
     infoPtr->currIconPos.y += infoPtr->nItemHeight;
@@ -2930,6 +3018,29 @@ static BOOL LISTVIEW_MoveIconTo(const LISTVIEW_INFO *infoPtr, INT nItem, const P
     return TRUE;
 }
 
+#ifdef __REACTOS__
+static LONG LISTVIEW_NearestGridLine(LONG value, INT size)
+{
+    LONGLONG shifted, line;
+
+    if (size <= 0) return value;
+
+    shifted = (LONGLONG)value + size / 2;
+    line = (shifted >= 0 ? shifted / size : (shifted - size + 1) / size) * size;
+    return (line == (LONG)line) ? (LONG)line : value;
+}
+
+static void LISTVIEW_SnapToGrid(const LISTVIEW_INFO *infoPtr, POINT *pos)
+{
+    RECT area = { 0, 0, 0, 0 };
+
+    if (infoPtr->nWorkAreas)
+        LISTVIEW_GetWorkArea(infoPtr, pos, &area);
+    pos->x = area.left + LISTVIEW_NearestGridLine(pos->x - area.left, infoPtr->nItemWidth);
+    pos->y = area.top + LISTVIEW_NearestGridLine(pos->y - area.top, infoPtr->nItemHeight);
+}
+#endif
+
 /***
  * DESCRIPTION:
  * Arranges listview items in icon display mode.
@@ -2962,11 +3073,46 @@ static BOOL LISTVIEW_Arrange(LISTVIEW_INFO *infoPtr, INT nAlignCode)
     {
     case LVA_ALIGNLEFT:  next_pos = LISTVIEW_NextIconPosLeft; break;
     case LVA_ALIGNTOP:   next_pos = LISTVIEW_NextIconPosTop;  break;
+#ifdef __REACTOS__
+    case LVA_SNAPTOGRID:
+        for (i = 0; i < infoPtr->nItemCount; i++)
+        {
+            pos.x = (LONG_PTR)DPA_GetPtr(infoPtr->hdpaPosX, i);
+            pos.y = (LONG_PTR)DPA_GetPtr(infoPtr->hdpaPosY, i);
+            LISTVIEW_SnapToGrid(infoPtr, &pos);
+            LISTVIEW_MoveIconTo(infoPtr, i, &pos, FALSE);
+        }
+        return TRUE;
+#else
     case LVA_SNAPTOGRID: next_pos = LISTVIEW_NextIconPosTop;  break; /* FIXME */
+#endif
     default: return FALSE;
     }
     
     infoPtr->currIconPos.x = infoPtr->currIconPos.y = 0;
+#ifdef __REACTOS__
+    if (infoPtr->nWorkAreas)
+    {
+        POINT cursors[LV_MAX_WORKAREAS];
+        RECT area;
+        UINT index;
+
+        ZeroMemory(cursors, sizeof(cursors));
+        for (i = 0; i < infoPtr->nItemCount; i++)
+        {
+            pos.x = (LONG_PTR)DPA_GetPtr(infoPtr->hdpaPosX, i);
+            pos.y = (LONG_PTR)DPA_GetPtr(infoPtr->hdpaPosY, i);
+            index = LISTVIEW_GetWorkArea(infoPtr, &pos, &area);
+            LISTVIEW_NextIconPosInArea(infoPtr, &area, nAlignCode == LVA_ALIGNLEFT,
+                                       index ? &cursors[index] : &infoPtr->currIconPos, &pos);
+            LISTVIEW_MoveIconTo(infoPtr, i, &pos, FALSE);
+        }
+        return TRUE;
+    }
+#endif
+#ifdef __REACTOS__
+    /* FIXME: Windows arranges icons in their position order and ignores LVM_SETITEMPOSITION while auto-arranging */
+#endif
     for (i = 0; i < infoPtr->nItemCount; i++)
     {
 	next_pos(infoPtr, &pos);
@@ -2975,6 +3121,30 @@ static BOOL LISTVIEW_Arrange(LISTVIEW_INFO *infoPtr, INT nAlignCode)
 
     return TRUE;
 }
+
+#ifdef __REACTOS__
+static LRESULT LISTVIEW_SetWorkAreas(LISTVIEW_INFO *infoPtr, INT count, const RECT *areas)
+{
+    if (!areas || count <= 0)
+        count = 0;
+    else if (count > LV_MAX_WORKAREAS)
+        count = LV_MAX_WORKAREAS;
+    if (count)
+        memcpy(infoPtr->rcWorkAreas, areas, count * sizeof(RECT));
+    infoPtr->nWorkAreas = count;
+    /* FIXME: Windows also moves the existing icons into the new work areas */
+    return 0;
+}
+
+static LRESULT LISTVIEW_GetWorkAreas(const LISTVIEW_INFO *infoPtr, INT count, RECT *areas)
+{
+    if (!areas || count <= 0)
+        return 0;
+    ZeroMemory(areas, min(count, LV_MAX_WORKAREAS) * sizeof(RECT));
+    memcpy(areas, infoPtr->rcWorkAreas, min((UINT)count, infoPtr->nWorkAreas) * sizeof(RECT));
+    return 0;
+}
+#endif
   
 /***
  * DESCRIPTION:
@@ -7679,6 +7849,15 @@ static INT LISTVIEW_GetItemTextT(const LISTVIEW_INFO *infoPtr, INT nItem, LPLVIT
     return textlenT(lpLVItem->pszText, isW);
 }
 
+#ifdef __REACTOS__
+static BOOL LISTVIEW_IsFocusedSingleton(const LISTVIEW_INFO *infoPtr, INT item)
+{
+    return item == 0 && infoPtr->nItemCount == 1 && infoPtr->nFocusedItem == item &&
+           !infoPtr->bGroupView && !(infoPtr->dwStyle & LVS_OWNERDATA) &&
+           !(infoPtr->uCallbackMask & (LVIS_FOCUSED | LVIS_SELECTED));
+}
+#endif
+
 /***
  * DESCRIPTION:
  * Searches for an item based on properties + relationships.
@@ -7782,6 +7961,10 @@ static INT LISTVIEW_GetNextItem(const LISTVIEW_INFO *infoPtr, INT nItem, UINT uF
     {
       if ((infoPtr->uView == LV_VIEW_LIST) || (infoPtr->uView == LV_VIEW_DETAILS))
       {
+#ifdef __REACTOS__
+        if (uFlags == LVNI_BELOW && LISTVIEW_IsFocusedSingleton(infoPtr, nItem))
+          return nItem;
+#endif
         while (nItem < infoPtr->nItemCount - 1)
         {
           nItem++;
@@ -9481,6 +9664,10 @@ static BOOL LISTVIEW_SetItemPosition(LISTVIEW_INFO *infoPtr, INT nItem, const PO
     }
     Pt.x -= Origin.x;
     Pt.y -= Origin.y;
+#ifdef __REACTOS__
+    if ((infoPtr->dwLvExStyle & LVS_EX_SNAPTOGRID) && infoPtr->uView == LV_VIEW_ICON)
+        LISTVIEW_SnapToGrid(infoPtr, &Pt);
+#endif
 
     return LISTVIEW_MoveIconTo(infoPtr, nItem, &Pt, FALSE);
 }
@@ -9798,9 +9985,19 @@ static INT LISTVIEW_SetView(LISTVIEW_INFO *infoPtr, DWORD nView)
   infoPtr->uView = nView;
 
   SendMessageW(infoPtr->hwndEdit, WM_KILLFOCUS, 0, 0);
+#ifdef __REACTOS__
+  if (infoPtr->hwndHeader)
+      SetWindowPos(infoPtr->hwndHeader, NULL, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                   SWP_HIDEWINDOW | (infoPtr->redraw ? 0 : SWP_NOREDRAW));
+
+  if (is_redrawing(infoPtr))
+      ShowScrollBar(infoPtr->hwndSelf, SB_BOTH, FALSE);
+#else
   ShowWindow(infoPtr->hwndHeader, SW_HIDE);
 
   ShowScrollBar(infoPtr->hwndSelf, SB_BOTH, FALSE);
+#endif
   SetRectEmpty(&infoPtr->rcFocus);
 
   himl = (nView == LV_VIEW_ICON ? infoPtr->himlNormal : infoPtr->himlSmall);
@@ -9823,7 +10020,12 @@ static INT LISTVIEW_SetView(LISTVIEW_INFO *infoPtr, DWORD nView)
       hl.pwpos = &wp;
       SendMessageW(infoPtr->hwndHeader, HDM_LAYOUT, 0, (LPARAM)&hl);
       SetWindowPos(infoPtr->hwndHeader, infoPtr->hwndSelf, wp.x, wp.y, wp.cx, wp.cy,
+#ifdef __REACTOS__
+                   wp.flags | ((infoPtr->dwStyle & LVS_NOCOLUMNHEADER) ? SWP_HIDEWINDOW : (infoPtr->redraw ? SWP_SHOWWINDOW : 0)) |
+                   (infoPtr->redraw ? 0 : SWP_NOREDRAW));
+#else
                    wp.flags | ((infoPtr->dwStyle & LVS_NOCOLUMNHEADER) ? SWP_HIDEWINDOW : SWP_SHOWWINDOW));
+#endif
       break;
   }
   case LV_VIEW_LIST:
@@ -10585,7 +10787,19 @@ static LRESULT LISTVIEW_KeyDown(LISTVIEW_INFO *infoPtr, INT nVirtualKey, LONG lK
     if ((infoPtr->nItemCount > 0) && (infoPtr->nFocusedItem != -1))
     {
         if (!notify(infoPtr, NM_RETURN)) return 0;
+#ifdef __REACTOS__
+        {
+            HWND hwnd = infoPtr->hwndSelf;
+            LVHITTESTINFO htInfo;
+
+            ZeroMemory(&htInfo, sizeof(htInfo));
+            htInfo.iItem = infoPtr->nFocusedItem;
+            notify_itemactivate(infoPtr, &htInfo);
+            if (!IsWindow(hwnd)) return 0;
+        }
+#else
         if (!notify(infoPtr, LVN_ITEMACTIVATE)) return 0;
+#endif
     }
     break;
 
@@ -10613,6 +10827,16 @@ static LRESULT LISTVIEW_KeyDown(LISTVIEW_INFO *infoPtr, INT nVirtualKey, LONG lK
 
   case VK_DOWN:
     nItem = LISTVIEW_GetNextItem(infoPtr, infoPtr->nFocusedItem, LVNI_BELOW);
+#ifdef __REACTOS__
+    if (infoPtr->uView <= LV_VIEW_LIST && LISTVIEW_IsFocusedSingleton(infoPtr, nItem) &&
+        !LISTVIEW_GetSelectedCount(infoPtr) &&
+        !((GetKeyState(VK_SHIFT) | GetKeyState(VK_CONTROL) | GetKeyState(VK_MENU) |
+           GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000))
+    {
+      LISTVIEW_KeySelection(infoPtr, nItem, 0);
+      return 0;
+    }
+#endif
     break;
 
   case VK_PRIOR:
@@ -11610,6 +11834,11 @@ static LRESULT LISTVIEW_SetRedraw(LISTVIEW_INFO *infoPtr, BOOL redraw)
     if (infoPtr->redraw == !!redraw)
         return 0;
 
+#ifdef __REACTOS__
+    if (infoPtr->hwndHeader && (!redraw || LISTVIEW_IsHeaderEnabled(infoPtr)))
+        SendMessageW(infoPtr->hwndHeader, WM_SETREDRAW, redraw, 0);
+
+#endif
     if (!(infoPtr->redraw = !!redraw))
         return 0;
 
@@ -11712,7 +11941,11 @@ static void LISTVIEW_UpdateSize(LISTVIEW_INFO *infoPtr)
 	TRACE("  wp.flags=0x%08x, wp=%d,%d (%dx%d)\n", wp.flags, wp.x, wp.y, wp.cx, wp.cy);
 
 	if (LISTVIEW_IsHeaderEnabled(infoPtr))
+#ifdef __REACTOS__
+	    wp.flags |= infoPtr->redraw ? SWP_SHOWWINDOW : 0;
+#else
 	    wp.flags |= SWP_SHOWWINDOW;
+#endif
 	else
 	{
 	    wp.flags |= SWP_HIDEWINDOW;
@@ -12714,8 +12947,14 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     return LISTVIEW_GetNextItemIndex(infoPtr, (LVITEMINDEX *)wParam, lParam);
 
   case LVM_GETNUMBEROFWORKAREAS:
+#ifdef __REACTOS__
+    if (lParam)
+        *(UINT *)lParam = infoPtr->nWorkAreas;
+    return 0;
+#else
     FIXME("LVM_GETNUMBEROFWORKAREAS: unimplemented\n");
     return 1;
+#endif
 
   case LVM_GETORIGIN:
   {
@@ -12777,8 +13016,12 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     return LISTVIEW_GetViewRect(infoPtr, (LPRECT)lParam);
 
   case LVM_GETWORKAREAS:
+#ifdef __REACTOS__
+    return LISTVIEW_GetWorkAreas(infoPtr, (INT)wParam, (RECT *)lParam);
+#else
     FIXME("LVM_GETWORKAREAS: unimplemented\n");
     return FALSE;
+#endif
 
 #ifdef __REACTOS__
   case LVM_HASGROUP:
@@ -12992,7 +13235,12 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
   case LVM_SETVIEW:
     return LISTVIEW_SetView(infoPtr, wParam);
 
+#ifdef __REACTOS__
+  case LVM_SETWORKAREAS:
+    return LISTVIEW_SetWorkAreas(infoPtr, (INT)wParam, (const RECT *)lParam);
+#else
   /* case LVM_SETWORKAREAS: */
+#endif
 
 #ifdef __REACTOS__
   case LVM_SORTGROUPS:

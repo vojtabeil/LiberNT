@@ -6,10 +6,16 @@
  */
 
 #include <ntoskrnl.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 #include "keprivate.h"
 #define NDEBUG
 #include <debug.h>
+
+typedef struct _DEFERRED_REVERSE_BARRIER
+{
+    volatile ULONG Barrier;
+    ULONG TotalProcessors;
+} DEFERRED_REVERSE_BARRIER, *PDEFERRED_REVERSE_BARRIER;
 
 /* GLOBALS ********************************************************************/
 
@@ -46,15 +52,17 @@ ULONG KiTimeLimitIsrMicroseconds;
 /* Serialises the one-at-a-time broadcast in KeGenericCallDpc. */
 FAST_MUTEX KiGenericCallDpcMutex;
 
+#define KI_REVERSE_BARRIER_SENSE 0x80000000UL
+
 /* PRIVATE DATA ***************************************************************/
 
 /* The thread that runs threaded DPCs for each processor. Windows 11 has no
    KPRCB member for it on this layout, so it is kept beside the kernel. */
-static PKTHREAD KiDpcThread[MAXIMUM_PROCESSORS];
+static PKTHREAD KiDpcThread[KE_MAXIMUM_PROCESSORS];
 
 /* What wakes that thread: an ordinary DPC, because a processor only looks at
    its ordinary queue when it is interrupted for one. */
-static KDPC KiDpcThreadWakeDpc[MAXIMUM_PROCESSORS];
+static KDPC KiDpcThreadWakeDpc[KE_MAXIMUM_PROCESSORS];
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
@@ -163,6 +171,9 @@ KiPopDpc(
         DpcData->DpcList.LastEntry = &DpcData->DpcList.ListHead;
 
     Dpc = CONTAINING_RECORD(Entry, KDPC, DpcListEntry);
+    ASSERT(Dpc->DpcData == DpcData);
+    ASSERT(Entry->Next != Entry);
+    ASSERT(DpcData->DpcQueueDepth > 0);
 
     *Routine = Dpc->DeferredRoutine;
     *Context = Dpc->DeferredContext;
@@ -431,12 +442,14 @@ KeInsertQueueDpc(
 
     KeAcquireSpinLockAtDpcLevel(KiDpcQueueLock(DpcData));
 
-    if (Dpc->DpcData == NULL)
+    /* The lock held is the target queue's; another processor may be claiming the same DPC for its own queue */
+    if (InterlockedCompareExchangePointer(&Dpc->DpcData, DpcData, NULL) == NULL)
     {
         Dpc->SystemArgument1 = SystemArgument1;
         Dpc->SystemArgument2 = SystemArgument2;
-        Dpc->ProcessorHistory |= AFFINITY_MASK(Processor);
-        Dpc->DpcData = DpcData;
+        Dpc->ProcessorHistory |= AFFINITY_MASK(KiLegacyProcessorNumber(Processor));
+        ASSERT(DpcData->DpcList.LastEntry != &Dpc->DpcListEntry);
+        ASSERT(DpcData->DpcQueueDepth >= 0);
         DpcData->DpcQueueDepth++;
         DpcData->DpcCount++;
 
@@ -500,7 +513,7 @@ KeInsertQueueDpc(
         {
             if (SmpDbgEnabled)
                 SmpDbgRemoteDpc(Processor, CurrentPrcb->Number);
-            KiIpiSend(AFFINITY_MASK(Processor), IPI_DPC);
+            KiIpiSendProcessor(Processor, IPI_DPC);
         }
     }
 
@@ -599,18 +612,17 @@ VOID
 NTAPI
 KeFlushQueuedDpcs(VOID)
 {
-    KAFFINITY Active = KeActiveProcessors;
     ULONG Processor, Pass;
+    BOOLEAN Found;
     KEVENT Done;
     KDPC Dpc;
 
     ASSERT_IRQL_LESS_OR_EQUAL(APC_LEVEL);
 
-    for (Processor = 0; Processor < MAXIMUM_PROCESSORS; Processor++)
+    for (Found = KiFindProcessorInSet(KeActiveProcessors.Bitmap, 0, &Processor);
+         Found;
+         Found = KiFindProcessorInSet(KeActiveProcessors.Bitmap, Processor + 1, &Processor))
     {
-        if ((Active & AFFINITY_MASK(Processor)) == 0)
-            continue;
-
         for (Pass = 0; Pass < 2; Pass++)
         {
             KeInitializeEvent(&Done, NotificationEvent, FALSE);
@@ -620,7 +632,7 @@ KeFlushQueuedDpcs(VOID)
             else
                 KeInitializeThreadedDpc(&Dpc, KiFlushDpcBarrierRoutine, &Done);
 
-            KeSetTargetProcessorDpc(&Dpc, (CCHAR)Processor);
+            KiSetTargetProcessorDpc(&Dpc, Processor);
             KeSetImportanceDpc(&Dpc, MediumHighImportance);
             KeInsertQueueDpc(&Dpc, NULL, NULL);
 
@@ -637,7 +649,14 @@ BOOLEAN
 NTAPI
 KeIsExecutingDpc(VOID)
 {
-    return KeGetCurrentPrcb()->DpcRoutineActive;
+    BOOLEAN Enabled, Active;
+
+    /* A thread that changed processor between finding its processor block and reading it would see another's DPC */
+    Enabled = KeDisableInterrupts();
+    Active = KeGetCurrentPrcb()->DpcRoutineActive;
+    KeRestoreInterrupts(Enabled);
+
+    return Active;
 }
 
 /*
@@ -785,9 +804,10 @@ KeGenericCallDpc(
     _In_opt_ PVOID Context)
 {
     DEFERRED_REVERSE_BARRIER ReverseBarrier;
-    KAFFINITY Targets;
+    KI_PROCESSOR_SET Targets;
     volatile LONG Count;
     ULONG Processor, Total;
+    BOOLEAN Found;
     PKPRCB Prcb, CurrentPrcb;
     PKDPC Dpc;
     KIRQL OldIrql;
@@ -798,25 +818,17 @@ KeGenericCallDpc(
 
     OldIrql = KeRaiseIrqlToDpcLevel();
     CurrentPrcb = KeGetCurrentPrcb();
-    Targets = KeActiveProcessors;
-    KeLowerIrql(OldIrql);
+    KiCopyProcessorSet(Targets, KeActiveProcessors.Bitmap);
 
-    Total = 0;
-    for (Processor = 0; Processor < MAXIMUM_PROCESSORS; Processor++)
-    {
-        if (Targets & AFFINITY_MASK(Processor))
-            Total++;
-    }
-
+    Total = KiCountProcessorSet(Targets);
     Count = (LONG)Total;
     ReverseBarrier.Barrier = Total;
     ReverseBarrier.TotalProcessors = Total;
 
-    for (Processor = 0; Processor < MAXIMUM_PROCESSORS; Processor++)
+    for (Found = KiFindProcessorInSet(Targets, 0, &Processor);
+         Found;
+         Found = KiFindProcessorInSet(Targets, Processor + 1, &Processor))
     {
-        if ((Targets & AFFINITY_MASK(Processor)) == 0)
-            continue;
-
         if (Processor == CurrentPrcb->Number)
             continue;
 
@@ -824,27 +836,28 @@ KeGenericCallDpc(
         Dpc = &Prcb->CallDpc;
 
         KeInitializeDpc(Dpc, Routine, Context);
-        KeSetTargetProcessorDpc(Dpc, (CCHAR)Processor);
+        KiSetTargetProcessorDpc(Dpc, Processor);
         KeSetImportanceDpc(Dpc, HighImportance);
         KeInsertQueueDpc(Dpc, (PVOID)&Count, &ReverseBarrier);
     }
 
     /* This processor runs its share itself rather than interrupting itself */
-    if (Targets & AFFINITY_MASK(CurrentPrcb->Number))
+    if (KiIsProcessorInSet(Targets, CurrentPrcb->Number))
     {
         Dpc = &CurrentPrcb->CallDpc;
         KeInitializeDpc(Dpc, Routine, Context);
-        KeSetTargetProcessorDpc(Dpc, (CCHAR)CurrentPrcb->Number);
+        KiSetTargetProcessorDpc(Dpc, CurrentPrcb->Number);
 
-        OldIrql = KeRaiseIrqlToDpcLevel();
+        ASSERT(CurrentPrcb == KeGetCurrentPrcb());
         Routine(Dpc, Context, (PVOID)&Count, &ReverseBarrier);
-        KeLowerIrql(OldIrql);
     }
+    KeLowerIrql(OldIrql);
 
     /* Spun below DISPATCH_LEVEL so the other processors can make progress */
     while (Count != 0)
         YieldProcessor();
 
+    KeMemoryBarrier();
     ExReleaseFastMutex(&KiGenericCallDpcMutex);
 }
 
@@ -873,20 +886,27 @@ KeSignalCallDpcSynchronize(
     PDEFERRED_REVERSE_BARRIER Barrier =
         (PDEFERRED_REVERSE_BARRIER)SystemArgument2;
     ULONG Total = Barrier->TotalProcessors;
+    ULONG Sense;
 
     if (Total <= 1)
         return TRUE;
 
-    if (InterlockedDecrement((PLONG)&Barrier->Barrier) == 0)
+    ASSERT(Total < KI_REVERSE_BARRIER_SENSE);
+
+    /* The top bit flips on every release, so a processor that is slow to see one release cannot mistake the next arrival count for it */
+    Sense = *(volatile ULONG *)&Barrier->Barrier & KI_REVERSE_BARRIER_SENSE;
+
+    if (((ULONG)InterlockedDecrement((PLONG)&Barrier->Barrier) & ~KI_REVERSE_BARRIER_SENSE) == 0)
     {
         /* Last one in releases the rest and takes the single-processor work */
-        InterlockedExchange((PLONG)&Barrier->Barrier, (LONG)Total);
+        InterlockedExchange((PLONG)&Barrier->Barrier, (LONG)((Sense ^ KI_REVERSE_BARRIER_SENSE) | Total));
         return TRUE;
     }
 
-    while ((ULONG)Barrier->Barrier != Total)
+    while ((*(volatile ULONG *)&Barrier->Barrier & KI_REVERSE_BARRIER_SENSE) == Sense)
         YieldProcessor();
 
+    KeMemoryBarrier();
     return FALSE;
 }
 
@@ -904,13 +924,13 @@ KiStartDpcThreads(VOID)
     PETHREAD Thread;
     NTSTATUS Status;
     ULONG Processor;
+    BOOLEAN Found;
     KPRIORITY Priority = HIGH_PRIORITY;
 
-    for (Processor = 0; Processor < MAXIMUM_PROCESSORS; Processor++)
+    for (Found = KiFindProcessorInSet(KeActiveProcessors.Bitmap, 0, &Processor);
+         Found;
+         Found = KiFindProcessorInSet(KeActiveProcessors.Bitmap, Processor + 1, &Processor))
     {
-        if ((KeActiveProcessors & AFFINITY_MASK(Processor)) == 0)
-            continue;
-
         Prcb = KiProcessorBlock[Processor];
         if (Prcb == NULL)
             continue;
@@ -944,13 +964,12 @@ KiStartDpcThreads(VOID)
             continue;
 
         KeSetPriorityThread(&Thread->Tcb, Priority);
-        KeSetAffinityThread(&Thread->Tcb, AFFINITY_MASK(Processor));
+        KiSetProcessorAffinityThread(&Thread->Tcb, Processor);
 
         KeInitializeDpc(&KiDpcThreadWakeDpc[Processor],
                         KiDpcThreadWakeRoutine,
                         Prcb);
-        KeSetTargetProcessorDpc(&KiDpcThreadWakeDpc[Processor],
-                                (CCHAR)Processor);
+        KiSetTargetProcessorDpc(&KiDpcThreadWakeDpc[Processor], Processor);
         KeSetImportanceDpc(&KiDpcThreadWakeDpc[Processor], HighImportance);
 
         KiDpcThread[Processor] = &Thread->Tcb;

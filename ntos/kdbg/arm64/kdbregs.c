@@ -8,7 +8,7 @@
 #include <ntoskrnl.h>
 #include "../kdb.h"
 #include "../kdbpriv.h"
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -105,20 +105,34 @@ const ULONG KdbpFloatingRegisterCount = RTL_NUMBER_OF(KdbpFloatingRegisters);
 
 /* PUBLIC FUNCTIONS ***********************************************************/
 
-/*
- * Stepping one instruction at a time is not yet driven on this architecture.
- */
+#define KDB_ARM64_PSTATE_D  0x00000200UL
+#define KDB_ARM64_PSTATE_SS 0x00200000UL
+#define KDB_ARM64_MDSCR_SS  (1ULL << 0)
+#define KDB_ARM64_MDSCR_KDE (1ULL << 13)
+
 NTSTATUS
 NTAPI
 KdbpArchSetSingleStep(
     _Inout_ PCONTEXT Context,
     _In_ BOOLEAN Enable)
 {
-    UNREFERENCED_PARAMETER(Context);
-    UNREFERENCED_PARAMETER(Enable);
+    ULONG64 Mdscr = ARM64_READ_SYSREG(MDSCR_EL1);
 
-    /* TODO: single stepping needs this architecture's own debug state */
-    return STATUS_NOT_SUPPORTED;
+    /* FIXME: MDSCR_EL1 is per processor, so the step is lost when an interrupt moves the thread to another one before it runs */
+    if (Enable)
+    {
+        Context->Cpsr = (Context->Cpsr | KDB_ARM64_PSTATE_SS) & ~KDB_ARM64_PSTATE_D;
+        Mdscr |= KDB_ARM64_MDSCR_SS | KDB_ARM64_MDSCR_KDE;
+    }
+    else
+    {
+        Context->Cpsr &= ~KDB_ARM64_PSTATE_SS;
+        Mdscr &= ~KDB_ARM64_MDSCR_SS;
+    }
+
+    ARM64_WRITE_SYSREG(MDSCR_EL1, Mdscr);
+    ARM64_ISB();
+    return STATUS_SUCCESS;
 }
 
 ULONG
@@ -233,6 +247,91 @@ KdbpArchContextFromKernelStack(
     Context->X27 = Saved.X27;
     Context->X28 = Saved.X28;
     return TRUE;
+}
+
+/*
+ * Whether stepping over the instruction at Address means running to the one
+ * after it: a branch with link, which is how a call is made here.
+ */
+BOOLEAN
+NTAPI
+KdbpArchIsStepOverInstruction(
+    _In_ ULONG_PTR Address)
+{
+    ULONG Instruction;
+
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Instruction, (PVOID)Address, sizeof(Instruction))))
+        return FALSE;
+
+    /* BL, BLR, and BLRAA, BLRAAZ, BLRAB, BLRABZ */
+    return ((Instruction & 0xFC000000) == 0x94000000) ||
+           ((Instruction & 0xFFFFFC1F) == 0xD63F0000) ||
+           ((Instruction & 0xFEFFF800) == 0xD63F0800);
+}
+
+/* What the self-test asks the classification above about */
+const KDB_STEP_SAMPLE KdbpArchStepSamples[] =
+{
+    {{0x00, 0x00, 0x00, 0x94}, 4, TRUE, "bl"},
+    {{0x00, 0x00, 0x3F, 0xD6}, 4, TRUE, "blr x0"},
+    {{0x3F, 0x08, 0x3F, 0xD6}, 4, TRUE, "blraaz x1"},
+    {{0x00, 0x00, 0x00, 0x14}, 4, FALSE, "b"},
+    {{0x00, 0x00, 0x1F, 0xD6}, 4, FALSE, "br x0"},
+    {{0xC0, 0x03, 0x5F, 0xD6}, 4, FALSE, "ret"},
+    {{0x1F, 0x20, 0x03, 0xD5}, 4, FALSE, "nop"}
+};
+
+const ULONG KdbpArchStepSampleCount = RTL_NUMBER_OF(KdbpArchStepSamples);
+
+/* There are no watch registers driven here, so none can have fired */
+LONG
+NTAPI
+KdbpArchHardwareBreakPointHit(
+    _Inout_ PCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return -1;
+}
+
+/* The answer to a stop leaves the engine's symbol range as it is: there is nothing else here to keep */
+VOID
+NTAPI
+KdbpArchPrepareContinue(
+    _Inout_ PDBGKD_MANIPULATE_STATE64 State,
+    _In_opt_ PCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+
+    State->u.Continue2.ControlSet.CurrentSymbolStart = 1;
+}
+
+/* The processor steps by itself here: no stop is a step the debugger has to take back */
+KDB_STEP_HIT
+NTAPI
+KdbpArchTranslateStep(
+    _In_opt_ PEXCEPTION_RECORD64 ExceptionRecord,
+    _Inout_ PCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(ExceptionRecord);
+    UNREFERENCED_PARAMETER(Context);
+    return KdbStepNotHit;
+}
+
+/* BRK #imm16 in the A64 encoding */
+#define KDB_ARM64_BRK_MASK  0xFFE0001FUL
+#define KDB_ARM64_BRK       0xD4200000UL
+
+BOOLEAN
+NTAPI
+KdbpArchIsBreakInstruction(
+    _In_ ULONG_PTR Address)
+{
+    ULONG Instruction;
+
+    if (!NT_SUCCESS(KdbpSafeReadMemory(&Instruction, (PVOID)Address, sizeof(Instruction))))
+        return TRUE;
+
+    return (Instruction & KDB_ARM64_BRK_MASK) == KDB_ARM64_BRK;
 }
 
 /* EOF */

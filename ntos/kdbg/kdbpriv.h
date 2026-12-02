@@ -48,6 +48,47 @@ KdbpArchSetHardwareBreakPoint(
     _In_ KDB_ACCESS_TYPE AccessType,
     _In_ BOOLEAN Enable);
 
+/*
+ * Which watch register made the processor stop, or -1 when none did. The
+ * register is told it has been seen, so it does not report the same hit again.
+ */
+LONG
+NTAPI
+KdbpArchHardwareBreakPointHit(
+    _Inout_ PCONTEXT Context);
+
+typedef enum _KDB_STEP_HIT
+{
+    KdbStepNotHit,
+    KdbStepDone,
+    KdbStepForeignHit,
+    KdbStepAbandoned
+} KDB_STEP_HIT;
+
+/* Whether the instruction at an address raises a breakpoint; one that cannot be read counts as one */
+BOOLEAN
+NTAPI
+KdbpArchIsBreakInstruction(
+    _In_ ULONG_PTR Address);
+
+/*
+ * Called at every entry: takes back a step the processor could not take by
+ * itself, and says whether this stop is the end of it or other code that ran
+ * into it.
+ */
+KDB_STEP_HIT
+NTAPI
+KdbpArchTranslateStep(
+    _In_opt_ PEXCEPTION_RECORD64 ExceptionRecord,
+    _Inout_ PCONTEXT Context);
+
+/* Fills the answer to a stop with the stepping and watch state the debugger set up */
+VOID
+NTAPI
+KdbpArchPrepareContinue(
+    _Inout_ PDBGKD_MANIPULATE_STATE64 State,
+    _In_opt_ PCONTEXT Context);
+
 /* How many of them this architecture has */
 ULONG
 NTAPI
@@ -74,6 +115,24 @@ NTAPI
 KdbpArchContextFromKernelStack(
     _In_ PVOID KernelStack,
     _Out_ PCONTEXT Context);
+
+/* Whether stepping over the instruction at Address runs to the one after it, as over a call */
+BOOLEAN
+NTAPI
+KdbpArchIsStepOverInstruction(
+    _In_ ULONG_PTR Address);
+
+/* An instruction the self-test asks the architecture about, and the answer it should give */
+typedef struct _KDB_STEP_SAMPLE
+{
+    UCHAR Bytes[8];
+    UCHAR Length;
+    BOOLEAN StepOver;
+    PCSTR Name;
+} KDB_STEP_SAMPLE;
+
+extern const KDB_STEP_SAMPLE KdbpArchStepSamples[];
+extern const ULONG KdbpArchStepSampleCount;
 
 /* kdbanalyze.c */
 
@@ -106,10 +165,6 @@ BOOLEAN KdbpCmdDeviceStack(ULONG Argc, PCHAR Argv[]);
 BOOLEAN KdbpCmdIrp(ULONG Argc, PCHAR Argv[]);
 BOOLEAN KdbpCmdFileObject(ULONG Argc, PCHAR Argv[]);
 
-VOID
-KdbpPrintCountedString(
-    _In_ PCUNICODE_STRING String);
-
 /* kdbpci.c */
 
 BOOLEAN
@@ -124,6 +179,14 @@ BOOLEAN KdbpCmdDeviceNode(ULONG Argc, PCHAR Argv[]);
 
 /* kdbscript.c */
 
+BOOLEAN
+KdbpJoinWords(
+    _In_ ULONG First,
+    _In_ ULONG Argc,
+    _In_ PCHAR Argv[],
+    _Out_writes_(Length) PCHAR Buffer,
+    _In_ ULONG Length);
+
 VOID KdbpTranscriptAppend(_In_reads_(Length) PCCH String, _In_ ULONG Length);
 VOID KdbpTranscriptCommand(_In_ PCSTR Command);
 BOOLEAN KdbpExpandAlias(_In_ ULONG Argc, _In_ PCHAR Argv[], _Out_writes_(Length) PCHAR Buffer, _In_ ULONG Length);
@@ -134,6 +197,9 @@ BOOLEAN KdbpCmdUnalias(ULONG Argc, PCHAR Argv[]);
 BOOLEAN KdbpCmdTranscript(ULONG Argc, PCHAR Argv[]);
 BOOLEAN KdbpCmdScript(ULONG Argc, PCHAR Argv[]);
 BOOLEAN KdbpCmdRepeat(ULONG Argc, PCHAR Argv[]);
+
+/* kdbtest.c */
+
 BOOLEAN KdbpCmdSelfTest(ULONG Argc, PCHAR Argv[]);
 
 /* kdbtypes.c */
@@ -156,6 +222,16 @@ KdbpPrintInterruptChain(
     _In_ ULONG Vector,
     _In_ PKINTERRUPT Head,
     _In_ BOOLEAN ShowInvalid);
+
+/* kdbexpr.c */
+
+VOID
+KdbpSetLastExpressionValue(
+    _In_ ULONGLONG Value);
+
+VOID
+KdbpSetListEntryValue(
+    _In_ ULONGLONG Value);
 
 /* kdbsymbols.c */
 
@@ -180,7 +256,89 @@ KdbpIsCommandName(
 ULONG
 KdbpCheckCommandTable(VOID);
 
+PCSTR
+KdbpGetCommandName(
+    _In_ ULONG Index);
+
+VOID
+KdbpClearResume(VOID);
+
+VOID
+KdbpResetView(VOID);
+
+VOID
+KdbpPrintBlock(
+    _In_reads_(Length) PCHAR Buffer,
+    _In_ ULONG Length);
+
 /* kdbcore.c */
+
+/* The most entries a walk of a system list visits before it calls the list broken */
+#define KDB_MAXIMUM_LIST_WALK 4096
+
+typedef enum _KDB_WALK_RESULT
+{
+    KdbWalkComplete,
+    KdbWalkStopped,
+    KdbWalkUnreadable,
+    KdbWalkTooLong
+} KDB_WALK_RESULT;
+
+typedef BOOLEAN (NTAPI *PKDB_WALK_ROUTINE)(_In_ PLIST_ENTRY Link, _In_opt_ PVOID Context);
+
+KDB_WALK_RESULT
+KdbpWalkList(
+    _In_ PLIST_ENTRY Head,
+    _In_ ULONG Maximum,
+    _In_ PKDB_WALK_ROUTINE Routine,
+    _In_opt_ PVOID Context,
+    _Out_opt_ PULONG Count,
+    _Out_opt_ PLIST_ENTRY *Broken);
+
+VOID
+KdbpReportWalk(
+    _In_ KDB_WALK_RESULT Result,
+    _In_opt_ PLIST_ENTRY Broken,
+    _In_ ULONG Maximum);
+
+BOOLEAN
+KdbpSetBreakPointInternal(
+    _In_ LONG BreakPointNr);
+
+BOOLEAN
+KdbpStandsOnBreakPoint(
+    _In_ LONG BreakPointNr,
+    _In_ PCONTEXT Context);
+
+/* The most a breakpoint's commands may be */
+#define KDB_BREAKPOINT_COMMANDS_MAX 256
+
+BOOLEAN
+KdbpSetBreakPointCommands(
+    _In_ LONG BreakPointNr,
+    _In_opt_ PCSTR Commands);
+
+BOOLEAN
+KdbpSetBreakPointIgnoreCount(
+    _In_ LONG BreakPointNr,
+    _In_ ULONG Count);
+
+BOOLEAN
+KdbpGetBreakPointCounts(
+    _In_ LONG BreakPointNr,
+    _Out_ PULONG HitCount,
+    _Out_ PULONG IgnoreCount,
+    _Out_ PCSTR *Commands);
+
+/* The commands of the breakpoint that stopped the machine, handed over once */
+BOOLEAN
+KdbpTakeStopCommands(
+    _Out_writes_(Length) PCHAR Buffer,
+    _In_ ULONG Length);
+
+BOOLEAN
+KdbpIsSystemAddress(
+    _In_ ULONG_PTR Address);
 
 BOOLEAN
 KdbpCheckBreakPointCondition(

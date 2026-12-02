@@ -156,6 +156,11 @@ static void WINAPI NdrContextHandleBufferSize(PMIDL_STUB_MESSAGE, unsigned char 
 static unsigned char *WINAPI NdrContextHandleUnmarshall(PMIDL_STUB_MESSAGE, unsigned char **, PFORMAT_STRING, unsigned char);
 
 static unsigned char *WINAPI NdrRangeMarshall(PMIDL_STUB_MESSAGE,unsigned char *, PFORMAT_STRING);
+static unsigned char *WINAPI NdrBlackHoleMarshall(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
+static unsigned char *WINAPI NdrBlackHoleUnmarshall(PMIDL_STUB_MESSAGE, unsigned char **, PFORMAT_STRING, unsigned char);
+static void WINAPI NdrBlackHoleBufferSize(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
+static ULONG WINAPI NdrBlackHoleMemorySize(PMIDL_STUB_MESSAGE, PFORMAT_STRING);
+static void WINAPI NdrBlackHoleFree(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
 static void WINAPI NdrRangeBufferSize(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
 static ULONG WINAPI NdrRangeMemorySize(PMIDL_STUB_MESSAGE, PFORMAT_STRING);
 static void WINAPI NdrRangeFree(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);
@@ -229,7 +234,7 @@ const NDR_MARSHALL NdrMarshaller[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalMarshall,
-  0, 0,
+  0, NdrBlackHoleMarshall,
   /* 0xb7 */
   NdrRangeMarshall,
   NdrBaseTypeMarshall,
@@ -279,7 +284,7 @@ const NDR_UNMARSHALL NdrUnmarshaller[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalUnmarshall,
-  0, 0,
+  0, NdrBlackHoleUnmarshall,
   /* 0xb7 */
   NdrRangeUnmarshall,
   NdrBaseTypeUnmarshall,
@@ -329,7 +334,7 @@ const NDR_BUFFERSIZE NdrBufferSizer[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalBufferSize,
-  0, 0,
+  0, NdrBlackHoleBufferSize,
   /* 0xb7 */
   NdrRangeBufferSize,
   NdrBaseTypeBufferSize,
@@ -379,7 +384,7 @@ const NDR_MEMORYSIZE NdrMemorySizer[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalMemorySize,
-  0, 0,
+  0, NdrBlackHoleMemorySize,
   /* 0xb7 */
   NdrRangeMemorySize,
   NdrBaseTypeMemorySize,
@@ -428,7 +433,7 @@ const NDR_FREE NdrFreer[NDR_TABLE_SIZE] = {
   /* 0xb1 */
   0, 0, 0,
   NdrUserMarshalFree,
-  0, 0,
+  0, NdrBlackHoleFree,
   /* 0xb7 */
   NdrRangeFree,
   NdrBaseTypeFree,
@@ -613,6 +618,144 @@ static inline void SizeVariance(MIDL_STUB_MESSAGE *pStubMsg)
     pStubMsg->BufferLength += 8;
 }
 
+/* Correlation expressions (FC_EXPR correlation op). MIDL emits them for /robust and
+ * /protocol all stubs, also for a plain switch_is(field): the descriptor's offset is then an
+ * index into StubDesc->pExprInfo, whose format is a prefix expression of these tokens. */
+enum
+{
+    FC_EXPR_ILLEGAL = 0,
+    FC_EXPR_CONST32,  /* token, FC type, reserved[2], LONG */
+    FC_EXPR_CONST64,  /* token, FC type, reserved[2], LONGLONG */
+    FC_EXPR_VAR,      /* token, FC type, SHORT offset from the correlation base */
+    FC_EXPR_OPER,     /* token, operator, FC type for casts/indirection, reserved */
+    FC_EXPR_NOOP,     /* padding */
+};
+
+enum
+{
+    OP_UNARY_PLUS = 0x01, OP_UNARY_MINUS, OP_UNARY_NOT, OP_UNARY_COMPLEMENT, OP_UNARY_INDIRECTION,
+    OP_UNARY_CAST, OP_UNARY_AND, OP_UNARY_SIZEOF, OP_UNARY_ALIGNOF, OP_PRE_INCR, OP_PRE_DECR,
+    OP_POST_INCR, OP_POST_DECR, OP_PLUS, OP_MINUS, OP_STAR, OP_SLASH, OP_MOD, OP_LEFT_SHIFT,
+    OP_RIGHT_SHIFT, OP_LESS, OP_LESS_EQUAL, OP_GREATER_EQUAL, OP_GREATER, OP_EQUAL, OP_NOT_EQUAL,
+    OP_AND, OP_OR, OP_XOR, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_EXPRESSION,
+};
+
+static BOOL expr_read_typed(unsigned char type, const void *ptr, LONG_PTR *value)
+{
+    switch (type)
+    {
+    case FC_BYTE: case FC_USMALL: *value = *(const UCHAR *)ptr; return TRUE;
+    case FC_CHAR: case FC_SMALL: *value = *(const CHAR *)ptr; return TRUE;
+    case FC_WCHAR: case FC_USHORT: *value = *(const USHORT *)ptr; return TRUE;
+    case FC_SHORT: *value = *(const SHORT *)ptr; return TRUE;
+    case FC_ULONG: case FC_ERROR_STATUS_T: *value = *(const ULONG *)ptr; return TRUE;
+    case FC_LONG: case FC_ENUM32: *value = *(const LONG *)ptr; return TRUE;
+    case FC_ENUM16: *value = *(const USHORT *)ptr; return TRUE;
+    case FC_HYPER: *value = (LONG_PTR)*(const LONGLONG *)ptr; return TRUE;
+    case FC_INT3264: case FC_UINT3264: case FC_POINTER: *value = *(const LONG_PTR *)ptr; return TRUE;
+    default: FIXME("unhandled expression type 0x%02x\n", type); return FALSE;
+    }
+}
+
+static LONG_PTR expr_cast(unsigned char type, LONG_PTR value)
+{
+    switch (type)
+    {
+    case FC_BYTE: case FC_USMALL: return (UCHAR)value;
+    case FC_CHAR: case FC_SMALL: return (CHAR)value;
+    case FC_WCHAR: case FC_USHORT: case FC_ENUM16: return (USHORT)value;
+    case FC_SHORT: return (SHORT)value;
+    case FC_ULONG: case FC_ERROR_STATUS_T: return (ULONG)value;
+    case FC_LONG: case FC_ENUM32: return (LONG)value;
+    default: return value;
+    }
+}
+
+static PFORMAT_STRING expr_eval(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *base, PFORMAT_STRING p,
+                                LONG_PTR *value, int depth)
+{
+    LONG_PTR a = 0, b = 0, c = 0;
+    unsigned char op, type;
+
+    if (!p || depth > 32)
+        return NULL;
+    while (*p == FC_EXPR_NOOP)
+        p++;
+
+    switch (*p)
+    {
+    case FC_EXPR_CONST32:
+        *value = *(const LONG *)(p + 4);
+        return p + 8;
+    case FC_EXPR_CONST64:
+        *value = (LONG_PTR)*(const LONGLONG *)(p + 4);
+        return p + 12;
+    case FC_EXPR_VAR:
+        if (!base || !expr_read_typed(p[1], base + *(const SHORT *)(p + 2), value))
+            return NULL;
+        return p + 4;
+    case FC_EXPR_OPER:
+        break;
+    default:
+        FIXME("unknown expression token 0x%02x\n", *p);
+        return NULL;
+    }
+
+    op = p[1];
+    type = p[2];
+    p += 4;
+    if (!(p = expr_eval(pStubMsg, base, p, &a, depth + 1)))
+        return NULL;
+
+    switch (op)
+    {
+    case OP_UNARY_PLUS: *value = a; return p;
+    case OP_UNARY_MINUS: *value = -a; return p;
+    case OP_UNARY_NOT: *value = !a; return p;
+    case OP_UNARY_COMPLEMENT: *value = ~a; return p;
+    case OP_UNARY_CAST: *value = expr_cast(type, a); return p;
+    case OP_UNARY_INDIRECTION:
+        if (!a || !expr_read_typed(type, (const void *)a, value))
+            return NULL;
+        return p;
+    case OP_EXPRESSION:
+        if (!(p = expr_eval(pStubMsg, base, p, &b, depth + 1)) || !(p = expr_eval(pStubMsg, base, p, &c, depth + 1)))
+            return NULL;
+        *value = a ? b : c;
+        return p;
+    default:
+        break;
+    }
+
+    if (!(p = expr_eval(pStubMsg, base, p, &b, depth + 1)))
+        return NULL;
+    switch (op)
+    {
+    case OP_PLUS: *value = a + b; break;
+    case OP_MINUS: *value = a - b; break;
+    case OP_STAR: *value = a * b; break;
+    case OP_SLASH: if (!b) return NULL; *value = a / b; break;
+    case OP_MOD: if (!b) return NULL; *value = a % b; break;
+    case OP_LEFT_SHIFT: *value = a << b; break;
+    case OP_RIGHT_SHIFT: *value = a >> b; break;
+    case OP_LESS: *value = a < b; break;
+    case OP_LESS_EQUAL: *value = a <= b; break;
+    case OP_GREATER_EQUAL: *value = a >= b; break;
+    case OP_GREATER: *value = a > b; break;
+    case OP_EQUAL: *value = a == b; break;
+    case OP_NOT_EQUAL: *value = a != b; break;
+    case OP_AND: *value = a & b; break;
+    case OP_OR: *value = a | b; break;
+    case OP_XOR: *value = a ^ b; break;
+    case OP_LOGICAL_AND: *value = a && b; break;
+    case OP_LOGICAL_OR: *value = a || b; break;
+    default:
+        FIXME("unhandled expression operator 0x%02x\n", op);
+        return NULL;
+    }
+    return p;
+}
+
 PFORMAT_STRING ComputeConformanceOrVariance(
     MIDL_STUB_MESSAGE *pStubMsg, unsigned char *pMemory,
     PFORMAT_STRING pFormat, ULONG_PTR def, ULONG_PTR *pCount)
@@ -664,6 +807,26 @@ PFORMAT_STRING ComputeConformanceOrVariance(
     break;
   default:
     FIXME("unknown conformance type %x, expect crash.\n", pFormat[0] & 0xf0);
+    goto finish_conf;
+  }
+
+  if (pFormat[1] == FC_EXPR)
+  {
+    const NDR_EXPR_DESC *expr = pStubMsg->StubDesc ? pStubMsg->StubDesc->pExprInfo : NULL;
+    LONG_PTR value;
+
+    if (!expr || !expr->pOffset || !expr->pFormatExpr)
+    {
+      ERR("correlation expression %d without expression table\n", ofs);
+      RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    }
+    if (!expr_eval(pStubMsg, ptr, expr->pFormatExpr + expr->pOffset[(USHORT)ofs], &value, 0))
+    {
+      ERR("cannot evaluate correlation expression %d\n", ofs);
+      RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    }
+    TRACE("correlation expression %d = %Id\n", ofs, value);
+    *pCount = value;
     goto finish_conf;
   }
 
@@ -7567,3 +7730,85 @@ static void WINAPI NdrSystemHandleFree(PMIDL_STUB_MESSAGE pStubMsg,
     }
 }
 #endif
+
+/*
+ * FC_BLKHOLE wraps another type with a constraint that the stub checks itself.
+ * MIDL emits it, for instance, for a string with a length range:
+ *
+ *   FC_BLKHOLE, flags<1>, offset_to_type<2>, min<4>, max<4>, <type> (e.g. FC_C_WSTRING, FC_PAD)
+ *
+ * The data goes on the wire as the wrapped type; the bounds are checked on unmarshalling.
+ */
+static PFORMAT_STRING blackhole_inner(PFORMAT_STRING pFormat)
+{
+    return pFormat + 2 + *(const SHORT *)(pFormat + 2);
+}
+
+static void blackhole_check(PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    ULONG low = *(const ULONG *)(pFormat + 4), high = *(const ULONG *)(pFormat + 8);
+
+    /* only the string forms carry a count that the bounds apply to */
+    if (*(const SHORT *)(pFormat + 2) != 10 ||
+        (*inner != FC_C_CSTRING && *inner != FC_C_WSTRING && *inner != FC_CSTRING && *inner != FC_WSTRING))
+        return;
+    if (pStubMsg->ActualCount < low || pStubMsg->ActualCount > high)
+    {
+        ERR("string length %lu outside [%lu, %lu]\n", pStubMsg->ActualCount, low, high);
+        RpcRaiseException(RPC_X_INVALID_BOUND);
+    }
+}
+
+static unsigned char *WINAPI NdrBlackHoleMarshall(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *pMemory,
+                                                  PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_MARSHALL m = NdrMarshaller[*inner & NDR_TABLE_MASK];
+
+    TRACE("(%p, %p, %p)\n", pStubMsg, pMemory, pFormat);
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    return m(pStubMsg, pMemory, inner);
+}
+
+static unsigned char *WINAPI NdrBlackHoleUnmarshall(PMIDL_STUB_MESSAGE pStubMsg, unsigned char **ppMemory,
+                                                    PFORMAT_STRING pFormat, unsigned char fMustAlloc)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_UNMARSHALL m = NdrUnmarshaller[*inner & NDR_TABLE_MASK];
+    unsigned char *ret;
+
+    TRACE("(%p, %p, %p, %d)\n", pStubMsg, ppMemory, pFormat, fMustAlloc);
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    ret = m(pStubMsg, ppMemory, inner, fMustAlloc);
+    blackhole_check(pStubMsg, pFormat);
+    return ret;
+}
+
+static void WINAPI NdrBlackHoleBufferSize(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *pMemory,
+                                          PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_BUFFERSIZE m = NdrBufferSizer[*inner & NDR_TABLE_MASK];
+
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    m(pStubMsg, pMemory, inner);
+}
+
+static ULONG WINAPI NdrBlackHoleMemorySize(PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_MEMORYSIZE m = NdrMemorySizer[*inner & NDR_TABLE_MASK];
+
+    if (!m) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    return m(pStubMsg, inner);
+}
+
+static void WINAPI NdrBlackHoleFree(PMIDL_STUB_MESSAGE pStubMsg, unsigned char *pMemory,
+                                    PFORMAT_STRING pFormat)
+{
+    PFORMAT_STRING inner = blackhole_inner(pFormat);
+    NDR_FREE m = NdrFreer[*inner & NDR_TABLE_MASK];
+
+    if (m) m(pStubMsg, pMemory, inner);
+}

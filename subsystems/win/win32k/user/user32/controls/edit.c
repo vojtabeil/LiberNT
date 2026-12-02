@@ -505,7 +505,7 @@ static SCRIPT_STRING_ANALYSIS EDIT_UpdateUniscribeData(EDITSTATE *es, HDC dc, IN
 
 static inline INT get_vertical_line_count(EDITSTATE *es)
 {
-	INT vlc = (es->format_rect.bottom - es->format_rect.top) / es->line_height;
+	INT vlc = es->line_height ? (es->format_rect.bottom - es->format_rect.top) / es->line_height : 0;
 	return max(1,vlc);
 }
 
@@ -1718,7 +1718,7 @@ static void EDIT_UpdateScrollInfo(EDITSTATE *es)
 	si.fMask	= SIF_PAGE | SIF_POS | SIF_RANGE | SIF_DISABLENOSCROLL;
 	si.nMin		= 0;
 	si.nMax		= es->line_count - 1;
-	si.nPage	= (es->format_rect.bottom - es->format_rect.top) / es->line_height;
+	si.nPage	= es->line_height ? (es->format_rect.bottom - es->format_rect.top) / es->line_height : 0;
 	si.nPos		= es->y_offset;
 	TRACE("SB_VERT, nMin=%d, nMax=%d, nPage=%d, nPos=%d\n",
 		si.nMin, si.nMax, si.nPage, si.nPos);
@@ -1756,8 +1756,12 @@ static BOOL EDIT_EM_LineScroll_internal(EDITSTATE *es, INT dx, INT dy)
 	INT nyoff;
 	INT x_offset_in_pixels;
 	HWND hwnd = es->hwndSelf;
-	INT lines_per_page = (es->format_rect.bottom - es->format_rect.top) /
-			      es->line_height;
+	INT lines_per_page;
+
+	if (!es->line_height || !es->char_width)
+		return TRUE;
+
+	lines_per_page = (es->format_rect.bottom - es->format_rect.top) / es->line_height;
 
 	if (es->style & ES_MULTILINE)
 	{
@@ -1879,10 +1883,7 @@ static void EDIT_ImmSetCompositionWindow(EDITSTATE *es, POINT pt)
     HWND hwnd = es->hwndSelf;
     HIMC hIMC = ImmGetContext(hwnd);
     if (!hIMC)
-    {
-        ERR("!hIMC\n");
         return;
-    }
 
     CompForm.ptCurrentPos = pt;
     if (es->style & ES_MULTILINE)
@@ -1910,7 +1911,6 @@ static void EDIT_SetCaretPos(EDITSTATE *es, INT pos,
 {
 	LRESULT res = EDIT_EM_PosFromChar(es, pos, after_wrap);
 #ifdef __REACTOS__
-    HKL hKL = GetKeyboardLayout(0);
     POINT pt = { (short)LOWORD(res), (short)HIWORD(res) };
     HWND hwnd = es->hwndSelf;
 
@@ -1921,9 +1921,7 @@ static void EDIT_SetCaretPos(EDITSTATE *es, INT pos,
     SetCaretPos(pt.x, pt.y);
     if ((EDITSTATE *)GetWindowLongPtrW(hwnd, 0) != es) return;
 
-    /* Cicero/TSF layouts manage their UI through the text service. */
-    if (IS_IME_HKL(hKL))
-        EDIT_ImmSetCompositionWindow(es, pt);
+    EDIT_ImmSetCompositionWindow(es, pt);
 #else
 	TRACE("%d - %dx%d\n", pos, (short)LOWORD(res), (short)HIWORD(res));
 	SetCaretPos((short)LOWORD(res), (short)HIWORD(res));
@@ -4174,15 +4172,17 @@ static void EDIT_WM_SetFont(EDITSTATE *es, HFONT font, BOOL redraw)
 		ShowCaret(es->hwndSelf);
 	}
 #ifdef __REACTOS__
-    if (IS_IME_HKL(GetKeyboardLayout(0)))
     {
         LOGFONTW lf;
         HIMC hIMC = ImmGetContext(es->hwndSelf);
-        if (font == NULL)
-            font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        GetObjectW(font, sizeof(lf), &lf);
-        ImmSetCompositionFontW(hIMC, &lf);
-        ImmReleaseContext(es->hwndSelf, hIMC);
+        if (hIMC)
+        {
+            if (font == NULL)
+                font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+            GetObjectW(font, sizeof(lf), &lf);
+            ImmSetCompositionFontW(hIMC, &lf);
+            ImmReleaseContext(es->hwndSelf, hIMC);
+        }
     }
 #endif
 }

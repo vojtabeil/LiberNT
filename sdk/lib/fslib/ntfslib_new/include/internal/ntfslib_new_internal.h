@@ -132,6 +132,13 @@ NtfsAcquireMutex(_Inout_ PFAST_MUTEX Mutex);
 void
 NtfsReleaseMutex(_Inout_ PFAST_MUTEX Mutex);
 
+void*
+NtfsReadPointerAcquire(_In_ void* const volatile* Source);
+
+void
+NtfsWritePointerRelease(_Out_ void* volatile* Destination,
+                        _In_opt_ void* Value);
+
 BOOLEAN
 NtfsIsNameInExpression(_In_     PUNICODE_STRING Expression,
                        _In_     PUNICODE_STRING Name,
@@ -193,6 +200,26 @@ struct DataRun
 struct NonResidentMappingUpdate;
 typedef struct NonResidentMappingUpdate *PNonResidentMappingUpdate;
 
+typedef struct NtfsWimExtent
+{
+    ULONGLONG FileOffset;
+    ULONGLONG DiskOffset;
+    ULONGLONG Length;
+} NtfsWimExtent, *PNtfsWimExtent;
+
+typedef struct NtfsWimDataSource
+{
+    struct NtfsWimDataSource* Next;
+    ULONGLONG Id;
+    ULONG RecordNumber;
+    ULONGLONG Size;
+    ULONG ChunkSize;
+    BOOLEAN Compressed;
+    BOOLEAN Lzx;
+    ULONG ExtentCount;
+    PNtfsWimExtent Extents;
+} NtfsWimDataSource, *PNtfsWimDataSource;
+
 struct DataRunCacheEntry;
 typedef struct DataRunCacheEntry *PDataRunCacheEntry;
 
@@ -223,6 +250,12 @@ NTSTATUS
 NtfsApplyFixup(_Inout_ PNTFSRecordHeader Header,
                _In_ ULONG RecordSize,
                _In_ ULONG BytesPerSector);
+
+BOOLEAN
+NtfsGetFixupStride(_In_ ULONG UpdateSequenceCount,
+                   _In_ ULONG RecordSize,
+                   _In_ ULONG BytesPerSector,
+                   _Out_ PULONG Stride);
 
 NTSTATUS
 NtfsCommitFixup(_Inout_ PNTFSRecordHeader Header,
@@ -264,6 +297,7 @@ struct _BTreeKey
 };
 
 /* Private macros */
+#define NTFS_METADATA_BLOCK_SIZE 4096u
 #define BytesPerCluster(Volume) (Volume->BytesPerSector * Volume->SectorsPerCluster)
 
 #define FileRef(Key) ((Key)->Entry->Data.Directory.IndexedFile)
@@ -292,12 +326,18 @@ FileRecordNumber < ((DiskVolume->SectorsPerCluster * DiskVolume->BytesPerSector)
  ? (1UL << (-(DiskVolume)->ClustersPerIndexRecord)) \
  : (BytesPerCluster(DiskVolume) * (DiskVolume)->ClustersPerIndexRecord))
 
+// INDEX_ROOT holds the index record size in clusters, or in index VCN units when a record is smaller than a cluster
+#define IndexRootClustersPerIndexRecord(DiskVolume) \
+((UCHAR)((BytesPerIndexRecord(DiskVolume) < BytesPerCluster(DiskVolume)) \
+ ? (BytesPerIndexRecord(DiskVolume) / (DiskVolume)->BytesPerSector) \
+ : (BytesPerIndexRecord(DiskVolume) / BytesPerCluster(DiskVolume))))
+
 #define IsRootFile(Path) \
 ((Path)[0] == L'\0' || ((Path)[0] == L'\\' && (Path)[1] == L'\0'))
 
 #define MFTDiskOffset (MFTLCN * BytesPerCluster(DiskVolume))
 #define MFTMirrDiskOffset (MFTMirrLCN * BytesPerCluster(DiskVolume))
-#define FileRecordOffset(FileRecordNumber) (FileRecordNumber * FileRecordSize)
+#define FileRecordOffset(FileRecordNumber) ((ULONGLONG)(FileRecordNumber) * FileRecordSize)
 
 #define GetOffset(LCN) (LCN * BytesPerCluster(DiskVolume))
 #define GetRunSize(Run) (Run->Length * BytesPerCluster(DiskVolume))
@@ -527,6 +567,48 @@ NtfsFlushVolumeContext(_In_opt_ void* Context);
 
 #ifdef __cplusplus
 
+#define NTFS_LOOKUP_SLOTS 16
+/* Entries an index-node search collects to bisect; a fuller node is walked in order (a 4 KiB $I30 node holds 46). */
+#define NTFS_INDEX_SEARCH_ENTRIES 64
+
+/* Entry offsets from the node header, kept with a cached node once a search has checked them. */
+typedef struct _NtfsIndexEntryTable
+{
+    BOOLEAN Valid;
+    ULONG Count;
+    ULONG EndOffset;
+    ULONG Offsets[NTFS_INDEX_SEARCH_ENTRIES];
+} NtfsIndexEntryTable, *PNtfsIndexEntryTable;
+
+/* An index name as part of a lookup-cache key; 0 for a name longer than four characters, whose nodes are not cached. */
+static inline ULONGLONG
+NtfsLookupIndexName(_In_ PCWSTR Name)
+{
+    ULONGLONG Key = 0;
+
+    for (ULONG Index = 0; Name[Index]; Index++)
+    {
+        if (Index == 4)
+            return 0;
+        Key = (Key << 16) | (USHORT)Name[Index];
+    }
+    return Key;
+}
+
+typedef struct _NtfsLookupSlot
+{
+    PUCHAR Buffer;
+    ULONG BufferSize;
+    ULONGLONG FileReference;
+    ULONGLONG IndexName;
+    ULONGLONG VCN;
+    ULONG LastUse;
+    BOOLEAN Valid;
+    BOOLEAN Busy;
+    BOOLEAN Private;
+    NtfsIndexEntryTable Table;
+} NtfsLookupSlot, *PNtfsLookupSlot;
+
 typedef class Volume
 {
 public:
@@ -544,6 +626,8 @@ public:
     BOOLEAN IsReadOnly = FALSE;
     BOOLEAN ShowMetadataFiles = FALSE;
     BOOLEAN Generate8dot3Names = FALSE;
+    /* Zero until $MFT record 0 is read; new records follow it. */
+    ULONG FixupStride = 0;
 
     /*
      * Where to begin the free-cluster search. Without it every allocation
@@ -552,6 +636,9 @@ public:
      * releasing clusters pulls it back so space is never stranded.
      */
     ULONGLONG FreeClusterHint = 0;
+
+    ULONGLONG MftZoneStart = 0;
+    ULONGLONG MftZoneEnd = 0;
 
     ULONGLONG AllocationLimit = 0;
     ULONGLONG ReservedClusters = 0;
@@ -576,9 +663,48 @@ public:
      * name resolution was a fifth of the lookup. Descents never nest. */
     PUCHAR IndexWorkBuffer = NULL;
     ULONG IndexWorkBufferSize = 0;
-    ULONGLONG IndexWorkFileReference = 0;
-    ULONGLONG IndexWorkVCN = 0;
-    BOOLEAN IndexWorkBufferValid = FALSE;
+
+    /* Cached index nodes by file, index name and VCN; each write replaces its copy and each free drops it. */
+    NtfsLookupSlot LookupSlots[NTFS_LOOKUP_SLOTS] = {};
+    ULONG LookupClock = 0;
+
+    /* A slot to use for the node; Hit says it already holds it. Previous, if any, is released first. */
+    PNtfsLookupSlot
+    AcquireLookupSlot(_In_ ULONGLONG FileReference,
+                      _In_ ULONGLONG IndexName,
+                      _In_ ULONGLONG Vcn,
+                      _In_ ULONG BufferSize,
+                      _Out_ PBOOLEAN Hit,
+                      _In_opt_ PNtfsLookupSlot Previous = NULL);
+
+    void
+    ReleaseLookupSlot(_In_ PNtfsLookupSlot Slot);
+
+    BOOLEAN
+    CopyLookupNode(_In_ ULONGLONG FileReference,
+                   _In_ ULONGLONG IndexName,
+                   _In_ ULONGLONG Vcn,
+                   _Out_writes_bytes_(Size) PUCHAR Image,
+                   _In_ ULONG Size);
+
+    /* A slot for the node about to be written, every older copy dropped; NULL when none is free. */
+    PNtfsLookupSlot
+    BeginLookupStore(_In_ ULONGLONG FileReference,
+                     _In_ ULONGLONG IndexName,
+                     _In_ ULONGLONG Vcn,
+                     _In_ ULONG Size);
+
+    void
+    EndLookupStore(_In_ PNtfsLookupSlot Slot,
+                   _In_ BOOLEAN Valid);
+
+    void
+    InvalidateLookupNode(_In_ ULONGLONG FileReference,
+                         _In_ ULONGLONG IndexName,
+                         _In_ ULONGLONG Vcn);
+
+    void
+    ForgetLookupNodes();
 
     /* Free list of record-sized buffers. Every parsed record allocated and
      * freed 1 KB of pool; recycling them needs its own lock because records
@@ -587,6 +713,8 @@ public:
     PUCHAR RecordPoolHead = NULL;
     ULONG RecordPoolCount = 0;
     ULONG RecordPoolBufferSize = 0;
+
+    FAST_MUTEX LazyCacheMutex;
 
     FAST_MUTEX SecurityCacheMutex;
     ULONG SecurityCacheId[NTFS_SECURITY_CACHE_ENTRIES] = {};
@@ -603,6 +731,27 @@ public:
     PUCHAR RecordCacheData[NTFS_SECURITY_CACHE_ENTRIES] = {};
     ULONGLONG RecordCacheStamp[NTFS_SECURITY_CACHE_ENTRIES] = {};
     ULONG RecordCacheNext = 0;
+
+    /* WIM files of this volume that back its WOF pointer files; built when the volume opens and constant afterwards. */
+    PNtfsWimDataSource WimSources = NULL;
+
+    NTSTATUS
+    LoadWimDataSources();
+
+    PNtfsWimDataSource
+    FindWimDataSource(_In_ ULONGLONG DataSourceId);
+
+    BOOLEAN
+    IsWimDataSource(_In_ ULONG RecordNumber);
+
+    NTSTATUS
+    RemapWimDataSource(_In_ class FileRecord* File);
+
+    NTSTATUS
+    ReadWimDataSource(_In_ PNtfsWimDataSource Source,
+                      _Out_writes_bytes_(Length) PUCHAR Buffer,
+                      _In_ ULONG Length,
+                      _In_ ULONGLONG Offset);
 
     ~Volume();
 
@@ -656,7 +805,11 @@ public:
     AllocateClusters(_In_ ULONGLONG PreferredLCN,
                      _In_ ULONG ClusterCount,
                      _In_ ULONG MaxRuns,
-                     _Out_ PDataRun* Runs);
+                     _Out_ PDataRun* Runs,
+                     _In_ BOOLEAN ForMft = FALSE);
+
+    void
+    SetMftZone(_In_ ULONGLONG MftEndLcn);
 
     /*
      * Clears the $Bitmap bits for runs previously returned by
@@ -711,7 +864,7 @@ public:
     PWSTR
     GetUpcaseTable()
     {
-        return UpcaseTable;
+        return (PWSTR)NtfsReadPointerAcquire((void* const volatile*)&UpcaseTable);
     }
 
     /**
@@ -779,9 +932,8 @@ public:
      * @return
      * STATUS_SUCCESS if successful.
      */
-    NTSTATUS WriteVolume(_In_    ULONGLONG Offset,
-                         _In_    ULONG Length,
-                         _Inout_ PUCHAR Buffer);
+    NTSTATUS WriteVolume(_In_ ULONGLONG Offset, _In_ ULONG Length, _Inout_ PUCHAR Buffer,
+                         _In_ NTFS_WRITE_VOLUME_ROUTINE *Write = NtfsWriteVolumeContext);
 
     NTSTATUS FlushVolume();
 
@@ -883,6 +1035,52 @@ FileRecordHeaderHasNumber(_In_ const FileRecordHeader* Header)
     return Header->Header.UpdateSequenceOffset >= FIELD_OFFSET(FileRecordHeader, MFTRecordNumber) + sizeof(ULONG);
 }
 
+/* NTFS keeps the packed EA size in the low and the unpacked surplus in the high half of the $FILE_NAME EA field */
+static inline ULONG
+NtfsMakeFileNameEaInformation(_In_ USHORT PackedEaSize,
+                              _In_ ULONG UnpackedEaSize)
+{
+    ULONG Surplus;
+
+    if (PackedEaSize == 0)
+        return 0;
+    Surplus = UnpackedEaSize > PackedEaSize ? UnpackedEaSize - PackedEaSize : 0;
+    if (Surplus > 0xFFFF)
+        Surplus = 0xFFFF;
+    return (ULONG)PackedEaSize | (Surplus << 16);
+}
+
+static inline void
+NtfsSetFileNameEaInformation(_Inout_ PFileNameEx FileName,
+                             _In_ ULONG EaInformation)
+{
+    FileName->Extended.EAInfo.PackedEASize = (USHORT)(EaInformation & 0xFFFF);
+    FileName->Extended.EAInfo.Padding = (USHORT)(EaInformation >> 16);
+    if (FileName->Extended.EAInfo.PackedEASize != 0)
+        FileName->Flags |= FILE_PERM_EA;
+    else
+        FileName->Flags &= ~(UINT32)FILE_PERM_EA;
+}
+
+static inline ULONG
+NtfsFileNameEaSize(_In_ const FileNameEx *FileName)
+{
+    if (FileName->Extended.EAInfo.PackedEASize == 0)
+        return 0;
+    return (ULONG)FileName->Extended.EAInfo.PackedEASize + FileName->Extended.EAInfo.Padding;
+}
+
+BOOLEAN
+ValidateSecurityDescriptor(_In_ const UCHAR* Descriptor,
+                           _In_ ULONG DescriptorLength);
+
+/* Windows records a resident stream's allocation as its length rounded up to 8. */
+inline ULONGLONG
+NtfsResidentAllocatedSize(_In_ ULONGLONG DataLength)
+{
+    return (DataLength + 7) & ~(ULONGLONG)7;
+}
+
 typedef class FileRecord
 {
 public:
@@ -946,6 +1144,11 @@ public:
         _In_reads_(UpdateCount)
             const NtfsExtendedAttributeUpdate* Updates,
         _In_ ULONG UpdateCount);
+    NTSTATUS InitializeExtendedAttributes(
+        _In_reads_(UpdateCount)
+            const NtfsExtendedAttributeUpdate* Updates,
+        _In_ ULONG UpdateCount,
+        _Out_ PULONG EaInformation);
     NTSTATUS
     SetSecurityDescriptor(
         _In_reads_bytes_(BufferLength) const UCHAR* Buffer,
@@ -960,9 +1163,26 @@ public:
         _Out_ PULONG DroppedNames,
         _Out_ PBOOLEAN DroppedUnnamedData);
 
+    NTSTATUS
+    RestoreAttributeListEntries(
+        _In_ FileRecord* Extension,
+        _In_ BOOLEAN (*Keep)(_In_ void* Context, _In_ const AttributeListEx* Entry),
+        _In_ void* Context,
+        _In_ BOOLEAN Commit,
+        _Out_ PULONG Missing);
+
     NTSTATUS ReadSecurityDescriptor(
         _In_opt_ PUCHAR Buffer,
         _Inout_ PULONG BufferLength);
+
+    NTSTATUS ReadCachedSecurityDescriptor(
+        _In_opt_ PUCHAR Buffer,
+        _Inout_ PULONG BufferLength);
+
+    NTSTATUS GetSecurityId(
+        _Out_ PULONG SecurityId);
+
+    BOOLEAN HasAttributeList();
 
     NTSTATUS
     GetBasicInformation(
@@ -984,8 +1204,17 @@ public:
     UINT32
     GetAutomaticTimestampMask() const;
 
+    void
+    DeferDirectoryTimes(_In_ BOOLEAN Defer);
+
     NTSTATUS
     UpdateAutomaticTimestamps(_In_ UINT32 Fields);
+
+    NTSTATUS
+    DeferFileNameUpdates(_In_ BOOLEAN Defer);
+
+    NTSTATUS
+    FlushFileNameUpdates();
 
     NTSTATUS
     TouchDirectory();
@@ -1013,7 +1242,8 @@ public:
     NTSTATUS
     SetFileDataSize(_In_ AttributeType AttrType,
                     _In_opt_ PWSTR StreamName,
-                    _In_ ULONGLONG NewSize);
+                    _In_ ULONGLONG NewSize,
+                    _In_ ULONGLONG AllocationFloor = 0);
 
     NTSTATUS SetFileValidDataLength(_In_ AttributeType AttrType, _In_opt_ PWSTR StreamName, _In_ ULONGLONG NewValidDataLength);
 
@@ -1068,6 +1298,10 @@ public:
         _Inout_ PULONG StreamCount);
 
     NTSTATUS
+    WriteResident(_In_ PUCHAR Buffer, _In_ ULONG Length, _In_ ULONGLONG Offset,
+                  _In_ NTFS_TRANSFER_RESIDENT_WRITE *Transfer, _In_ void *Context, _Out_ PBOOLEAN Handled);
+
+    NTSTATUS
     UpdateResidentData(_In_ PAttribute TargetAttribute,
                        _In_ PUCHAR Buffer,
                        _In_ PULONG Length,
@@ -1090,8 +1324,7 @@ public:
     GetAllocationSignature();
 
     NTSTATUS
-    GetRecordDiskRange(_Out_ PULONGLONG Offset,
-                       _Out_ PULONG Length);
+    GetRecordDiskRange(_Out_ PULONGLONG Offset, _Out_ PULONG Length, _In_opt_ PAttribute Target = NULL);
 
 private:
     friend class Directory;
@@ -1107,7 +1340,15 @@ private:
     ULONG AttributeListLength = 0;
     UINT32 AutomaticTimestampMask =
         NTFS_AUTOMATIC_TIMESTAMP_FIELDS;
-    UCHAR WofProbeState = 0; /* 0 unknown, 1 absent/non-file, 2 present */
+    BOOLEAN FileNameUpdatesDeferred = FALSE;
+    BOOLEAN DirectoryTimesDeferred = FALSE;
+    UINT32 PendingFileNameFields = 0;
+    ULONGLONG PendingAllocatedSize = 0;
+    ULONGLONG PendingDataSize = 0;
+    ULONG PendingEaInformation = 0;
+    ULONG PendingReparseTag = 0;
+    ULONG PendingStorageFlags = 0;
+    UCHAR WofProbeState = 0; /* 0 unknown, 1 absent/non-file, 2 present, 3 backed by a WIM and parsed on each read */
     ULONG WofAlgorithm = 0;
     ULONG WofChunkSize = 0;
 
@@ -1189,6 +1430,9 @@ private:
         _Out_opt_ PULONG DataLength);
 
     NTSTATUS
+    SetStandardEaFlag(_In_ BOOLEAN HasExtendedAttributes);
+
+    NTSTATUS
     GetStandardInformationForUpdate(
         _Out_ PAttribute* Attribute,
         _Out_ PStandardInformationEx* Standard);
@@ -1208,7 +1452,9 @@ private:
         _In_ ULONG NameLength,
         _In_ BOOLEAN IsDirectory,
         _In_ ULONG FileAttributes,
-        _Out_ PFileNameEx* CreatedName);
+        _Out_ PFileNameEx* CreatedName,
+        _In_opt_ const UCHAR* SecurityDescriptor = NULL,
+        _In_ ULONG SecurityDescriptorLength = 0);
 
     NTSTATUS
     ReplaceListedExtendedAttributes(
@@ -1348,7 +1594,8 @@ private:
                         _In_ ULONG Length,
                         _In_ ULONGLONG Offset,
                         _In_ ULONGLONG NewDataSize,
-                        _In_ ULONGLONG RequestedAllocationSize);
+                        _In_ ULONGLONG RequestedAllocationSize,
+                        _In_opt_ NTFS_TRANSFER_RESIDENT_WRITE *Transfer = NULL, _In_opt_ void *Context = NULL);
 
     NTSTATUS
     ExtendNonResidentData(_In_ PAttribute TargetAttribute,
@@ -1356,9 +1603,6 @@ private:
                           _In_ ULONG Length,
                           _In_ ULONGLONG Offset);
 
-    NTSTATUS
-    ResizeNonResidentData(_In_ PAttribute TargetAttribute,
-                          _In_ ULONGLONG NewDataSize);
 
     NTSTATUS
     ResizeSparseData(_In_ PAttribute TargetAttribute,
@@ -1378,14 +1622,14 @@ private:
                         _In_ ULONGLONG DataSize);
 
     NTSTATUS
-    UpdateFileNameEaSize(_In_ USHORT PackedEaSize);
+    UpdateFileNameEaSize(_In_ ULONG EaInformation);
 
     NTSTATUS
     UpdateFileNameInformation(
         _In_ UINT32 Fields,
         _In_ ULONGLONG AllocatedSize,
         _In_ ULONGLONG DataSize,
-        _In_ USHORT PackedEaSize,
+        _In_ ULONG EaInformation,
         _In_ ULONG ReparseTag,
         _In_ ULONG StorageFlags);
 
@@ -1397,14 +1641,14 @@ private:
                              _In_ ULONGLONG DataSize);
 
     NTSTATUS
-    SynchronizeFileNameEaSize(_In_ USHORT PackedEaSize);
+    SynchronizeFileNameEaSize(_In_ ULONG EaInformation);
 
     NTSTATUS
     SynchronizeFileNameInformation(
         _In_ UINT32 Fields,
         _In_ ULONGLONG AllocatedSize,
         _In_ ULONGLONG DataSize,
-        _In_ USHORT PackedEaSize,
+        _In_ ULONG EaInformation,
         _In_ ULONG ReparseTag,
         _In_ ULONG StorageFlags);
 
@@ -1415,7 +1659,7 @@ private:
         _In_ UINT32 Fields,
         _In_ ULONGLONG AllocatedSize,
         _In_ ULONGLONG DataSize,
-        _In_ USHORT PackedEaSize,
+        _In_ ULONG EaInformation,
         _In_ ULONG ReparseTag,
         _In_ ULONG StorageFlags);
 
@@ -1533,7 +1777,33 @@ NtfsFindIndexInsertionPoint(
     _Out_ PULONG InsertionOffset,
     _Out_ PULONGLONG ChildVcn,
     _Out_ PBOOLEAN Descend,
-    _Out_opt_ PBOOLEAN FoundExact = NULL);
+    _Out_opt_ PBOOLEAN FoundExact = NULL,
+    _In_opt_ PNtfsIndexEntryTable Table = NULL);
+
+/*
+ * Holds the node in a lookup slot, reading it on a miss. *Slot is released first and on return holds the
+ * slot to read the node from, for the caller to release; the node in it must not be changed.
+ */
+NTSTATUS
+PinIndexNode(
+    _In_ PVolume DiskVolume,
+    _In_ PFileRecord DirectoryFile,
+    _In_ PCWSTR IndexName,
+    _In_ ULONG RecordSize,
+    _In_ ULONGLONG AllocationUnit,
+    _In_ ULONGLONG Vcn,
+    _Inout_ PNtfsLookupSlot* Slot);
+
+/* Writes one index node; Image is in memory form and leaves with its update sequence applied. */
+NTSTATUS
+WriteIndexNode(
+    _In_ PVolume DiskVolume,
+    _In_ PFileRecord DirectoryFile,
+    _In_ PCWSTR IndexName,
+    _In_ ULONGLONG Vcn,
+    _In_ ULONGLONG AllocationUnit,
+    _In_ ULONG RecordSize,
+    _Inout_updates_bytes_(RecordSize) PUCHAR Image);
 
 typedef class Directory : BTree
 {
@@ -1567,6 +1837,9 @@ public:
     NTSTATUS
     GetNextEntry(_In_ BOOLEAN RestartScan,
                  _Out_ PNtfsDirectoryEntry Entry);
+
+    NTSTATUS
+    VisitNames(PFileRecord File, PNtfsDirectoryNameCallback Callback, void* Context);
 
     // ./editdir.cpp
     NTSTATUS
@@ -1634,6 +1907,8 @@ private:
     ULONG EnumerationDepth = 0;
     LONG EnumerationLoadedDepth = -1;
     ULONGLONG EnumerationLoadedVCN = ~(ULONGLONG)0;
+    PUCHAR EnumerationBuffer = NULL;
+    ULONG EnumerationBufferSize = 0;
     BOOLEAN DirectEnumeration = FALSE;
 
     // ./editdir.cpp
@@ -1656,6 +1931,16 @@ private:
         _In_ BOOLEAN ListInternal,
         _In_ ULONG RecordSize,
         _In_ ULONGLONG AllocationUnit);
+
+    static NTSTATUS
+    PlaceIndexAllocationInExtension(
+        _In_ PVolume DiskVolume,
+        _In_ PFileRecord DirectoryFile,
+        _In_ PCWSTR IndexName,
+        _In_ PUCHAR Image,
+        _In_ ULONG RecordSize,
+        _In_reads_bytes_(RootValueLength) PUCHAR RootValue,
+        _In_ ULONG RootValueLength);
 
     NTSTATUS
     ReleaseEmptyIndexNode(
@@ -1770,8 +2055,17 @@ public:
                     _In_ INT8   ClustersPerFileRecord);
     ~MasterFileTable();
 
+    BOOLEAN
+    IsInitialized() const
+    {
+        return MFTFile != NULL && MFTDataAttr != NULL;
+    }
+
     NTSTATUS
     WriteFileRecordToMFT(_In_ PFileRecord File);
+
+    NTSTATUS
+    FindAllocationCandidate(_Out_ PULONGLONG Number);
 
     NTSTATUS
     GetFileRecordDiskOffset(_In_ ULONGLONG RecordNumber,
@@ -1832,7 +2126,9 @@ public:
         _In_ ULONG FileAttributes,
         _Out_ PFileRecord* File,
         _In_opt_ PCWSTR ShortName = NULL,
-        _In_ ULONG ShortNameLength = 0);
+        _In_ ULONG ShortNameLength = 0,
+        _In_opt_ const UCHAR* SecurityDescriptor = NULL,
+        _In_ ULONG SecurityDescriptorLength = 0);
 
     NTSTATUS
     CreateFileInDirectory(
@@ -1844,7 +2140,11 @@ public:
         _In_ BOOLEAN NameKnownMissing,
         _Out_ PFileRecord* File,
         _In_opt_ PCWSTR PreferredShortName = NULL,
-        _In_ ULONG PreferredShortNameLength = 0);
+        _In_ ULONG PreferredShortNameLength = 0,
+        _In_opt_ const UCHAR* SecurityDescriptor = NULL,
+        _In_ ULONG SecurityDescriptorLength = 0,
+        _In_reads_opt_(EaCount) const NtfsExtendedAttributeUpdate* Eas = NULL,
+        _In_ ULONG EaCount = 0);
 
     // ./namespace.cpp
     NTSTATUS
@@ -1855,6 +2155,29 @@ public:
         _In_ BOOLEAN CanDeleteRecord = TRUE,
         _Out_opt_ PBOOLEAN RecordDeleted = NULL,
         _In_ BOOLEAN KeepUnlinkedRecord = FALSE);
+
+    NTSTATUS
+    DeleteFileInDirectory(
+        _Inout_ PFileRecord Parent,
+        _In_reads_(NameLength) PWCHAR Name,
+        _In_ ULONG NameLength,
+        _In_ BOOLEAN RemoveDirectory,
+        _In_opt_ PFileRecord CanonicalRecord,
+        _In_ BOOLEAN CanDeleteRecord,
+        _Out_opt_ PBOOLEAN RecordDeleted,
+        _In_ BOOLEAN KeepUnlinkedRecord);
+
+    NTSTATUS
+    DeleteLookedUpChild(
+        _Inout_ PFileRecord Parent,
+        _Inout_ PFileRecord Child,
+        _In_reads_(NameLength) PWCHAR Name,
+        _In_ ULONG NameLength,
+        _In_ BOOLEAN RemoveDirectory,
+        _In_opt_ PFileRecord CanonicalRecord,
+        _In_ BOOLEAN CanDeleteRecord,
+        _Out_opt_ PBOOLEAN RecordDeleted,
+        _In_ BOOLEAN KeepUnlinkedRecord);
 
     NTSTATUS
     DeleteUnlinkedFile(
@@ -1939,6 +2262,26 @@ private:
         _Out_ PULONGLONG ChildReference,
         _Out_ PWCHAR* Name,
         _Out_ PULONG NameLength);
+
+    NTSTATUS
+    LookupChildInParent(
+        _In_ PFileRecord Parent,
+        _In_ PWCHAR Name,
+        _Out_ PFileRecord* Child,
+        _Out_ PULONGLONG ChildReference);
+
+    NTSTATUS
+    DeleteChild(
+        _Inout_ PFileRecord Parent,
+        _Inout_ PFileRecord Child,
+        _In_ ULONGLONG ChildReference,
+        _In_reads_(NameLength) PWCHAR Name,
+        _In_ ULONG NameLength,
+        _In_ BOOLEAN RemoveDirectory,
+        _In_opt_ PFileRecord CanonicalRecord,
+        _In_ BOOLEAN CanDeleteRecord,
+        _Out_opt_ PBOOLEAN RecordDeleted,
+        _In_ BOOLEAN KeepUnlinkedRecord);
 
     NTSTATUS
     SplitAndResolveParent(
@@ -2196,6 +2539,9 @@ NtfsGenerateShortName(
      UINT16 LogPageDataOffset;          // Offset 0x26, Size 2
      UINT32 RevisionNumber;             // Offset 0x28, Size 4
  } *PLfsRestartArea;
+
+ /* LfsRestartArea.Flags: the volume was closed cleanly */
+ #define LFS_RESTART_AREA_CLEAN 0x0002
 
  /* Note: Client Version is stored in MajorVersion and MinorVersion
   * for the various versions of RestartArea/

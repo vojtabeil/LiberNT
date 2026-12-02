@@ -201,7 +201,6 @@ RtlGetVersion(IN OUT PRTL_OSVERSIONINFOW lpVersionInformation)
     lpVersionInformation->dwMinorVersion = Peb->OSMinorVersion;
     lpVersionInformation->dwBuildNumber = Peb->OSBuildNumber;
     lpVersionInformation->dwPlatformId = Peb->OSPlatformId;
-    RtlZeroMemory(lpVersionInformation->szCSDVersion, sizeof(lpVersionInformation->szCSDVersion));
 
     /* If we have a CSD version string, initialized by Application Compatibility... */
     if (Peb->CSDVersion.Length && Peb->CSDVersion.Buffer && Peb->CSDVersion.Buffer[0] != UNICODE_NULL)
@@ -228,7 +227,6 @@ RtlGetVersion(IN OUT PRTL_OSVERSIONINFOW lpVersionInformation)
         if (InfoEx->wSuiteMask & VER_SUITE_SINGLEUSERTS)
             InfoEx->wSuiteMask &= ~VER_SUITE_TERMINAL;
         InfoEx->wProductType = SharedUserData->NtProductType;
-        InfoEx->wReserved = 0;
 
         /* HACK: ReactOS specific changes, see bug-reports CORE-6611 and CORE-4620 (aka. #5003) */
         SetRosSpecificInfo(InfoEx);
@@ -314,6 +312,30 @@ RtlGetDeviceFamilyInfoEnum(
 
         *pulDeviceForm = DeviceForm;
     }
+}
+
+/* FIXME: only the desktop family and the unknown form are named; Windows 11 strings for the other values are not known */
+DWORD
+WINAPI
+RtlConvertDeviceFamilyInfoToString(
+    _Inout_ PDWORD DeviceFamilySize,
+    _Inout_ PDWORD DeviceFormSize,
+    _Out_writes_bytes_opt_(*DeviceFamilySize) PWSTR DeviceFamily,
+    _Out_writes_bytes_opt_(*DeviceFormSize) PWSTR DeviceForm)
+{
+    static const WCHAR Family[] = L"Windows.Desktop";
+    static const WCHAR Form[] = L"Unknown";
+
+    if (*DeviceFamilySize < sizeof(Family) || *DeviceFormSize < sizeof(Form))
+    {
+        *DeviceFamilySize = sizeof(Family);
+        *DeviceFormSize = sizeof(Form);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    RtlCopyMemory(DeviceFamily, Family, sizeof(Family));
+    RtlCopyMemory(DeviceForm, Form, sizeof(Form));
+    return STATUS_SUCCESS;
 }
 
 /* EOF */

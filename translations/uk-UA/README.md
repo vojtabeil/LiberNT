@@ -14,15 +14,15 @@
 
 **Створена з любові до архітектури NT. Сумісна з Windows® 11, для amd64, arm64 та riscv64.**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=main-nt10&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=master&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
 [![License: GPL 3.0](https://img.shields.io/badge/License-GPL_3.0-0161B6?style=for-the-badge&logo=gnu&logoColor=white)](#ліцензія)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/BpcKg7FZ2)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/ETvp4kxHDZ)
 [![Matrix](https://img.shields.io/badge/Matrix-%23libernt-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#libernt:matrix.org)
 
 <img src="https://img.shields.io/github/repo-size/LiberNT/LiberNT?style=flat-square&color=blue" alt="Repo Size">
 <img src="https://img.shields.io/github/stars/LiberNT/LiberNT?style=flat-square&color=yellow" alt="Stars">
 <img src="https://img.shields.io/github/forks/LiberNT/LiberNT?style=flat-square&color=lightgrey" alt="Forks">
-<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/main-nt10?style=flat-square&color=green" alt="Last Commit">
+<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/master?style=flat-square&color=green" alt="Last Commit">
 <img src="https://img.shields.io/github/issues/LiberNT/LiberNT?style=flat-square&color=orange" alt="Issues">
 
 <br>
@@ -119,13 +119,11 @@ LiberNT привносить підтримку сучасного обладн�
 
 | Файл | Що це таке |
 | --- | --- |
-| `bootcd-iso-…-<arch>-…zip` | `bootcd.iso`, образ CD, що запускає LiberNT або інсталятор LiberNT Setup |
+| `LiberNT-…-<arch>-….iso` | `LiberNT.iso`, образ CD, що запускає LiberNT або інсталятор LiberNT Setup |
 | `LiberNT-img-…-<arch>-…zip` | `LiberNT.img`, диск із уже встановленою LiberNT |
-| `LiberNT-vhd-…-<arch>-…zip` | `LiberNT.vhd`, той самий попередньо встановлений диск для віртуальних машин на основі VHD |
-| `LiberNT-vhdx-…-<arch>-…zip` | `LiberNT.vhdx`, той самий диск для Hyper-V Generation 2 |
 
 > [!NOTE]
-> Це Debug-збірки, скомпільовані Clang автоматично через GitHub Actions із гілки `main-nt10`.
+> Це Debug-збірки, скомпільовані Clang автоматично через GitHub Actions із гілки `master`.
 
 ### Крок 2: Завантажте систему
 
@@ -140,7 +138,7 @@ LiberNT привносить підтримку сучасного обладн�
 
 ### Крок 3: Встановіть LiberNT
 
-Завантажте `bootcd.iso` у віртуальній машині або на комп'ютері та дотримуйтесь інструкцій **LiberNT Setup**.
+Завантажте `LiberNT.iso` у віртуальній машині або на комп'ютері та дотримуйтесь інструкцій **LiberNT Setup**.
 
 Попередньо встановлений диск також містить інсталятор LiberNT Setup. Запустіть `C:\<architecture>\libernt.exe`, наприклад `C:\arm64\libernt.exe`, щоб встановити LiberNT на інший диск із запущеної системи.
 
@@ -222,7 +220,7 @@ ninja liberntimg
 
 | Команда | Створює | Призначення |
 | --- | --- | --- |
-| `ninja bootcd` | `bootcd.iso` | Встановлення LiberNT з образу CD у віртуальній машині або на комп'ютері. |
+| `ninja liberntiso` | `LiberNT.iso` | Встановлення LiberNT з образу CD у віртуальній машині або на комп'ютері. |
 | `ninja liberntimg` | `LiberNT.img` | Завантаження диска з уже встановленою LiberNT. Запустіть його у віртуальній машині (наприклад, QEMU) або запишіть на USB-накопичувач чи карту SD. Завантажується через UEFI або BIOS. |
 | `ninja liberntvhd` | `LiberNT.vhd`, `LiberNT.vhdx` | Використання того самого диска у віртуальних машинах: VHD у VirtualBox та Hyper-V Generation 1, VHDX у Hyper-V Generation 2, який не підтримує диски VHD. |
 
@@ -269,7 +267,7 @@ LiberNT/
 
 Повідомляйте про помилки та пропонуйте нові можливості в [Issues](https://github.com/LiberNT/LiberNT/issues); посібники та нотатки можна знайти у [Wiki](https://github.com/LiberNT/LiberNT/wiki).
 
-Див. [CONTRIBUTING.md](CONTRIBUTING.md) та [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md). Якщо ви плануєте значні зміни, спершу запитайте про це в [Issues](https://github.com/LiberNT/LiberNT/issues) або в [Discord](https://discord.gg/BpcKg7FZ2).
+Див. [CONTRIBUTING.md](CONTRIBUTING.md) та [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md). Якщо ви плануєте значні зміни, спершу запитайте про це в [Issues](https://github.com/LiberNT/LiberNT/issues) або в [Discord](https://discord.gg/ETvp4kxHDZ).
 
 > [!WARNING]
 > **Юридичне застереження:** Якщо ви бачили пропрієтарний вихідний код Microsoft Windows (включно з, але не обмежуючись витоками вихідного коду Windows NT 3.5, NT 4, 2000 та Windows Research Kernel), ваш внесок не буде прийнято через потенційне порушення авторських прав.
@@ -312,4 +310,4 @@ LiberNT створюється **авторами LiberNT**. Проєкт зап
 - [Вебсайт](https://libernt.com)
 - [Завантажити останню збірку](https://github.com/LiberNT/LiberNT/releases)
 - [Wiki](https://github.com/LiberNT/LiberNT/wiki)
-- Спілкування в [Discord](https://discord.gg/BpcKg7FZ2) або [Matrix](https://matrix.to/#/#libernt:matrix.org)
+- Спілкування в [Discord](https://discord.gg/ETvp4kxHDZ) або [Matrix](https://matrix.to/#/#libernt:matrix.org)

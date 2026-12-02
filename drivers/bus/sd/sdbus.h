@@ -16,8 +16,8 @@
 #include <ntddsd.h>
 
 /* Pull in internal SD and SDHCI definitions */
-#include <reactos/drivers/sd/sddef.h>
-#include <reactos/drivers/sd/sdhci.h>
+#include <libernt/drivers/sd/sddef.h>
+#include <libernt/drivers/sd/sdhci.h>
 
 /* Pool tag: 'SDBu' */
 #define TAG_SDBUS 'uBDS'
@@ -87,6 +87,11 @@ typedef struct _FDO_EXTENSION {
     ULONG DwMmcDataOffset;
     ULONG DwMmcBusWidth;
     BOOLEAN DwMmcNeedInit;
+    BOOLEAN DwMmcIdmac;
+    BOOLEAN DwMmcIdmac64;
+    PVOID DwMmcDescriptors;
+    PHYSICAL_ADDRESS DwMmcDescriptorsLogical;
+    ULONG DwMmcDescriptorsLength;
 
     /* Optional hardware-specific controller extension */
     PVOID HardwareExtension;
@@ -122,6 +127,7 @@ typedef struct _FDO_EXTENSION {
     volatile LONG MediaChangeCount;
     USHORT SpecVersion;
     UCHAR CurrentBusWidth;
+    BOOLEAN HostHighSpeed;
     BOOLEAN EmmcPartitionConfigValid;
     UCHAR EmmcPartitionConfig;
 
@@ -437,6 +443,15 @@ SdBusSetHostBusWidth(
     _In_ PFDO_EXTENSION FdoExtension,
     _In_ UCHAR BusWidth);
 
+VOID
+SdBusSetHostHighSpeed(
+    _In_ PFDO_EXTENSION FdoExtension,
+    _In_ BOOLEAN HighSpeed);
+
+BOOLEAN
+SdBusHostIsHighSpeed(
+    _In_ PFDO_EXTENSION FdoExtension);
+
 /**
  * @brief Send an application-specific command (CMD55 + ACMDxx).
  *
@@ -614,6 +629,21 @@ SdBusSendSdhciCommand(
     _In_ ULONG BlockSize,
     _In_ USHORT RequestFlags,
     _Out_opt_ PULONG Response);
+
+NTSTATUS
+SdBusGetScatterGatherListAtDispatch(
+    _In_ PFDO_EXTENSION FdoExtension,
+    _In_ PMDL Mdl,
+    _In_ ULONG DataLength,
+    _In_ BOOLEAN WriteToDevice,
+    _In_ PDRIVER_LIST_CONTROL Callback,
+    _In_ PVOID Context);
+
+VOID
+SdBusPutScatterGatherListAtDispatch(
+    _In_ PFDO_EXTENSION FdoExtension,
+    _In_ PSCATTER_GATHER_LIST ScatterGatherList,
+    _In_ BOOLEAN WriteToDevice);
 
 NTSTATUS
 SdBusInitializeRequestQueue(
@@ -1010,5 +1040,10 @@ SdBusWriteReg8(
 {
     SDHCI_WRITE8(FdoExtension->RegisterBase, Register, Value);
 }
+
+NTSTATUS
+SdBusPdoEvaluateAcpiMethod(
+    _In_ PPDO_EXTENSION PdoExtension,
+    _Inout_ PIRP Irp);
 
 #endif /* _SDBUS_H_ */

@@ -1,6 +1,4 @@
 
-add_subdirectory(nt_0600)
-
 spec2def(ntdll.dll def/ntdll.spec ADD_IMPORTLIB)
 spec2def(ntdll_chpe.dll chpebridge.spec ADD_IMPORTLIB)
 
@@ -17,7 +15,7 @@ add_definitions(
 
 include_directories(
     BEFORE include
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/subsys
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/subsys
     ${REACTOS_SOURCE_DIR}/sdk/lib/3rdparty/symcrypt/inc)
 
 add_library(rtl_um OBJECT
@@ -42,16 +40,24 @@ list(APPEND SOURCE
     ldr/ldrcfg.c
     ldr/ldremul.c
     ldr/ldrguard.c
+    ldr/ldrimgidx.c
     ldr/ldrinit.c
+    ldr/ldrnotify.c
     ldr/ldrmui.c
+    ldr/ldrpath.c
     ldr/ldrpe.c
+    ldr/ldrddag.c
     ldr/ldrutils.c
     ldr/verifier.c
     rtl/barrier.c
     rtl/exit.c
+    rtl/feature.c
     rtl/mui.c
     rtl/nls.c
+    rtl/placeholder.c
+    rtl/reflect.c
     rtl/secmem.c
+    rtl/sku.c
     rtl/telemetry.c
     rtl/transaction.c
     rtl/userpfn.c
@@ -73,7 +79,7 @@ elseif(ARCH STREQUAL "amd64")
         dispatch/amd64/dispatch.S
         compat/amd64/msys2.S)
 elseif(ARCH STREQUAL "arm")
-    list(APPEND ASM_SOURCE dispatch/arm/stubs_asm.s)
+    list(APPEND ASM_SOURCE dispatch/arm/dispatch.S)
 elseif(ARCH STREQUAL "arm64")
     list(APPEND ASM_SOURCE
         dispatch/arm64/dispatch.S
@@ -93,6 +99,12 @@ elseif(ARCH STREQUAL "ppc")
     list(APPEND SOURCE
         dispatch/dispatch.c
         rtl/ppc/rtlexcpt.c)
+endif()
+
+if(ARCH STREQUAL "amd64")
+    list(APPEND SOURCE ldr/amd64/scp.c)
+else()
+    list(APPEND SOURCE ldr/noscp.c)
 endif()
 
 if(ARCH STREQUAL "riscv64")
@@ -145,13 +157,11 @@ endif()
 set_subsystem(ntdll console)
 ################# END  HACK #################
 
-target_link_libraries(ntdll ntdllsys ntdllsys_nt6 ntdll_vista_static etwtrace csrlib rtl rtl_um rtl_vista libcntpr setjmp uuid symcrypt ${PSEH_LIB})
+target_link_libraries(ntdll ntdllsys smlib etwtrace csrlib rtl rtl_um libcntpr setjmp uuid symcrypt ${PSEH_LIB})
 if(MSVC AND ARCH STREQUAL "arm64")
     target_link_libraries(ntdll chkstk)
 endif()
-if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
-    target_link_libraries(ntdll cryptlib)
-endif()
+target_link_libraries(ntdll cryptlib)
 
 if (STACK_PROTECTOR)
     target_link_libraries(ntdll gcc_ssp_nt)

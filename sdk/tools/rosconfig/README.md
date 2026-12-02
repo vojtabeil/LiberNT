@@ -92,9 +92,9 @@ source root. Persistent selections live below the output tree they configure:
   options. They are never emitted to CMake directly. In the integrated
   `configure.sh menuconfig` workflow they select the matching output directory;
   the completed menu is copied there before CMake starts. Explicit configure
-  flags still win. The standalone `menuconfig.sh` workflow instead keeps the
-  identity encoded by its selected output directory, so use `--build-dir` to
-  choose another standalone target tree.
+  flags still win. The standalone `menuconfig.sh` works the same way: when the
+  menu selects another target than its output directory, the selections are
+  stored in the matching `output-<toolchain>-<arch>-<type>` directory next to it.
 - Bool options can hold the value `auto`, which means "do not emit to
   CMake" — the conditional defaults in `sdk/cmake/config.cmake` (e.g.
   `ENABLE_WOW64`) stay in charge.
@@ -114,14 +114,14 @@ the selected target.
 
 | Entry | Contents |
 | --- | --- |
-| Target architecture | `ARCH`: x86-64, x86 or AArch64. |
+| Target architecture | `ARCH`: x86-64, x86, ARMv7, AArch64, RISC-V 64 or PowerPC. |
 | Target profile | The machine or board to build for; the list depends on the architecture. |
 | Compiler toolchain | Clang, GCC or MSVC. |
 | Build type | Debug or Release. |
 | Code generation | CPU instruction set, tuning, LTO and stack protector (GCC and Clang only). |
 | Build options | ccache, separate debug symbol files and MSVC analysis. |
 | Boot options | UEFI HTTP boot for the boards that support it. |
-| System | Target NT version, ALPC, ISA Plug and Play and the ROSV hypervisor. |
+| System | Target NT version, ALPC and ISA Plug and Play. |
 | Graphics | Display driver model, Mesa Gallium and LLVMpipe/Lavapipe. |
 | Compatibility layers | WoW64, FEX ARM64EC and validation of their build outputs. |
 | Desktop and applications | Early Winlogon background, wallpapers and rosapps. |
@@ -140,6 +140,7 @@ profiles/
   apply.cmake
   amd64/{profiles.def,generic.cmake,lattepandamu.cmake}
   i386/{profiles.def,generic.cmake,pc98.cmake,xbox.cmake}
+  arm/{profiles.def,generic.cmake,profile_raspberry2.cmake,profile_raspberry3.cmake}
   arm64/{profiles.def,generic.cmake,profile_raspberry.cmake,profile_nintendo_switch.cmake,
          profile_macbook_m3.cmake}
 ```
@@ -168,9 +169,9 @@ M3)**, builds the Apple silicon drivers. The CYW43xx Wi-Fi driver serves both
 the Raspberry Pi and Apple silicon profiles. AMD64 additionally provides
 `lattepandamu`.
 The Raspberry Pi and LattePanda Mu profiles expose the HTTP boot
-option. Enabling it from the `Boot options` menu builds the FreeLdr HTTP path,
-makes it the zero-timeout default boot entry, and packages the board's external
-UEFI network stack. Generic builds keep the Raspberry Pi, Tegra and Apple
+option. Enabling it from the `Boot options` menu adds HTTP boot to the boot
+manager's startup options and packages the board's external UEFI network
+stack. Generic builds keep the Raspberry Pi, Tegra and Apple
 silicon drivers and hardware bindings disabled.
 
 Profile-owned config values are enforced when the profile is applied, so an
@@ -240,7 +241,6 @@ Visibility follows the build path that actually consumes each setting:
 | Runtime checks and static analysis | MSVC only; runtime checks are additionally limited to Debug. |
 | UEFI HTTP boot | LattePanda Mu and Raspberry Pi profiles. |
 | ISA Plug and Play | i386, except the Xbox profile. |
-| ROSV hypervisor | AMD64 builds only. |
 | LLVMpipe and Lavapipe | Clang AMD64 or ARM64 builds with the Mesa Gallium driver enabled. |
 | FEX ARM64EC runtime | ARM64 builds only. |
 | WoW64 subsystem | AMD64 and ARM64 builds. |

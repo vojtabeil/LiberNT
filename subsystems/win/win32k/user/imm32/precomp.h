@@ -129,7 +129,7 @@ Imm32MakeIMENotify(
     _In_ HWND hwnd,
     _In_ DWORD dwAction,
     _In_ DWORD dwIndex,
-    _Inout_opt_ DWORD_PTR dwValue,
+    _Inout_opt_ DWORD dwValue,
     _In_ DWORD dwCommand,
     _Inout_opt_ DWORD_PTR dwData);
 
@@ -166,6 +166,7 @@ PTHREADINFO FASTCALL Imm32CurrentPti(VOID);
 HRESULT CtfImmTIMCreateInputContext(_In_ HIMC hIMC);
 HRESULT CtfImmTIMDestroyInputContext(_In_ HIMC hIMC);
 HRESULT CtfImmCoInitialize(VOID);
+VOID Imm32FreeTLS(VOID);
 HRESULT CtfImeCreateThreadMgr(VOID);
 HRESULT CtfImeDestroyThreadMgr(VOID);
 HRESULT Imm32ActivateOrDeactivateTIM(_In_ BOOL bCreate);

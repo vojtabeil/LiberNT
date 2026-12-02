@@ -40,19 +40,31 @@
 #undef COMCTL32_VERSION
 #if __WINE_COMCTL32_VERSION == 6
 #define COMCTL32_VERSION 6
-#define COMCTL32_VERSION_MINOR 0
+#define COMCTL32_VERSION_MINOR 16
 #define COMCTL32_TTTOOLINFOW_SIZE sizeof(TTTOOLINFOW)
 #else
 #define COMCTL32_VERSION 5
 #define COMCTL32_VERSION_MINOR 82
 #define COMCTL32_TTTOOLINFOW_SIZE TTTOOLINFOW_V2_SIZE
 #endif
+#define COMCTL32_VERSION_BUILD 10586
 #endif
 #include "uxtheme.h"
 #include "vsstyle.h"
 #include "vssym32.h"
 
 extern HMODULE COMCTL32_hModule;
+#ifdef __REACTOS__
+static inline ATOM COMCTL32_RegisterClassW(const WNDCLASSW *pWndClass)
+{
+    WNDCLASSW wndClass = *pWndClass;
+
+    if (!wndClass.hInstance)
+        wndClass.hInstance = COMCTL32_hModule;
+    return (RegisterClassW)(&wndClass);
+}
+#define RegisterClassW(pWndClass) COMCTL32_RegisterClassW(pWndClass)
+#endif
 extern HBRUSH  COMCTL32_hPattern55AABrush;
 
 /* Property sheet / Wizard */

@@ -9,8 +9,8 @@
 #define REACTOS_STR_INTERNAL_NAME     "devmgr"
 #define REACTOS_STR_ORIGINAL_FILENAME "devmgr.dll"
 
-#include <reactos/version.rc>
-#include <reactos/manifest_dll.rc>
+#include <libernt/version.rc>
+#include <libernt/manifest_dll.rc>
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
@@ -23,6 +23,10 @@ IDB_TOOLBAR     BITMAP  "resources/toolbar.bmp"
 
 /* UTF-8 */
 #pragma code_page(65001)
+
+#ifdef LANGUAGE_AR_SA
+    #include "lang/ar-SA.rc"
+#endif
 
 #ifdef LANGUAGE_BG_BG
     #include "lang/bg-BG.rc"

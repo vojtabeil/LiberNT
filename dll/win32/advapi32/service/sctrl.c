@@ -60,7 +60,11 @@ typedef struct _ACTIVE_SERVICE
 static DWORD dwActiveServiceCount = 0;
 static PACTIVE_SERVICE lpActiveServices = NULL;
 static handle_t hStatusBinding = NULL;
+static INIT_ONCE StatusBindingOnce = INIT_ONCE_STATIC_INIT;
 static BOOL bSecurityServiceProcess = FALSE;
+
+static BOOL WINAPI
+ScCreateStatusBinding(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context);
 
 
 /* FUNCTIONS *****************************************************************/
@@ -68,6 +72,7 @@ static BOOL bSecurityServiceProcess = FALSE;
 handle_t __RPC_USER
 RPC_SERVICE_STATUS_HANDLE_bind(RPC_SERVICE_STATUS_HANDLE hServiceStatus)
 {
+    InitOnceExecuteOnce(&StatusBindingOnce, ScCreateStatusBinding, NULL, NULL);
     return hStatusBinding;
 }
 
@@ -79,10 +84,11 @@ RPC_SERVICE_STATUS_HANDLE_unbind(RPC_SERVICE_STATUS_HANDLE hServiceStatus,
 }
 
 
-static RPC_STATUS
-ScCreateStatusBinding(VOID)
+static BOOL WINAPI
+ScCreateStatusBinding(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context)
 {
     LPWSTR pszStringBinding;
+    handle_t hBinding = NULL;
     RPC_STATUS status;
 
     TRACE("ScCreateStatusBinding()\n");
@@ -96,48 +102,23 @@ ScCreateStatusBinding(VOID)
     if (status != RPC_S_OK)
     {
         ERR("RpcStringBindingCompose returned 0x%x\n", status);
-        return status;
+        return FALSE;
     }
 
     /* Set the binding handle that will be used to bind to the server. */
     status = RpcBindingFromStringBindingW(pszStringBinding,
-                                          &hStatusBinding);
+                                          &hBinding);
     if (status != RPC_S_OK)
     {
         ERR("RpcBindingFromStringBinding returned 0x%x\n", status);
     }
 
-    status = RpcStringFreeW(&pszStringBinding);
+    RpcStringFreeW(&pszStringBinding);
     if (status != RPC_S_OK)
-    {
-        ERR("RpcStringFree returned 0x%x\n", status);
-    }
+        return FALSE;
 
-    return status;
-}
-
-
-static RPC_STATUS
-ScDestroyStatusBinding(VOID)
-{
-    RPC_STATUS status;
-
-    TRACE("ScDestroyStatusBinding()\n");
-
-    if (hStatusBinding == NULL)
-        return RPC_S_OK;
-
-    status = RpcBindingFree(&hStatusBinding);
-    if (status != RPC_S_OK)
-    {
-        ERR("RpcBindingFree returned 0x%x\n", status);
-    }
-    else
-    {
-        hStatusBinding = NULL;
-    }
-
-    return status;
+    hStatusBinding = hBinding;
+    return TRUE;
 }
 
 
@@ -617,9 +598,11 @@ ScControlService(PACTIVE_SERVICE lpService,
 
 static BOOL
 ScServiceDispatcher(HANDLE hPipe,
-                    PSCM_CONTROL_PACKET ControlPacket,
-                    DWORD dwBufferSize)
+                    PSCM_CONTROL_PACKET BasePacket,
+                    DWORD dwBufferSize,
+                    PBOOL Accepted)
 {
+    PSCM_CONTROL_PACKET ControlPacket;
     DWORD Count;
     BOOL bResult;
     BOOL bRunning = TRUE;
@@ -629,24 +612,60 @@ ScServiceDispatcher(HANDLE hPipe,
     DWORD dwError;
 
     TRACE("ScServiceDispatcher(%p %p %lu)\n",
-          hPipe, ControlPacket, dwBufferSize);
+          hPipe, BasePacket, dwBufferSize);
 
-    if (ControlPacket == NULL || dwBufferSize < sizeof(SCM_CONTROL_PACKET))
+    if (BasePacket == NULL || dwBufferSize < sizeof(SCM_CONTROL_PACKET))
         return FALSE;
 
     while (bRunning)
     {
         /* Read command from the control pipe */
+        ControlPacket = BasePacket;
         bResult = ReadFile(hPipe,
                            ControlPacket,
                            dwBufferSize,
                            &Count,
                            NULL);
+
+        /* A start command with long arguments does not fit the base buffer */
+        if (bResult == FALSE && GetLastError() == ERROR_MORE_DATA)
+        {
+            DWORD dwSize = dwBufferSize;
+            DWORD dwMore;
+            PSCM_CONTROL_PACKET NewPacket;
+
+            ControlPacket = RtlAllocateHeap(RtlGetProcessHeap(), 0, dwSize);
+            if (ControlPacket == NULL)
+                return FALSE;
+            memcpy(ControlPacket, BasePacket, Count);
+
+            while (bResult == FALSE && GetLastError() == ERROR_MORE_DATA)
+            {
+                dwSize += 4096;
+                NewPacket = RtlReAllocateHeap(RtlGetProcessHeap(), 0, ControlPacket, dwSize);
+                if (NewPacket == NULL)
+                {
+                    RtlFreeHeap(RtlGetProcessHeap(), 0, ControlPacket);
+                    return FALSE;
+                }
+                ControlPacket = NewPacket;
+                bResult = ReadFile(hPipe,
+                                   (PBYTE)ControlPacket + Count,
+                                   dwSize - Count,
+                                   &dwMore,
+                                   NULL);
+                Count += dwMore;
+            }
+        }
+
         if (bResult == FALSE)
         {
             ERR("Pipe read failed (Error: %lu)\n", GetLastError());
+            if (ControlPacket != BasePacket)
+                RtlFreeHeap(RtlGetProcessHeap(), 0, ControlPacket);
             return FALSE;
         }
+        *Accepted = TRUE;
 
         lpServiceName = (LPWSTR)((PBYTE)ControlPacket + ControlPacket->dwServiceNameOffset);
         TRACE("Service: %S\n", lpServiceName);
@@ -691,6 +710,9 @@ ScServiceDispatcher(HANDLE hPipe,
                 dwError = ERROR_SERVICE_NOT_IN_EXE;
             }
         }
+
+        if (ControlPacket != BasePacket)
+            RtlFreeHeap(RtlGetProcessHeap(), 0, ControlPacket);
 
         ReplyPacket.dwError = dwError;
 
@@ -852,6 +874,68 @@ RegisterServiceCtrlHandlerExW(LPCWSTR lpServiceName,
 
 
 /**********************************************************************
+ *  GetServiceRegistryStateKey
+ *
+ * Exported by ordinal only: sechost exports the name, as on Windows.
+ *
+ * @implemented
+ */
+DWORD
+WINAPI
+GetServiceRegistryStateKey(
+    _In_ SERVICE_STATUS_HANDLE ServiceStatusHandle,
+    _In_ SERVICE_REGISTRY_STATE_TYPE StateType,
+    _In_ DWORD AccessMask,
+    _Out_ HKEY *ServiceStateKey)
+{
+    static PCWSTR const Subkeys[MaxServiceRegistryStateType] = { L"Parameters", L"State" };
+    PACTIVE_SERVICE Service = NULL;
+    WCHAR KeyPath[MAX_PATH];
+    DWORD i;
+    LONG Error;
+    int Length;
+
+    TRACE("GetServiceRegistryStateKey(%p %d %lx %p)\n",
+          ServiceStatusHandle, StateType, AccessMask, ServiceStateKey);
+
+    if (ServiceStateKey == NULL || (ULONG)StateType >= MaxServiceRegistryStateType)
+        return ERROR_INVALID_PARAMETER;
+    *ServiceStateKey = NULL;
+
+    for (i = 0; lpActiveServices != NULL && i < dwActiveServiceCount; i++)
+    {
+        if (ServiceStatusHandle != NULL && lpActiveServices[i].hServiceStatus == ServiceStatusHandle)
+        {
+            Service = &lpActiveServices[i];
+            break;
+        }
+    }
+    if (Service == NULL)
+        return ERROR_INVALID_HANDLE;
+    ASSERT(Service->ServiceName.Buffer != NULL);
+
+    Length = _snwprintf(KeyPath, _countof(KeyPath), L"SYSTEM\\CurrentControlSet\\Services\\%.*s\\%s",
+                        (int)(Service->ServiceName.Length / sizeof(WCHAR)), Service->ServiceName.Buffer,
+                        Subkeys[StateType]);
+    if (Length < 0 || Length >= (int)_countof(KeyPath))
+        return ERROR_BUFFER_OVERFLOW;
+
+    if (StateType == ServiceRegistryStateParameters)
+    {
+        Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, KeyPath, 0, AccessMask, ServiceStateKey);
+    }
+    else
+    {
+        /* TODO: restrict write access to LocalSystem and the service SID, as documented for the persistent state */
+        Error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, KeyPath, 0, NULL, REG_OPTION_NON_VOLATILE,
+                                AccessMask, NULL, ServiceStateKey, NULL);
+    }
+    ASSERT(Error != ERROR_SUCCESS || *ServiceStateKey != NULL);
+    return (DWORD)Error;
+}
+
+
+/**********************************************************************
  *  I_ScIsSecurityProcess
  *
  * Undocumented
@@ -951,7 +1035,7 @@ I_ScSetServiceBitsW(SERVICE_STATUS_HANDLE hServiceStatus,
                     BOOL bUpdateImmediately,
                     LPWSTR lpString)
 {
-    BOOL bResult = FALSE;
+    DWORD dwError;
 
     TRACE("I_ScSetServiceBitsW(%lu %lx %u %u %s)\n",
           hServiceStatus, dwServiceBits, bSetBitsOn, bUpdateImmediately,
@@ -959,7 +1043,8 @@ I_ScSetServiceBitsW(SERVICE_STATUS_HANDLE hServiceStatus,
 
     RpcTryExcept
     {
-        bResult = RI_ScSetServiceBitsW((RPC_SERVICE_STATUS_HANDLE)(ULONG_PTR)hServiceStatus,
+        /* The server returns a Win32 error code, not a BOOL */
+        dwError = RI_ScSetServiceBitsW((RPC_SERVICE_STATUS_HANDLE)(ULONG_PTR)hServiceStatus,
                                        dwServiceBits,
                                        bSetBitsOn,
                                        bUpdateImmediately,
@@ -967,12 +1052,17 @@ I_ScSetServiceBitsW(SERVICE_STATUS_HANDLE hServiceStatus,
     }
     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
     {
-        SetLastError(ScmRpcStatusToWinError(RpcExceptionCode()));
-        bResult = FALSE;
+        dwError = ScmRpcStatusToWinError(RpcExceptionCode());
     }
     RpcEndExcept;
 
-    return bResult;
+    if (dwError != ERROR_SUCCESS)
+    {
+        SetLastError(dwError);
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 
@@ -1050,6 +1140,7 @@ StartServiceCtrlDispatcherA(const SERVICE_TABLE_ENTRYA *lpServiceStartTable)
     PSCM_CONTROL_PACKET ControlPacket;
     DWORD dwBufSize;
     BOOL bRet = TRUE;
+    BOOL Accepted = FALSE;
 
     TRACE("StartServiceCtrlDispatcherA(%p)\n",
           lpServiceStartTable);
@@ -1111,13 +1202,15 @@ StartServiceCtrlDispatcherA(const SERVICE_TABLE_ENTRYA *lpServiceStartTable)
         goto done;
     }
 
-    ScCreateStatusBinding();
+    InitOnceExecuteOnce(&StatusBindingOnce, ScCreateStatusBinding, NULL, NULL);
 
     /* Call the dispatcher loop */
-    ScServiceDispatcher(hPipe, ControlPacket, dwBufSize);
-
-
-    ScDestroyStatusBinding();
+    ScServiceDispatcher(hPipe, ControlPacket, dwBufSize, &Accepted);
+    if (!Accepted)
+    {
+        dwError = ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
+        bRet = FALSE;
+    }
 
     /* Close the connection */
     CloseHandle(hPipe);
@@ -1156,6 +1249,7 @@ StartServiceCtrlDispatcherW(const SERVICE_TABLE_ENTRYW *lpServiceStartTable)
     PSCM_CONTROL_PACKET ControlPacket;
     DWORD dwBufSize;
     BOOL bRet = TRUE;
+    BOOL Accepted = FALSE;
 
     TRACE("StartServiceCtrlDispatcherW(%p)\n",
           lpServiceStartTable);
@@ -1217,12 +1311,15 @@ StartServiceCtrlDispatcherW(const SERVICE_TABLE_ENTRYW *lpServiceStartTable)
         goto done;
     }
 
-    ScCreateStatusBinding();
+    InitOnceExecuteOnce(&StatusBindingOnce, ScCreateStatusBinding, NULL, NULL);
 
     /* Call the dispatcher loop */
-    ScServiceDispatcher(hPipe, ControlPacket, dwBufSize);
-
-    ScDestroyStatusBinding();
+    ScServiceDispatcher(hPipe, ControlPacket, dwBufSize, &Accepted);
+    if (!Accepted)
+    {
+        dwError = ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
+        bRet = FALSE;
+    }
 
     /* Close the connection */
     CloseHandle(hPipe);

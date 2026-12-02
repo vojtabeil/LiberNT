@@ -35,6 +35,7 @@ class CDeviceView
     bool m_ShowHidden;
     LONG m_RefreshRunning;
     LONG m_RefreshRerun;
+    LONG m_ScanHardware;
 
     CRootNode *m_RootNode;
     CAtlList<CClassNode *> m_ClassNodeList;
@@ -112,6 +113,12 @@ private:
 
     bool ListDevicesByConnection(
         );
+    bool ListClasslessDevices(
+        _In_ CClassNode *ClassNode,
+        _In_ bool AddedParent,
+        _Inout_ HTREEITEM *ClassItem
+        );
+
     bool ListDevicesByType(
         );
     bool ListResourcesByType(

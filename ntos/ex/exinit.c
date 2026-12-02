@@ -7,10 +7,10 @@
 
 #include <ntoskrnl.h>
 #include <ntos/inbv/logo.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 #define NDEBUG
 #include <debug.h>
-#include <reactos/buildno.h>
+#include <libernt/buildno.h>
 
 /* GLOBALS ********************************************************************/
 
@@ -70,21 +70,6 @@ ULONG NtInitialUserProcessBufferType = REG_SZ;
 #define EXP_SAFEBOOT_MINIMAL  1
 #define EXP_SAFEBOOT_NETWORK  2
 #define EXP_SAFEBOOT_DSREPAIR 3
-
-/*
- * The first thing of its own the executive does on each processor, and the
- * last: an architecture may have work to do once the HAL has had its turn, and
- * every architecture is asked whether it has, so no caller has to know.
- */
-CODE_SEG("INIT")
-VOID
-NTAPI
-ExArchPostHalInitSystemPhase0(VOID);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-ExArchPostHalInitSystemPhase1(VOID);
 
 CODE_SEG("INIT")
 VOID
@@ -217,6 +202,12 @@ ExpReadLoadOptions(
     if (ExpFindLoadOption(Options, "NOGUIBOOT") != NULL)
     {
         DPRINT("Boot without a graphical screen requested\n");
+    }
+
+    Value = ExpFindLoadOption(Options, "GROUPSIZE=");
+    if (Value != NULL)
+    {
+        KeSetMaximumGroupSize((ULONG)atol(Value));
     }
 
     Value = ExpFindLoadOption(Options, "BURNMEMORY=");
@@ -410,11 +401,11 @@ VOID
 ExpInitializeImageNumbers(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    PLDR_DATA_TABLE_ENTRY Kernel;
+    PKLDR_DATA_TABLE_ENTRY Kernel;
     PIMAGE_NT_HEADERS Headers;
 
     Kernel = CONTAINING_RECORD(LoaderBlock->LoadOrderListHead.Flink,
-                               LDR_DATA_TABLE_ENTRY,
+                               KLDR_DATA_TABLE_ENTRY,
                                InLoadOrderLinks);
 
     Headers = RtlImageNtHeader(Kernel->DllBase);
@@ -1144,6 +1135,7 @@ Phase1InitializationDiscard(
     }
 
     KeStartAllProcessors();
+    KiCompleteProcessorNumbering();
 
     if (!HalAllProcessorsStarted())
     {
@@ -1220,6 +1212,13 @@ Phase1InitializationDiscard(
         KeBugCheck(CONFIG_INITIALIZATION_FAILED);
     }
 
+    ExRefreshTimeZoneInformation(&BootTime);
+
+    if (!ExpRealTimeIsUniversal)
+    {
+        ExUpdateSystemTimeFromCmos(FALSE, 0);
+    }
+
     if (!FsRtlInitSystem())
     {
         KeBugCheck(FILE_INITIALIZATION_FAILED);
@@ -1237,7 +1236,6 @@ Phase1InitializationDiscard(
     }
 
     /* What the HAL holds for itself is on record before any driver asks for resources */
-    RtlInitializeRangeListPackage();
     HalReportResourceUsage();
     KdDebuggerInitialize1(LoaderBlock);
     KdStartPrintWriter();
@@ -1253,13 +1251,6 @@ Phase1InitializationDiscard(
     if (!IoInitSystem(LoaderBlock))
     {
         KeBugCheck(IO1_INITIALIZATION_FAILED);
-    }
-
-    ExRefreshTimeZoneInformation(&BootTime);
-
-    if (!ExpRealTimeIsUniversal)
-    {
-        ExUpdateSystemTimeFromCmos(FALSE, 0);
     }
 
     if (!PoInitSystem(2))

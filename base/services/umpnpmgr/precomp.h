@@ -25,7 +25,9 @@
 #include <cmfuncs.h>
 #include <rtlfuncs.h>
 #include <setypes.h>
+#include <sddl.h>
 #include <umpnpmgr/sysguid.h>
+#include <umpnpmgr/pnpsetup.h>
 #include <wdmguid.h>
 #include <cfgmgr32.h>
 #include <regstr.h>
@@ -33,6 +35,7 @@
 #include <shlwapi.h>
 #include <winsvc_undoc.h>
 #include <pnp_s.h>
+#include <pnpsw_s.h>
 #include <plugplay_s.h>
 #include <dll/newdevp.h>
 
@@ -120,6 +123,10 @@ IsDeviceDoNotInstall(
     _In_ PCWSTR DeviceId);
 
 BOOL
+QueueDeviceInstall(
+    _In_ PCWSTR DeviceId);
+
+BOOL
 SetupIsActive(VOID);
 
 DWORD
@@ -141,6 +148,10 @@ RpcServerThread(
 BOOL
 IsRootDeviceInstanceID(
     _In_ PWSTR pszDeviceInstanceID);
+
+BOOL
+IsPresentDeviceInstanceID(
+    _In_ LPWSTR pszDeviceInstanceID);
 
 
 /* umpnpmgr.c */

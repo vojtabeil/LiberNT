@@ -33,8 +33,9 @@
 #include "vidpn.h"
 #include "present.h"
 #include "pnp.h"
-#include <reactos/rddm/rxgkadvcolor.h>
-#include <reactos/rddm/rxgkmonitor.h>
+#include <libernt/rddm/rxgkadvcolor.h>
+#include <libernt/rddm/rxgktarget.h>
+#include <libernt/rddm/rxgkmonitor.h>
 #include "caps_core.h"
 #include "paging_core.h"
 #if (REACTOS_WDDM_TARGET_LEVEL >= 3200)
@@ -327,6 +328,16 @@ DxgkpDeleteSharedResourceObject(
     }
 }
 
+static NTSTATUS
+DxgkpInitializeSharedObjectTypes(VOID)
+{
+    NTSTATUS Status = DxgkSyncSharedObjectsInitialize();
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return DxgkSwapChainInitialize();
+}
+
 NTSTATUS
 DxgkSharedObjectsInitialize(VOID)
 {
@@ -336,14 +347,13 @@ DxgkSharedObjectsInitialize(VOID)
     NTSTATUS Status;
 
     if (DxgkSharedResourceObjectType != NULL)
-        return DxgkSyncSharedObjectsInitialize();
+        return DxgkpInitializeSharedObjectTypes();
 
     GenericMapping.GenericRead = STANDARD_RIGHTS_READ;
     GenericMapping.GenericWrite = STANDARD_RIGHTS_WRITE |
                                   SHARED_ALLOCATION_WRITE;
     GenericMapping.GenericExecute = STANDARD_RIGHTS_EXECUTE;
-    GenericMapping.GenericAll = STANDARD_RIGHTS_ALL |
-                                SHARED_ALLOCATION_WRITE;
+    GenericMapping.GenericAll = SHARED_ALLOCATION_ALL_ACCESS;
 
     RtlZeroMemory(&TypeInitializer, sizeof(TypeInitializer));
     RtlInitUnicodeString(&TypeName, L"DxgkSharedResource");
@@ -366,7 +376,7 @@ DxgkSharedObjectsInitialize(VOID)
                                 &DxgkSharedResourceObjectType);
     if (!NT_SUCCESS(Status))
         return Status;
-    return DxgkSyncSharedObjectsInitialize();
+    return DxgkpInitializeSharedObjectTypes();
 }
 
 POBJECT_TYPE
@@ -547,7 +557,8 @@ DxgkpResolveSharedResourceNtHandle(
  * else (display, presentation, protected content, native comparison), and
  * DxgkpGetReportedDriverVersion takes the minimum of the two.
  */
-#define DXGKP_OS_COMPLETED_WDDM_LEVEL KMT_DRIVERVERSION_WDDM_1_3
+/* FIXME: display, presentation and protected content are not yet compared with Windows 11 at this level; it is reported because an adapter that runs the WDDM 2.0 memory manager and scheduler is refused by vendor compute runtimes below it */
+#define DXGKP_OS_COMPLETED_WDDM_LEVEL KMT_DRIVERVERSION_WDDM_2_0
 
 #ifndef REACTOS_WDDM_TARGET_LEVEL
 #define REACTOS_WDDM_TARGET_LEVEL KMT_DRIVERVERSION_WDDM_2_0
@@ -676,6 +687,7 @@ DxgkpKmtIoctlMinimumConfiguredLevel(
         case IOCTL_D3DKMT_SHAREOBJECTS:
         case IOCTL_RXGK_RESOLVESHAREDRESOURCENTHANDLE:
         case IOCTL_RXGK_OUTPUTDUPL:
+        case IOCTL_RXGK_SWAPCHAIN:
         case IOCTL_DXGKRNL_GET_DOD_INIT_ENTRY:
             return DXGK_CAPS_CORE_LEVEL_WDDM_1_2;
 
@@ -2719,6 +2731,49 @@ DxgkpEqualDeviceInterfaceName(
     return RtlEqualUnicodeString(&NativeName, &RegisteredName, TRUE);
 }
 
+/* A display device of the desktop opens the adapter and source it scans out */
+static NTSTATUS
+DxgkpOpenAdapterByDisplayDeviceName(
+    _In_ PCWSTR DeviceName,
+    _Out_ D3DKMT_HANDLE *OutHandle,
+    _Out_ LUID *OutLuid,
+    _Out_ D3DDDI_VIDEO_PRESENT_SOURCE_ID *OutSourceId)
+{
+    PDXGKRNL_ADAPTER Snapshot[DXGKP_MAX_ADAPTERS];
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId;
+    PDXGKRNL_ADAPTER Resolved;
+    UNICODE_STRING Name;
+    ULONG Count;
+    ULONG i;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    *OutHandle = 0;
+    RtlZeroMemory(OutLuid, sizeof(*OutLuid));
+    *OutSourceId = D3DDDI_ID_UNINITIALIZED;
+    RtlInitUnicodeString(&Name, DeviceName);
+    Count = DxgkpSnapshotAdapters(Snapshot);
+    Status = DxgkDisplayResolveVideoDevice(&Name, &Resolved, &SourceId);
+    if (NT_SUCCESS(Status))
+    {
+        /* The snapshot holds the reference the handle is created under */
+        Status = STATUS_UNSUCCESSFUL;
+        for (i = 0; i < Count; ++i)
+        {
+            if (Snapshot[i] != Resolved || Snapshot[i]->State != DxgkAdapterStateStarted)
+                continue;
+            ASSERT(SourceId < Snapshot[i]->NumberOfVideoPresentSources);
+            *OutHandle = DxgkpCreateAdapterHandle(Snapshot[i]);
+            *OutLuid = Snapshot[i]->AdapterLuid;
+            *OutSourceId = SourceId;
+            Status = *OutHandle != 0 ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+    }
+    DxgkpDereferenceAdapterSnapshot(Snapshot, Count);
+    return Status;
+}
+
 static NTSTATUS
 DxgkpOpenAdapterByDeviceObjectName(
     _In_ PCWSTR DeviceName,
@@ -3573,14 +3628,21 @@ DxgkpQueryRegistryInfo(
                 Overflow = TRUE;
                 RequiredBytes = DataBytes + sizeof(WCHAR);
             }
-            else if ((Repository = wcsstr(PathBuffer, L"FileRepository")) == NULL)
+            else if ((Repository = wcsstr(PathBuffer, L"FileRepository")) != NULL)
+            {
+                DxgkpTrimDriverStorePath(PathBuffer, Repository, &DataBytes);
+            }
+            else if ((Separator = wcsrchr(PathBuffer, L'\\')) == NULL)
             {
                 Status = STATUS_INVALID_PARAMETER;
             }
             else
             {
-                DxgkpTrimDriverStorePath(PathBuffer, Repository, &DataBytes);
+                /* FIXME: Windows 11 answer for a driver image outside the driver store is unmeasured; the image directory is returned */
+                *Separator = UNICODE_NULL;
+                DataBytes = (ULONG)((Separator - PathBuffer) * sizeof(WCHAR));
             }
+            ASSERT(!NT_SUCCESS(Status) || Overflow || DataBytes + sizeof(WCHAR) < Capacity);
         }
         Data = PathBuffer;
     }
@@ -3973,6 +4035,8 @@ DxgkpQueryAdapterInfoCaptured(
             AdapterType.RenderSupported = DxgkpAdapterSupportsRender(Adapter);
             AdapterType.DisplaySupported = Adapter->NumberOfVideoPresentSources != 0;
             AdapterType.SoftwareDevice = Adapter->MiniportContext != NULL && Adapter->MiniportContext->IsBasicDisplayFallback;
+            AdapterType.PostDevice = DxgkPostDisplayCoreReportsPostDevice(DxgkpIsPostDisplayOwner(Adapter),
+                                                                          DxgkpPostDisplayRole(Adapter));
             AdapterType.HybridDiscrete = Adapter->HybridDiscrete ? 1 : 0;
             AdapterType.HybridIntegrated = Adapter->HybridIntegrated ? 1 : 0;
             AdapterType.ACGSupported =
@@ -5219,10 +5283,11 @@ DxgkDispatchCreate(
 {
     PIO_STACK_LOCATION Stack;
     PDXGKRNL_FILE_CONTEXT Context;
+    NTSTATUS DisplayStatus;
 
     /* Route \Device\Video0 opens to the display handler */
-    if (DxgkDisplayDispatchCreate(DeviceObject, Irp))
-        return STATUS_SUCCESS;
+    if (DxgkDisplayDispatchCreate(DeviceObject, Irp, &DisplayStatus))
+        return DisplayStatus;
 
     DXGKRNL_TRACE("DxgkDispatchCreate\n");
 
@@ -5266,10 +5331,11 @@ DxgkDispatchClose(
 {
     PIO_STACK_LOCATION Stack;
     PDXGKRNL_FILE_CONTEXT Context = NULL;
+    NTSTATUS DisplayStatus;
 
     /* Route \Device\Video0 closes to the display handler */
-    if (DxgkDisplayDispatchClose(DeviceObject, Irp))
-        return STATUS_SUCCESS;
+    if (DxgkDisplayDispatchClose(DeviceObject, Irp, &DisplayStatus))
+        return DisplayStatus;
 
     DXGKRNL_TRACE("DxgkDispatchClose\n");
 
@@ -6221,12 +6287,14 @@ DxgkpEscapeCaptured(
         }
     }
 
-    /* The advanced colour state of an output is dxgkrnl's own; it never
-     * reaches the miniport. */
-    if ((UINT)pEscape->Type == RXGK_ESCAPE_ADVANCED_COLOR)
+    /* The advanced colour state and the target of an output are dxgkrnl's
+     * own; they never reach the miniport. */
+    if ((UINT)pEscape->Type == RXGK_ESCAPE_ADVANCED_COLOR ||
+        (UINT)pEscape->Type == RXGK_ESCAPE_TARGET_INFO)
     {
-        Status = DxgkAdvancedColorEscape(Adapter, pEscape->pPrivateDriverData,
-                                         pEscape->PrivateDriverDataSize);
+        Status = ((UINT)pEscape->Type == RXGK_ESCAPE_ADVANCED_COLOR) ?
+            DxgkAdvancedColorEscape(Adapter, pEscape->pPrivateDriverData, pEscape->PrivateDriverDataSize) :
+            DxgkTargetInfoEscape(Adapter, pEscape->pPrivateDriverData, pEscape->PrivateDriverDataSize);
         goto Cleanup;
     }
 
@@ -6544,6 +6612,13 @@ DxgkpQueryScanLine(
         return STATUS_NOT_SUPPORTED;
     RtlZeroMemory(&GetScanLineArgs, sizeof(GetScanLineArgs));
     Status = DxgkVidPnResolveTargetForSource(Adapter, pData->VidPnSourceId, &GetScanLineArgs.VidPnTargetId);
+    if (Status == STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY)
+    {
+        /* A source that scans out to no target reports itself in vertical blank at line 0. */
+        pData->InVerticalBlank = TRUE;
+        pData->ScanLine = 0;
+        return STATUS_SUCCESS;
+    }
     if (!NT_SUCCESS(Status))
         return Status;
     if (!DxgkAcquireKmdCall(Adapter))
@@ -9208,10 +9283,15 @@ DxgkCreateSynchronizationObject2(
     }
     if (pData->Info.Type != D3DDDI_MONITORED_FENCE && pData->Info.Type != D3DDDI_PERIODIC_MONITORED_FENCE)
     {
-        /* Legacy object types share only through the same global namespace;
-         * no other flag applies to them. */
+        /* Legacy object types share through the global namespace or an NT
+         * handle; no other flag applies to them. */
+        if (pData->Info.Flags.NtSecuritySharing && !pData->Info.Flags.Shared)
+            return STATUS_INVALID_PARAMETER;
+        if (pData->Info.Type == D3DDDI_CPU_NOTIFICATION && pData->Info.Flags.Shared)
+            return STATUS_INVALID_PARAMETER;
         RtlZeroMemory(&SupportedFlags, sizeof(SupportedFlags));
         SupportedFlags.Shared = 1;
+        SupportedFlags.NtSecuritySharing = 1;
 #if (REACTOS_WDDM_TARGET_LEVEL >= 3000) && \
     (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM3_0)
         if (pData->Info.Type == D3DDDI_CPU_NOTIFICATION)
@@ -11572,7 +11652,7 @@ DxgkpDispatchPublicOperation(_Inout_ PRXGK_PUBLIC_OPERATION_PACKET Packet)
             ULONG Count = DxgkReferenceStartedAdapters(Adapters, RTL_NUMBER_OF(Adapters));
             ULONG Index;
 
-            /* FIXME: GDI CPU locks of the shared primary are not tracked; Windows 11 refuses the unlock of every source of a known adapter */
+            /* win32k answers the unlocks of sources this process notified a lock for; Windows 11 refuses the others of a known adapter */
             Status = STATUS_SUCCESS;
             for (Index = 0; Index < Count; ++Index)
             {
@@ -11592,8 +11672,8 @@ DxgkpDispatchPublicOperation(_Inout_ PRXGK_PUBLIC_OPERATION_PACKET Packet)
             if (Packet->Value0 == 0 || !NT_SUCCESS(DxgkpValidateDeviceHandleForIoctl(Packet->Handle0, NULL, &Device)))
                 return STATUS_INVALID_PARAMETER;
             DxgkDereferenceDevice(Device);
-            /* TODO: composition surfaces; until they exist no present is queued on one, so nothing is cancelled */
-            return STATUS_SUCCESS;
+            /* TODO: composition surfaces; until they exist no LUID names one, and Windows 11 refuses an unknown surface */
+            return STATUS_INVALID_PARAMETER;
         }
 
         case RxgkPublicOpenNtHandleFromName:
@@ -12215,6 +12295,7 @@ DxgkpDispatchBufferedIoctlWorker(
         {
             D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *pData;
             ULONG DisplayOrdinal;
+            SIZE_T NameLength;
 
             if (InputLength < sizeof(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME) || SystemBuffer == NULL)
                 return STATUS_BUFFER_TOO_SMALL;
@@ -12222,6 +12303,20 @@ DxgkpDispatchBufferedIoctlWorker(
                 return STATUS_ACCESS_DENIED;
 
             pData = (D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *)SystemBuffer;
+            /* win32k names the display by its device object, which knows its adapter and source */
+            for (NameLength = 0;
+                 NameLength < RTL_NUMBER_OF(pData->DeviceName) && pData->DeviceName[NameLength] != UNICODE_NULL;
+                 NameLength++)
+            {
+            }
+            if (NameLength < RTL_NUMBER_OF(pData->DeviceName) && _wcsnicmp(pData->DeviceName, L"\\Device\\", 8) == 0)
+            {
+                Status = DxgkpOpenAdapterByDisplayDeviceName(pData->DeviceName, &pData->hAdapter, &pData->AdapterLuid,
+                                                             &pData->VidPnSourceId);
+                if (NT_SUCCESS(Status))
+                    KmtRequest->Information = sizeof(*pData);
+                return Status;
+            }
             DisplayOrdinal = DxgkpParseGdiDisplayName(
                                  pData->DeviceName,
                                  RTL_NUMBER_OF(pData->DeviceName));
@@ -12339,10 +12434,20 @@ DxgkpDispatchBufferedIoctlWorker(
 
         case IOCTL_D3DKMT_DESTROYALLOCATION:
         {
+            D3DDDICB_DESTROYALLOCATION2FLAGS DestroyFlags;
+
+            C_ASSERT(FIELD_OFFSET(D3DKMT_DESTROYALLOCATION2, hDevice) == FIELD_OFFSET(D3DKMT_DESTROYALLOCATION, hDevice));
+            C_ASSERT(FIELD_OFFSET(D3DKMT_DESTROYALLOCATION2, hResource) == FIELD_OFFSET(D3DKMT_DESTROYALLOCATION, hResource));
+            C_ASSERT(FIELD_OFFSET(D3DKMT_DESTROYALLOCATION2, phAllocationList) == FIELD_OFFSET(D3DKMT_DESTROYALLOCATION, phAllocationList));
+            C_ASSERT(FIELD_OFFSET(D3DKMT_DESTROYALLOCATION2, AllocationCount) == FIELD_OFFSET(D3DKMT_DESTROYALLOCATION, AllocationCount));
             if (InputLength < sizeof(D3DKMT_DESTROYALLOCATION) || SystemBuffer == NULL)
                 return STATUS_BUFFER_TOO_SMALL;
 
-            Status = DxgkDestroyAllocation((CONST D3DKMT_DESTROYALLOCATION *)SystemBuffer);
+            /* The second form appends its flags to the first form's fields */
+            DestroyFlags.Value = 0;
+            if (InputLength >= sizeof(D3DKMT_DESTROYALLOCATION2))
+                DestroyFlags = ((CONST D3DKMT_DESTROYALLOCATION2 *)SystemBuffer)->Flags;
+            Status = DxgkDestroyAllocationWithFlags((CONST D3DKMT_DESTROYALLOCATION *)SystemBuffer, DestroyFlags);
             return Status;
         }
 
@@ -12561,9 +12666,9 @@ DxgkpDispatchBufferedIoctlWorker(
                 return STATUS_BUFFER_TOO_SMALL;
 
             Status = DxgkOpenResource((D3DKMT_OPENRESOURCE *)SystemBuffer);
-            if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_TOO_SMALL)
+            if (NT_SUCCESS(Status))
                 KmtRequest->Information = sizeof(D3DKMT_OPENRESOURCE);
-            return Status == STATUS_BUFFER_TOO_SMALL ? STATUS_BUFFER_OVERFLOW : Status;
+            return Status;
         }
 
 #if (REACTOS_WDDM_TARGET_LEVEL >= 2000)
@@ -13916,6 +14021,25 @@ DxgkpDispatchBufferedIoctlWorker(
             return Status;
         }
 
+        case IOCTL_RXGK_SWAPCHAIN:
+        {
+            if (!KmtRequest->Internal ||
+                KmtRequest->RequestorMode != KernelMode)
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+            if (InputLength < RXGK_SWAPCHAIN_PACKET_V1_SIZE ||
+                OutputLength < RXGK_SWAPCHAIN_PACKET_V1_SIZE ||
+                SystemBuffer == NULL)
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            Status = DxgkSwapChainDispatch((PRXGK_SWAPCHAIN_PACKET)SystemBuffer);
+            if (NT_SUCCESS(Status))
+                KmtRequest->Information = RXGK_SWAPCHAIN_PACKET_V1_SIZE;
+            return Status;
+        }
+
         case IOCTL_RXGK_OUTPUTDUPL:
         {
             if (!KmtRequest->Internal ||
@@ -14838,6 +14962,8 @@ DxgkpDispatchBufferedIoctlWorker(
 
             if (!KmtRequest->Internal || KmtRequest->RequestorMode != KernelMode)
                 return STATUS_ACCESS_DENIED;
+
+            DxgkStartDeferredAdapters();
             if (InputLength < DXGKRNL_INTERFACE_EXCHANGE_IN_LEGACY_SIZE ||
                 SystemBuffer == NULL)
                 return STATUS_BUFFER_TOO_SMALL;
@@ -15334,6 +15460,7 @@ DxgkpIsBufferedKmtIoctl(
         case IOCTL_D3DKMT_PUBLIC_OPERATION:
         case IOCTL_D3DKMT_SHAREOBJECTS:
         case IOCTL_RXGK_OUTPUTDUPL:
+        case IOCTL_RXGK_SWAPCHAIN:
         case IOCTL_RXGK_RESOLVESHAREDRESOURCENTHANDLE:
         case IOCTL_RXGK_VALIDATESHAREDRESOURCEOWNER:
         case IOCTL_RXGK_SETCOMPOSITORSOURCEOWNER:

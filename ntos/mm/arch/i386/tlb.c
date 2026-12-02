@@ -58,7 +58,7 @@ static VOID
 MiI386FlushTargets(KAFFINITY Remote, ULONG_PTR Address, ULONG Pages)
 {
     KIRQL OldIrql;
-    KAFFINITY Active = KeActiveProcessors;
+    KAFFINITY Active = KeActiveProcessors.Bitmap[0];
 
     /* Until a second processor is active there is nobody else to flush */
     if (Remote == 0 || (Active & (Active - 1)) == 0)
@@ -72,7 +72,7 @@ MiI386FlushTargets(KAFFINITY Remote, ULONG_PTR Address, ULONG Pages)
     if (OldIrql < DISPATCH_LEVEL)
         KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
 
-    Remote &= KeActiveProcessors & ~KeGetCurrentPrcb()->SetMember;
+    Remote &= KeActiveProcessors.Bitmap[0] & ~KeGetCurrentPrcb()->SetMember;
     if (Remote != 0)
     {
         ASSERT(KeGetCurrentIrql() < IPI_LEVEL);
@@ -92,7 +92,7 @@ MiI386FlushTargets(KAFFINITY Remote, ULONG_PTR Address, ULONG Pages)
 static KAFFINITY
 MiI386ScopeTargets(MI_TLB_SCOPE Scope)
 {
-    return (Scope == MiTlbAllProcessors) ? KeActiveProcessors : 0;
+    return (Scope == MiTlbAllProcessors) ? KeActiveProcessors.Bitmap[0] : 0;
 }
 
 VOID

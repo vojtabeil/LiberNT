@@ -55,12 +55,13 @@
 #include "residency_core.h"
 #include "vidmm.h"
 #include "vidmm_worker_drain_core.h"
+#include "vidmm_destroy_core.h"
 #include "vidsch.h"
 #include "present.h"
 #include "presenttrace.h"
 #include "debug.h"
 #include <ndk/psfuncs.h>
-#include <reactos/dwmframe.h>
+#include <libernt/dwmframe.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -86,6 +87,7 @@ static NTSTATUS DxgkpVidMmUnmapAllocationUserProcess(_In_ PDXGKVMM_ALLOCATION Al
 static NTSTATUS DxgkpVidMmLockResidencyForExternalOperation(_In_ PDXGKVMM_ALLOCATION Allocation);
 static VOID DxgkpVidMmReleaseSwizzleRange(_Inout_ PDXGKVMM_ALLOCATION Allocation);
 static VOID DxgkpVidMmReleaseSegmentPlacement(_In_ PDXGKVMM_ALLOCATION Allocation);
+static VOID DxgkpVidMmDropSegmentCpuMapping(_In_ PDXGKVMM_ALLOCATION Allocation);
 static VOID DxgkpVidMmReleaseSystemBacking(_In_ PDXGKVMM_ALLOCATION Allocation);
 static VOID DxgkpVidMmFinalizeAllocation(_In_ PDXGKVMM_ALLOCATION Allocation);
 
@@ -768,6 +770,23 @@ DxgkpVidMmPrimarySegmentsCpuVisible(
             return FALSE;
     }
     return TRUE;
+}
+
+/* A primary goes where the miniport prefers; only without a preference must all its write segments be CPU-accessible (D3DDDI_ALLOCATIONINFO) */
+static BOOLEAN
+DxgkpVidMmPrimaryPlacementValid(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ const DXGK_ALLOCATIONINFO *AllocInfo)
+{
+    if (AllocInfo->Flags.PermanentSysMem || AllocInfo->Flags.Cached ||
+        AllocInfo->Flags.Protected || AllocInfo->Flags.ExistingSysMem ||
+        AllocInfo->Flags.ExistingKernelSysMem)
+    {
+        return FALSE;
+    }
+
+    return AllocInfo->PreferredSegment.Value != 0 ||
+           DxgkpVidMmPrimarySegmentsCpuVisible(Adapter, AllocInfo->SupportedWriteSegmentSet);
 }
 
 static PLIST_ENTRY
@@ -1684,7 +1703,9 @@ DxgkVidMmMapVirtualPresentAllocation(
     D3DDDIGPUVIRTUALADDRESS_PROTECTION_TYPE Protection;
     PDXGKRNL_DEVICE Device = Backing->Device;
     D3DGPU_VIRTUAL_ADDRESS UserAddress = 0;
+    D3DGPU_VIRTUAL_ADDRESS Reserved = 0;
     BOOLEAN Borrowed;
+    NTSTATUS FreeStatus;
     NTSTATUS Status;
     ULONG Index;
 
@@ -1751,11 +1772,21 @@ DxgkVidMmMapVirtualPresentAllocation(
         return STATUS_SUCCESS;
     }
 
-    Protection.Value = 0;
-    Protection.Write = Write;
-    Status = DxgkGpuVaMap(Device->Adapter, Device->ProcessRecord, Allocation, Binding->Handle, 0, 0, 0, 0, Allocation->Size, Protection, 0, 0, OutAddress);
+    Status = DxgkGpuVaReserve(Device->ProcessRecord, 0, 0, 0, Allocation->Size, D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS, 0, &Reserved);
     if (!NT_SUCCESS(Status))
         return Status;
+    ASSERT(Reserved != 0);
+    Protection.Value = 0;
+    Protection.Write = Write;
+    Status = DxgkGpuVaMap(Device->Adapter, Device->ProcessRecord, Allocation, Binding->Handle, 0, Reserved, 0, 0, Allocation->Size, Protection, 0, 0, OutAddress);
+    if (!NT_SUCCESS(Status))
+    {
+        FreeStatus = DxgkGpuVaFree(Device->ProcessRecord, Reserved, Allocation->Size);
+        ASSERT(NT_SUCCESS(FreeStatus));
+        (VOID)FreeStatus;
+        return Status;
+    }
+    ASSERT(*OutAddress == Reserved);
     /* Own the reservation as soon as Map succeeds, including when flushing
      * or pinning subsequently fails and no submission is accepted. */
     Index = Backing->DataMappingCount++;
@@ -2700,7 +2731,7 @@ DxgkVidMmReferenceSubmissionAllocations(
     return Status;
 }
 
-NTSTATUS DxgkVidMmCreatePresentBinding(_In_ PDXGKRNL_DEVICE Device, _In_ PDXGKVMM_ALLOCATION BackingAllocation, _In_ BOOLEAN ReadOnly, _Out_ PHANDLE OutOpenBindingHandle, _Out_ PDXGKVMM_ALLOCATION *OutBindingReference)
+NTSTATUS DxgkVidMmCreatePresentBinding(_In_ PDXGKRNL_DEVICE Device, _In_ PDXGKVMM_ALLOCATION BackingAllocation, _In_ BOOLEAN ReadOnly, _In_ BOOLEAN CddOwner, _Out_ PHANDLE OutOpenBindingHandle, _Out_ PDXGKVMM_ALLOCATION *OutBindingReference)
 {
     PDXGKRNL_ADAPTER Adapter;
     PDXGKVMM_ALLOCATION Binding = NULL;
@@ -2828,6 +2859,8 @@ NTSTATUS DxgkVidMmCreatePresentBinding(_In_ PDXGKRNL_DEVICE Device, _In_ PDXGKVM
     OpenArgs.pPrivateDriverData = ResourcePrivateCopy;
     OpenArgs.PrivateDriverSize = ResourcePrivateSize;
     OpenArgs.Flags.ReadOnly = ReadOnly;
+    OpenArgs.Flags.Create = DxgkPresentCoreBindingCreatesOpen(BackingAllocation->Device != NULL, CddOwner);
+    ASSERT(!OpenArgs.Flags.Create || BackingAllocation->Device == NULL);
     if (!DxgkAcquireMiniportCallback(Adapter))
     {
         Status = STATUS_DEVICE_NOT_READY;
@@ -3650,13 +3683,17 @@ DxgkVidMmCreateOpenResource(
     BOOLEAN CleanupTransferred = FALSE;
     BOOLEAN OpenSucceeded = FALSE;
     BOOLEAN KmdTransactionStarted = FALSE;
+    BOOLEAN MiniportBindings;
     NTSTATUS Status = STATUS_SUCCESS;
 
     PAGED_CODE();
     if (Device == NULL || Device->Adapter == NULL || BackingResource == NULL || BackingAllocations == NULL || AllocationCount == 0 || OutResource == NULL || OutAllocationHandles == NULL)
         return STATUS_INVALID_PARAMETER;
     Adapter = Device->Adapter;
-    if (BackingResource->Adapter != Adapter || BackingResource->BackingResource != NULL || DXGK_CB_FULL(Adapter, DxgkDdiOpenAllocation) == NULL || DXGK_CB_FULL(Adapter, DxgkDdiCloseAllocation) == NULL)
+    /* An adapter without the open DDIs (display-only) can only share the system allocations dxgkrnl backs itself;
+     * their opens need no miniport binding. */
+    MiniportBindings = DXGK_CB_FULL(Adapter, DxgkDdiOpenAllocation) != NULL && DXGK_CB_FULL(Adapter, DxgkDdiCloseAllocation) != NULL;
+    if (BackingResource->Adapter != Adapter || BackingResource->BackingResource != NULL || (!MiniportBindings && BackingResource->MiniportHandle != NULL))
         return STATUS_NOT_SUPPORTED;
     if (!DxgkVidMmSharedAccessAllowed(BackingResource, Device->OwnerProcess))
         return STATUS_ACCESS_DENIED;
@@ -3693,8 +3730,9 @@ DxgkVidMmCreateOpenResource(
     Resource->OpenAllocationCapacity = AllocationCount;
     Resource->OpenAllocations = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)AllocationCount * sizeof(*Resource->OpenAllocations), TAG_VIDMM_RESOURCE);
     Resource->OpenBindingScratch = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)AllocationCount * sizeof(*Resource->OpenBindingScratch), TAG_VIDMM_RESOURCE);
-    OpenBindingGroup = DxgkpVidMmCreateOpenBindingGroup(AllocationCount);
-    if (Resource->OpenAllocations == NULL || Resource->OpenBindingScratch == NULL || OpenBindingGroup == NULL)
+    if (MiniportBindings)
+        OpenBindingGroup = DxgkpVidMmCreateOpenBindingGroup(AllocationCount);
+    if (Resource->OpenAllocations == NULL || Resource->OpenBindingScratch == NULL || (MiniportBindings && OpenBindingGroup == NULL))
     {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
@@ -3716,6 +3754,11 @@ DxgkVidMmCreateOpenResource(
         if (BackingAllocation == NULL || BackingAllocation->Adapter != Adapter || BackingAllocation->BackingAllocation != NULL || Offset > TotalPrivateDriverDataSize || BackingAllocation->PrivateDriverDataSize > TotalPrivateDriverDataSize - Offset)
         {
             Status = STATUS_INVALID_PARAMETER;
+            goto Cleanup;
+        }
+        if (!MiniportBindings && BackingAllocation->MiniportHandle != NULL)
+        {
+            Status = STATUS_NOT_SUPPORTED;
             goto Cleanup;
         }
         Allocation = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Allocation), TAG_VIDMM_ALLOC);
@@ -3769,44 +3812,47 @@ DxgkVidMmCreateOpenResource(
     ExReleaseFastMutex(&DxgkVidMmAllocationListLock);
     AllocationsPublished = TRUE;
 
-    RtlZeroMemory(&OpenArgs, sizeof(OpenArgs));
-    OpenArgs.NumAllocations = AllocationCount;
-    OpenArgs.pOpenAllocation = OpenInfo;
-    OpenArgs.pPrivateDriverData = ResourcePrivateDriverData;
-    OpenArgs.PrivateDriverSize = ResourcePrivateDriverDataSize;
-    if (!DxgkAcquireMiniportCallback(Adapter))
+    if (MiniportBindings)
     {
-        Status = STATUS_DEVICE_NOT_READY;
-        goto Cleanup;
-    }
-    Status = DXGK_CB_FULL(Adapter, DxgkDdiOpenAllocation)(Device->hMiniportDevice, &OpenArgs);
-    DxgkReleaseMiniportCallback(Adapter);
-    if (!NT_SUCCESS(Status))
-        goto Cleanup;
-    OpenSucceeded = TRUE;
-    for (Index = 0; Index < AllocationCount; ++Index)
-    {
-        if (OpenInfo[Index].hDeviceSpecificAllocation == NULL)
+        RtlZeroMemory(&OpenArgs, sizeof(OpenArgs));
+        OpenArgs.NumAllocations = AllocationCount;
+        OpenArgs.pOpenAllocation = OpenInfo;
+        OpenArgs.pPrivateDriverData = ResourcePrivateDriverData;
+        OpenArgs.PrivateDriverSize = ResourcePrivateDriverDataSize;
+        if (!DxgkAcquireMiniportCallback(Adapter))
         {
-            Status = STATUS_INVALID_PARAMETER;
+            Status = STATUS_DEVICE_NOT_READY;
             goto Cleanup;
         }
-        Resource->OpenBindingScratch[CloseCount++] = OpenInfo[Index].hDeviceSpecificAllocation;
+        Status = DXGK_CB_FULL(Adapter, DxgkDdiOpenAllocation)(Device->hMiniportDevice, &OpenArgs);
+        DxgkReleaseMiniportCallback(Adapter);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        OpenSucceeded = TRUE;
+        for (Index = 0; Index < AllocationCount; ++Index)
+        {
+            if (OpenInfo[Index].hDeviceSpecificAllocation == NULL)
+            {
+                Status = STATUS_INVALID_PARAMETER;
+                goto Cleanup;
+            }
+            Resource->OpenBindingScratch[CloseCount++] = OpenInfo[Index].hDeviceSpecificAllocation;
+        }
+        ExAcquireFastMutex(&DxgkVidMmAllocationListLock);
+        OpenBindingGroup->MiniportDeviceHandle = Device->hMiniportDevice;
+        for (Index = 0; Index < AllocationCount; ++Index)
+        {
+            DxgkpVidMmReferenceOpenBindingGroup(OpenBindingGroup);
+            Resource->OpenAllocations[Index]->OpenBindingHandle = OpenInfo[Index].hDeviceSpecificAllocation;
+            Resource->OpenAllocations[Index]->OpenBindingGroupIndex = Index;
+            Resource->OpenAllocations[Index]->OpenBindingGroup = OpenBindingGroup;
+            OpenBindingGroup->Allocations[Index] = Resource->OpenAllocations[Index];
+            OpenBindingGroup->OpenHandles[Index] = OpenInfo[Index].hDeviceSpecificAllocation;
+        }
+        ExReleaseFastMutex(&DxgkVidMmAllocationListLock);
+        DxgkpVidMmDereferenceOpenBindingGroup(OpenBindingGroup);
+        OpenBindingGroup = NULL;
     }
-    ExAcquireFastMutex(&DxgkVidMmAllocationListLock);
-    OpenBindingGroup->MiniportDeviceHandle = Device->hMiniportDevice;
-    for (Index = 0; Index < AllocationCount; ++Index)
-    {
-        DxgkpVidMmReferenceOpenBindingGroup(OpenBindingGroup);
-        Resource->OpenAllocations[Index]->OpenBindingHandle = OpenInfo[Index].hDeviceSpecificAllocation;
-        Resource->OpenAllocations[Index]->OpenBindingGroupIndex = Index;
-        Resource->OpenAllocations[Index]->OpenBindingGroup = OpenBindingGroup;
-        OpenBindingGroup->Allocations[Index] = Resource->OpenAllocations[Index];
-        OpenBindingGroup->OpenHandles[Index] = OpenInfo[Index].hDeviceSpecificAllocation;
-    }
-    ExReleaseFastMutex(&DxgkVidMmAllocationListLock);
-    DxgkpVidMmDereferenceOpenBindingGroup(OpenBindingGroup);
-    OpenBindingGroup = NULL;
 
     DxgkpVidMmTrackBacking(Adapter);
     for (Index = 0; Index < AllocationCount; ++Index)
@@ -4886,7 +4932,7 @@ DxgkVidMmQueryUEFIFrameBufferRanges(
 
         RtlZeroMemory(&MemoryState, sizeof(MemoryState));
         RtlZeroMemory(Ranges, sizeof(Ranges));
-        MemoryState.DriverSegmentId          = (WORD)Seg->SegmentId;
+        MemoryState.DriverSegmentId          = DxgkPostDisplayCoreUefiRangeSegment(Seg->SegmentId);
         MemoryState.PhysicalAdapterIndex     = 0;
         MemoryState.NumUEFIFrameBufferRanges = Count;
         MemoryState.pMemoryRanges            = Ranges;
@@ -5061,6 +5107,10 @@ DxgkpVidMmMapHostApertureRun(
             AperturePages[Index] = First + Index;
             SegmentPages[Index] = FirstSegmentPage + Index;
         }
+        Status = DxgkDetachBootScreen(Segment->HostApertureBase, PageSize, First, Count);
+    }
+    if (NT_SUCCESS(Status))
+    {
         Status = DxgkGpuVaMapCpuHostAperture(Adapter, hAllocation, (WORD)Segment->SegmentId, Count,
                                              AperturePages, SegmentPages);
     }
@@ -6311,14 +6361,7 @@ DxgkpVidMmCreateAllocationTracked(
         /* D3DDDI_ALLOCATIONINFO.Primary makes the allocation implicitly
          * CPU-accessible. The miniport still owns its layout and placement,
          * but must not return storage incompatible with a primary. */
-        if (AllocInfo->Flags.PermanentSysMem || AllocInfo->Flags.Cached ||
-            AllocInfo->Flags.Protected || AllocInfo->Flags.ExistingSysMem ||
-            AllocInfo->Flags.ExistingKernelSysMem)
-        {
-            Status = STATUS_INVALID_PARAMETER;
-            goto FailMiniportAllocation;
-        }
-        if (!DxgkpVidMmPrimarySegmentsCpuVisible(Adapter, AllocInfo->SupportedWriteSegmentSet))
+        if (!DxgkpVidMmPrimaryPlacementValid(Adapter, AllocInfo))
         {
             Status = STATUS_INVALID_PARAMETER;
             goto FailMiniportAllocation;
@@ -7588,6 +7631,36 @@ DxgkpVidMmWaitForAllocationReferences(
 }
 
 #if defined(REACTOS_WDDM_TARGET_LEVEL) && (REACTOS_WDDM_TARGET_LEVEL >= 2000)
+/* A reset drains the counted retirements before it resets, so a retirement
+ * never waits for that reset while it is counted. */
+static NTSTATUS
+DxgkpVidMmFlushRetiredDevice(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PDXGKRNL_DEVICE Device,
+    _Inout_ PBOOLEAN WorkerCounted)
+{
+    DXGK_VIDMM_WORKER_DRAIN_GATE Gate;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    ASSERT(*WorkerCounted);
+    Gate.Lock = &DxgkVidMmDestroyBatchListLock;
+    Gate.ActiveWorkers = &Adapter->VidMmDestroyWorkerCount;
+    Gate.AdmissionBlocked = &Adapter->VidMmDestroyQueuesBlocked;
+    Gate.DrainedEvent = &Adapter->VidMmDestroyWorkersDrainedEvent;
+    for (;;)
+    {
+        Status = DxgkGpuVaFlushPageTableUpdatesForDeviceNoResetWait(Device->ProcessRecord, Device);
+        if (Status != STATUS_DELETE_PENDING)
+            return Status;
+        DxgkVidMmWorkerDrainCoreYield(&Gate);
+        *WorkerCounted = FALSE;
+        if (!DxgkGpuVaWaitForKmdResetBoundary(Adapter, Device) || !DxgkVidMmWorkerDrainCoreReenter(&Gate))
+            return Status;
+        *WorkerCounted = TRUE;
+    }
+}
+
 static VOID
 DxgkpVidMmRetireBatch(
     _In_ PDXGKVMM_DESTROY_BATCH Batch)
@@ -7596,6 +7669,7 @@ DxgkpVidMmRetireBatch(
     NTSTATUS Status = STATUS_SUCCESS;
     UINT Index;
     UINT OtherIndex;
+    BOOLEAN WorkerCounted = TRUE;
 
     PAGED_CODE();
     ASSERT(Batch->AllocationCount != 0);
@@ -7643,7 +7717,7 @@ DxgkpVidMmRetireBatch(
                 continue;
             /* Device cleanup waits for this counted worker before releasing
              * the device/process, including an already unlinked device. */
-            Status = DxgkGpuVaFlushPageTableUpdatesForDevice(Device->ProcessRecord, Device);
+            Status = DxgkpVidMmFlushRetiredDevice(Adapter, Device, &WorkerCounted);
             if (!NT_SUCCESS(Status))
                 break;
         }
@@ -7667,7 +7741,8 @@ DxgkpVidMmRetireBatch(
     KeSetEvent(&Batch->RetirementCompletionEvent, IO_NO_INCREMENT, FALSE);
     ExReleaseFastMutex(&DxgkVidMmDestroyBatchListLock);
     DxgkpVidMmFreeDestroyBatch(Batch);
-    DxgkpVidMmRetireDestroyWorkerCount(Adapter);
+    if (WorkerCounted)
+        DxgkpVidMmRetireDestroyWorkerCount(Adapter);
     DxgkDereferenceAdapter(Adapter);
 }
 
@@ -10163,6 +10238,17 @@ NTSTATUS
 DxgkDestroyAllocation(
     _In_ CONST D3DKMT_DESTROYALLOCATION *pDestroyAllocation)
 {
+    D3DDDICB_DESTROYALLOCATION2FLAGS Flags;
+
+    Flags.Value = 0;
+    return DxgkDestroyAllocationWithFlags(pDestroyAllocation, Flags);
+}
+
+NTSTATUS
+DxgkDestroyAllocationWithFlags(
+    _In_ CONST D3DKMT_DESTROYALLOCATION *pDestroyAllocation,
+    _In_ D3DDDICB_DESTROYALLOCATION2FLAGS Flags)
+{
     PDXGKRNL_ADAPTER Adapter = NULL;
     PDXGKRNL_DEVICE Device = NULL;
     PDXGKVMM_RESOURCE Resource = NULL;
@@ -10208,7 +10294,7 @@ DxgkDestroyAllocation(
 
     /*
      * D3DKMTDestroyAllocation is the AssumeNotInUse == FALSE form of the
-     * D3DDDICB_DESTROYALLOCATION2FLAGS contract: the video memory manager
+     * D3DDDICB_DESTROYALLOCATION2FLAGS contract, where the video memory manager
      * must assume that commands queued before this request may still access
      * the allocations and defer the destruction until that work finishes.
      * The GPU page-table entries and the backing are released after this
@@ -10219,9 +10305,12 @@ DxgkDestroyAllocation(
      * wait, and a device whose work never completes is torn down by TDR,
      * which terminates its ledger and ends the wait.
      */
-    Status = DxgkpVidMmWaitForQueuedWorkBeforeDestroy(Device, "DxgkDestroyAllocation");
-    if (!NT_SUCCESS(Status) && Status != STATUS_DEVICE_REMOVED)
-        goto Cleanup;
+    if (DxgkVidMmCoreDestroyWaitsForQueuedWork(Flags))
+    {
+        Status = DxgkpVidMmWaitForQueuedWorkBeforeDestroy(Device, "DxgkDestroyAllocation");
+        if (!NT_SUCCESS(Status) && Status != STATUS_DEVICE_REMOVED)
+            goto Cleanup;
+    }
     if (AllocationHandles != NULL)
     {
         UINT Index;
@@ -10430,6 +10519,9 @@ DxgkpVidMmReleaseSegmentPlacement(
 
     if (Allocation == NULL || !Allocation->Resident)
         return;
+
+    DxgkpVidMmDropSegmentCpuMapping(Allocation);
+    ASSERT(Allocation->SegmentCpuMapping == NULL);
 
     /*
      * Cached, unlocked process mappings do not pin a placement.  Remove them
@@ -13980,6 +14072,67 @@ Cleanup:
  *
  * Called only for non-aperture, CPU-visible segments.
  */
+static BOOLEAN
+VidMmMapsWholeSegments(VOID)
+{
+    /* A 32-bit system PTE space cannot hold every CPU-visible segment whole */
+    return sizeof(PVOID) == sizeof(ULONGLONG);
+}
+
+static VOID
+DxgkpVidMmDropSegmentCpuMapping(
+    _In_ PDXGKVMM_ALLOCATION Allocation)
+{
+    ASSERT(Allocation != NULL);
+    ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    ASSERT((Allocation->SegmentCpuMapping == NULL) == (Allocation->SegmentCpuMappingSize == 0));
+
+    if (Allocation->SegmentCpuMapping == NULL)
+        return;
+    if (Allocation->CpuAddress == Allocation->SegmentCpuMapping)
+        Allocation->CpuAddress = NULL;
+    MmUnmapIoSpace(Allocation->SegmentCpuMapping, Allocation->SegmentCpuMappingSize);
+    Allocation->SegmentCpuMapping = NULL;
+    Allocation->SegmentCpuMappingSize = 0;
+}
+
+static NTSTATUS
+DxgkpVidMmMapAllocationSegmentRange(
+    _In_ PDXGKVMM_ALLOCATION Allocation,
+    _In_ PDXGKRNL_SEGMENT Segment)
+{
+    PHYSICAL_ADDRESS Address;
+
+    ASSERT(!VidMmMapsWholeSegments());
+    ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    ASSERT(VidMmSegmentIsCpuVisible(Segment));
+    ASSERT((Allocation->SegmentCpuMapping == NULL) == (Allocation->SegmentCpuMappingSize == 0));
+
+    if (Allocation->SegmentCpuMapping != NULL)
+    {
+        ASSERT(Allocation->SegmentCpuMappingSize == (SIZE_T)Allocation->Size);
+        return STATUS_SUCCESS;
+    }
+    if (Allocation->Size == 0 ||
+        Allocation->SegmentOffset > Segment->Size ||
+        Allocation->Size > Segment->Size - Allocation->SegmentOffset)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Address.QuadPart = Segment->CpuTranslatedAddress.QuadPart + (LONGLONG)Allocation->SegmentOffset;
+    Allocation->SegmentCpuMapping = MmMapIoSpace(Address, (SIZE_T)Allocation->Size,
+                                                 Segment->Flags.CacheCoherent ? MmCached : MmWriteCombined);
+    if (Allocation->SegmentCpuMapping == NULL)
+    {
+        DPRINT1("DxgkpVidMmMapAllocationSegmentRange: MmMapIoSpace failed for seg %lu "
+                "(PA=0x%I64x size=0x%I64x)\n",
+                Segment->SegmentId, (ULONGLONG)Address.QuadPart, (ULONGLONG)Allocation->Size);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Allocation->SegmentCpuMappingSize = (SIZE_T)Allocation->Size;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 VidMmMapSegmentCpu(
     _In_ PDXGKRNL_SEGMENT Segment)
@@ -14994,11 +15147,27 @@ DxgkpVidMmTransferAllocationContent(
      * owning device (standard kernel allocations are valid in that state). */
     if (VidMmSegmentIsCpuVisible(Segment) && !LayoutChange)
     {
-        if (NT_SUCCESS(VidMmMapSegmentCpu(Segment)) &&
-            Allocation->SegmentOffset + Allocation->Size <= Segment->Size)
-        {
-            PUCHAR SegmentVa = (PUCHAR)Segment->CpuBase + Allocation->SegmentOffset;
+        PUCHAR SegmentVa = NULL;
+        BOOLEAN TemporaryMapping = FALSE;
 
+        if (VidMmMapsWholeSegments())
+        {
+            if (NT_SUCCESS(VidMmMapSegmentCpu(Segment)) &&
+                Allocation->SegmentOffset + Allocation->Size <= Segment->Size)
+            {
+                SegmentVa = (PUCHAR)Segment->CpuBase + Allocation->SegmentOffset;
+            }
+        }
+        else
+        {
+            TemporaryMapping = Allocation->SegmentCpuMapping == NULL;
+            if (NT_SUCCESS(DxgkpVidMmMapAllocationSegmentRange(Allocation, Segment)))
+                SegmentVa = Allocation->SegmentCpuMapping;
+            else
+                TemporaryMapping = FALSE;
+        }
+        if (SegmentVa != NULL)
+        {
             if (ToSegment)
             {
                 RtlCopyMemory(SegmentVa, Allocation->SystemMemory, Allocation->Size);
@@ -15010,6 +15179,8 @@ DxgkpVidMmTransferAllocationContent(
             }
             Status = STATUS_SUCCESS;
         }
+        if (TemporaryMapping)
+            DxgkpVidMmDropSegmentCpuMapping(Allocation);
         if (NT_SUCCESS(Status))
         {
             if (!ToSegment)
@@ -16562,6 +16733,16 @@ DxgkVidMmMapAllocationCpu(
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (!VidMmMapsWholeSegments())
+    {
+        Status = DxgkpVidMmMapAllocationSegmentRange(Allocation, Segment);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Allocation->CpuAddress = Allocation->SegmentCpuMapping;
+        *OutVa = Allocation->CpuAddress;
+        return STATUS_SUCCESS;
+    }
+
     /* Establish segment CPU mapping lazily. */
     Status = VidMmMapSegmentCpu(Segment);
 
@@ -16610,6 +16791,7 @@ DxgkVidMmUnmapAllocationCpu(
     DPRINT("DxgkVidMmUnmapAllocationCpu: Alloc=%p CpuAddr=%p\n",
            Allocation, Allocation->CpuAddress);
 
+    DxgkpVidMmDropSegmentCpuMapping(Allocation);
     Allocation->CpuAddress = NULL;
 }
 

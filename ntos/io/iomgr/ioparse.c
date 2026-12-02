@@ -586,6 +586,73 @@ IopCheckTopDeviceHint(
     return STATUS_SUCCESS;
 }
 
+/* The create IRP is handed to the file system as the open it describes, and is never sent */
+static
+BOOLEAN
+IopQueryOpenFast(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp,
+    _Inout_ POPEN_PACKET OpenPacket,
+    _Out_ PNTSTATUS Status)
+{
+    PFAST_IO_DISPATCH FastIoDispatch = DeviceObject->DriverObject->FastIoDispatch;
+    FILE_NETWORK_OPEN_INFORMATION NetworkInformation;
+
+    PAGED_CODE();
+
+    if (!OpenPacket->QueryOnly ||
+        (OpenPacket->CreateFileType != CreateFileTypeNone) ||
+        (OpenPacket->DriverCreateContext.ExtraCreateParameter != NULL) ||
+        ((OpenPacket->NetworkInformation == NULL) && (OpenPacket->BasicInformation == NULL)) ||
+        (FastIoDispatch == NULL) ||
+        (FastIoDispatch->SizeOfFastIoDispatch <= FIELD_OFFSET(FAST_IO_DISPATCH, FastIoQueryOpen)) ||
+        (FastIoDispatch->FastIoQueryOpen == NULL))
+    {
+        return FALSE;
+    }
+
+    ASSERT(OpenPacket->FileInformation != NULL);
+    ASSERT(Irp->CurrentLocation > 1);
+
+    IoSetNextIrpStackLocation(Irp);
+    ASSERT(IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_CREATE);
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+
+    if (!FastIoDispatch->FastIoQueryOpen(Irp, &NetworkInformation, DeviceObject) ||
+        (Irp->IoStatus.Status == STATUS_REPARSE))
+    {
+        if (Irp->Tail.Overlay.AuxiliaryBuffer != NULL)
+        {
+            ExFreePool(Irp->Tail.Overlay.AuxiliaryBuffer);
+            Irp->Tail.Overlay.AuxiliaryBuffer = NULL;
+        }
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoSkipCurrentIrpStackLocation(Irp);
+        return FALSE;
+    }
+
+    *Status = Irp->IoStatus.Status;
+    OpenPacket->Information = Irp->IoStatus.Information;
+    if (!NT_SUCCESS(*Status)) return TRUE;
+
+    if (OpenPacket->NetworkInformation != NULL)
+    {
+        *OpenPacket->NetworkInformation = NetworkInformation;
+    }
+    else
+    {
+        OpenPacket->BasicInformation->CreationTime = NetworkInformation.CreationTime;
+        OpenPacket->BasicInformation->LastAccessTime = NetworkInformation.LastAccessTime;
+        OpenPacket->BasicInformation->LastWriteTime = NetworkInformation.LastWriteTime;
+        OpenPacket->BasicInformation->ChangeTime = NetworkInformation.ChangeTime;
+        OpenPacket->BasicInformation->FileAttributes = NetworkInformation.FileAttributes;
+    }
+
+    return TRUE;
+}
+
 static
 NTSTATUS
 IopSendCreateIrp(
@@ -595,7 +662,8 @@ IopSendCreateIrp(
     _Inout_ PACCESS_STATE AccessState,
     _In_ KPROCESSOR_MODE AccessMode,
     _In_opt_ PSECURITY_QUALITY_OF_SERVICE SecurityQos,
-    _Out_ PIRP *CreatedIrp)
+    _Out_ PIRP *CreatedIrp,
+    _Out_ PBOOLEAN Answered)
 {
     IO_SECURITY_CONTEXT SecurityContext;
     PIO_STACK_LOCATION StackPtr;
@@ -606,6 +674,7 @@ IopSendCreateIrp(
     PAGED_CODE();
 
     *CreatedIrp = NULL;
+    *Answered = FALSE;
 
     RtlZeroMemory(&SecurityContext, sizeof(SecurityContext));
     SecurityContext.SecurityQos = SecurityQos;
@@ -698,6 +767,13 @@ IopSendCreateIrp(
         default:
             IoFreeIrp(Irp);
             return STATUS_INVALID_PARAMETER;
+    }
+
+    if (IopQueryOpenFast(DeviceObject, Irp, OpenPacket, &Status))
+    {
+        *Answered = TRUE;
+        IoFreeIrp(Irp);
+        return Status;
     }
 
     IoSetCompletionRoutine(Irp,
@@ -1091,6 +1167,7 @@ IopParseDeviceEx(
     PFILE_OBJECT FileObject;
     BOOLEAN DeviceOnlyOpen;
     BOOLEAN DirectOpen = FALSE;
+    BOOLEAN Answered;
     NTSTATUS Status;
     PVPB Vpb = NULL;
     PIRP Irp;
@@ -1123,15 +1200,19 @@ IopParseDeviceEx(
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
-    if (!IopCheckDeviceAndDriver(OpenPacket, DeviceObject))
+    Status = IopCheckDeviceAndDriver(OpenPacket, DeviceObject);
+    if (!NT_SUCCESS(Status))
     {
-        return STATUS_DELETE_PENDING;
+        return Status;
     }
 
     Status = IopCheckDeviceAccess(DeviceObject,
                                   AccessState,
                                   AccessMode,
                                   DeviceOnlyOpen);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    Status = IopReferenceDeviceObject(DeviceObject, OpenPacket);
     if (!NT_SUCCESS(Status)) return Status;
 
     DeviceExtension = IoGetDevObjExtension(DeviceObject);
@@ -1143,7 +1224,11 @@ IopParseDeviceEx(
         Status = IopCheckTopDeviceHint(DeviceExtension,
                                        &TargetDevice,
                                        OpenPacket);
-        if (!NT_SUCCESS(Status)) return Status;
+        if (!NT_SUCCESS(Status))
+        {
+            IopDecrementDeviceObjectRef(DeviceObject, FALSE);
+            return Status;
+        }
     }
     else if (DeviceOnlyOpen &&
              (OpenPacket->RelatedFileObject == NULL) &&
@@ -1167,7 +1252,6 @@ IopParseDeviceEx(
         else
         {
             TargetDevice = IoGetAttachedDevice(DeviceObject);
-            DirectOpen = TRUE;
         }
     }
     else
@@ -1176,7 +1260,11 @@ IopParseDeviceEx(
                                  DeviceObject,
                                  RemainingName,
                                  &Status);
-        if (!NT_SUCCESS(Status)) return Status;
+        if (!NT_SUCCESS(Status))
+        {
+            IopDecrementDeviceObjectRef(DeviceObject, FALSE);
+            return Status;
+        }
 
         if (Vpb != NULL)
         {
@@ -1185,7 +1273,6 @@ IopParseDeviceEx(
         else
         {
             TargetDevice = IoGetAttachedDevice(DeviceObject);
-            DirectOpen = TRUE;
         }
     }
 
@@ -1197,15 +1284,7 @@ IopParseDeviceEx(
     }
     if (!NT_SUCCESS(Status))
     {
-        if (Vpb != NULL) IopDereferenceVpbAndFree(Vpb);
-        return Status;
-    }
-
-    /* The file object names the device that was opened; requests go to the top of what serves it */
-    Status = IopReferenceDeviceObject(DeviceObject);
-    if (!NT_SUCCESS(Status))
-    {
-        if (TxnParameters.TransactionObject != NULL) ObDereferenceObject(TxnParameters.TransactionObject);
+        IopDecrementDeviceObjectRef(DeviceObject, FALSE);
         if (Vpb != NULL) IopDereferenceVpbAndFree(Vpb);
         return Status;
     }
@@ -1228,7 +1307,7 @@ IopParseDeviceEx(
             }
             else
             {
-                IopFreeLocalFileObjectName(OpenPacket, FileObject);
+                IopDetachLocalFileObjectExtension(OpenPacket, FileObject);
             }
             FileObject = NULL;
         }
@@ -1258,8 +1337,7 @@ IopParseDeviceEx(
     {
         IopCheckBackupRestorePrivilege(AccessState,
                                        &OpenPacket->CreateOptions,
-                                       AccessMode,
-                                       OpenPacket->Disposition);
+                                       AccessMode);
     }
 
     Status = IopSendCreateIrp(TargetDevice,
@@ -1268,7 +1346,24 @@ IopParseDeviceEx(
                               AccessState,
                               AccessMode,
                               SecurityQos,
-                              &Irp);
+                              &Irp,
+                              &Answered);
+    if (Answered)
+    {
+        ASSERT(Irp == NULL);
+        ASSERT(OpenPacket->QueryOnly);
+
+        IopDetachLocalFileObjectExtension(OpenPacket, FileObject);
+        IopDecrementDeviceObjectRef(DeviceObject, FALSE);
+        if (Vpb != NULL) IopDereferenceVpbAndFree(Vpb);
+
+        OpenPacket->FinalStatus = Status;
+        OpenPacket->FileObject = NULL;
+        OpenPacket->ParseCheck = 1;
+        *Object = NULL;
+        return Status;
+    }
+
     if (Irp == NULL)
     {
         if (!OpenPacket->QueryOnly && !OpenPacket->DeleteOnly)

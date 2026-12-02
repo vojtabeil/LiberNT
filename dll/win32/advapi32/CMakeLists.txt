@@ -3,17 +3,17 @@ spec2def(advapi32.dll advapi32.spec ADD_IMPORTLIB)
 add_definitions(-D_ADVAPI32_)
 
 include_directories(
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/ksecdd
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/drivers/ksecdd
     ${REACTOS_SOURCE_DIR}/sdk/lib/cryptlib
     ${CMAKE_CURRENT_BINARY_DIR})
 
 add_rpc_files(client
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl/eventlogrpc.idl
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl/lsa.idl
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl/seclogon.idl
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl/svcctl.idl
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl/winreg.idl)
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl/eventlogrpc.idl
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl/lsa.idl
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl/seclogon.idl
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl/svcctl.idl
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl/winreg.idl)
 
 list(APPEND SOURCE
     misc/dllmain.c
@@ -27,6 +27,7 @@ list(APPEND SOURCE
     misc/shutdown.c
     misc/sysfunc.c
     misc/unicode.c
+    misc/wct.c
     misc/wmi.c
     sec/ac.c
     sec/audit.c
@@ -87,10 +88,8 @@ add_library(advapi32 MODULE
 
 set_module_type(advapi32 win32dll UNICODE ENTRYPOINT DllMain 12)
 target_link_libraries(advapi32 win32_registry cryptlib csprng wine ${PSEH_LIB})
-if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
-    target_link_libraries(advapi32 etwtrace)
-endif()
+target_link_libraries(advapi32 etwtrace)
 add_delay_importlibs(advapi32 cryptsp netapi32 secur32 user32 userenv)
-add_importlibs(advapi32 sechost kernelbase advapi32_vista rpcrt4 msvcrt kernel32 ntdll)
+add_importlibs(advapi32 sechost kernelbase rpcrt4 msvcrt kernel32 ntdll)
 add_pch(advapi32 advapi32.h "${PCH_SKIP_SOURCE}")
 add_cd_file(TARGET advapi32 DESTINATION reactos/system32 FOR all)

@@ -1,39 +1,15 @@
 /*
- * PROJECT:     ReactOS Kernel
- * LICENSE:     MIT (https://spdx.org/licenses/MIT)
- * PURPOSE:     Processor freeze support for x64
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later),
+ *              with portions under MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     amd64 processor freeze and thaw for the kernel debugger, with bounded waits
  * COPYRIGHT:   Copyright 2023-2024 Timo Kreuzer <timo.kreuzer@reactos.org>
+ *              Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/*
-
- IpiFrozen state graph (based on Windows behavior):
-
-    +-----------------+     Freeze request      +-----------------+
-    | RUNNING         |------------------------>| TARGET_FREEZE   |
-    +-----------------+<---------               +-----------------+
-            |^                  | Resume                |
-     Freeze || Thaw        +-----------+ Thaw request   | Freeze IPI
-            v|             | THAW      |<-----------\   v
-    +-----------------+    +-----------+        +-----------------+
-    | OWNER + ACTIVE  |         ^               | FROZEN          |
-    +-----------------+         |               +-----------------+
-            ^                   |                       ^
-            | Kd proc switch    |                       | Kd proc switch
-            v                   |                       v
-    +-----------------+         |               +-----------------+
-    | OWNER           |---------+               | FROZEN + ACTIVE |
-    +-----------------+ Thaw request            +-----------------+
-
- */
-
-/* INCLUDES *******************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
-
-/* NOT INCLUDES ANYMORE ******************************************************/
 
 PKPRCB KiFreezeOwner;
 static PKPRCB KiFreezeActiveSetOwner;
@@ -52,8 +28,6 @@ typedef struct _KI_FREEZE_WAIT
 } KI_FREEZE_WAIT;
 
 static VOID KiFreezeWaitForThaw(_In_ PKPRCB CurrentPrcb);
-
-/* FUNCTIONS *****************************************************************/
 
 static VOID
 KiNoteFreezeEpoch(VOID)
@@ -165,12 +139,10 @@ KiProcessorFreezeHandler(
 {
     PKPRCB CurrentPrcb = KeGetCurrentPrcb();
 
-    /* Make sure this is a freeze request */
     if ((CurrentPrcb == NULL) ||
         (TrapFrame == NULL) ||
         (CurrentPrcb->IpiFrozen != IPI_FROZEN_STATE_TARGET_FREEZE))
     {
-        /* Not a freeze request, return FALSE to signal it is unhandled */
         return FALSE;
     }
 
@@ -196,23 +168,18 @@ KiProcessorFreezeHandler(
         return FALSE;
     }
 
-    /* Save the processor state */
     KiSaveProcessorState(TrapFrame, ExceptionFrame);
     KeMemoryBarrier();
 
     /* The owner may consume ProcessorState only after this publication. */
     InterlockedExchange((PLONG)&CurrentPrcb->IpiFrozen, IPI_FROZEN_STATE_FROZEN);
 
-    /* Wait for the freeze owner to release us */
     KiFreezeWaitForThaw(CurrentPrcb);
 
-    /* Restore the processor state */
     KiRestoreProcessorState(TrapFrame, ExceptionFrame);
 
-    /* We are running again now */
     CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_RUNNING;
 
-    /* Return TRUE to signal that we handled the freeze */
     return TRUE;
 }
 
@@ -227,28 +194,24 @@ KiFreezeWaitForThaw(
         if (KiFreezeFailureRequiresReturn(CurrentPrcb))
             return;
 
-        /* Check for Kd processor switch */
         if (CurrentPrcb->IpiFrozen & IPI_FROZEN_FLAG_ACTIVE)
         {
             KCONTINUE_STATUS ContinueStatus;
 
-            /* Enter the debugger */
             ContinueStatus = KdReportProcessorChange();
 
-            /* Set the state back to frozen */
             CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_FROZEN;
 
-            /* If the status is ContinueSuccess, we need to release the freeze owner */
             if (ContinueStatus == ContinueSuccess)
             {
-                /* Release the freeze owner */
                 KiFreezeOwner->IpiFrozen = IPI_FROZEN_STATE_THAW;
             }
         }
 
-        for (ULONG Source = 0; Source < KeNumberProcessors; Source++)
+        for (ULONG Source = 0; Source < KeProcessorCount; Source++)
         {
-            MiAmd64ProcessTlbRequest(Source);
+            if (Source != CurrentPrcb->Number)
+                MiAmd64ProcessTlbRequest(Source);
         }
 
         YieldProcessor();
@@ -261,8 +224,7 @@ KiFreezeWaitForThaw(
  * frame here: the published context is the caller's own register state. */
 VOID
 NTAPI
-KiFreezeIfRequested(
-    VOID)
+KiFreezeIfRequested(VOID)
 {
     PKPRCB CurrentPrcb = KeGetCurrentPrcb();
     BOOLEAN Enable;
@@ -301,7 +263,6 @@ KiFreezeIfRequested(
 
         KiFreezeWaitForThaw(CurrentPrcb);
 
-        /* We are running again now */
         CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_RUNNING;
     }
     KeRestoreInterrupts(Enable);
@@ -382,7 +343,7 @@ KiPublishActiveProcessor(
                                               NULL,
                                               NULL) == NULL)
         {
-            KeActiveProcessors |= Prcb->SetMember;
+            KiActivateProcessor(Prcb);
             KiReleaseFreezeActiveSet(Prcb, Acquired);
             break;
         }
@@ -394,50 +355,46 @@ KiPublishActiveProcessor(
 
 /* Mark, send to and wait for one snapshot of the published, active processors */
 static
-KAFFINITY
+VOID
 KiFreezeTargetSet(
-    _In_ PKPRCB CurrentPrcb)
+    _In_ PKPRCB CurrentPrcb,
+    _Out_writes_(KE_MAXIMUM_GROUPS) KAFFINITY *Targets)
 {
-    KAFFINITY Targets = 0;
     ULONG Index;
     PKPRCB TargetPrcb;
 
-    for (Index = 0; Index < KeNumberProcessors && Index < MAXIMUM_PROCESSORS; Index++)
+    KiClearProcessorSet(Targets);
+    for (Index = 0; Index < KeProcessorCount; Index++)
     {
         TargetPrcb = KiProcessorBlock[Index];
         if (TargetPrcb == NULL || TargetPrcb == CurrentPrcb)
             continue;
 
-        if ((KeActiveProcessors & TargetPrcb->SetMember) == 0)
+        if (!KiIsProcessorInSet(KeActiveProcessors.Bitmap, Index))
             continue;
 
-        Targets |= TargetPrcb->SetMember;
+        KiAddProcessorToSet(Targets, Index);
     }
-
-    return Targets;
 }
 
 VOID
 NTAPI
-KxFreezeExecution(
-    VOID)
+KxFreezeExecution(VOID)
 {
     PKPRCB CurrentPrcb = KeGetCurrentPrcb();
     BOOLEAN ReacquireActiveSet = FALSE;
     BOOLEAN Acquired;
-    KAFFINITY Targets;
+    KI_PROCESSOR_SET Targets;
     KI_FREEZE_WAIT Wait = {0};
 
     if (KiFreezeFailureRequiresReturn(CurrentPrcb))
         return;
 
-    /* Avoid blocking on recursive debug action */
     if (KiFreezeOwner == CurrentPrcb)
     {
         return;
     }
 
-    /* Try to acquire the freeze owner */
     while (InterlockedCompareExchangePointer((volatile PVOID *)&KiFreezeOwner, CurrentPrcb, NULL))
     {
         /* The owner snapshots under the active set: do not hold it while waiting for that owner */
@@ -471,33 +428,31 @@ KxFreezeExecution(
 
     KiNoteFreezeEpoch();
 
-    /* We are the owner now and active */
     CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_OWNER | IPI_FROZEN_FLAG_ACTIVE;
 
     /* No processor becomes active between the snapshot and the thaw */
     Acquired = KiAcquireFreezeActiveSet(CurrentPrcb);
     if (KiFreezeFailureRequiresReturn(CurrentPrcb))
         return;
-    Targets = KiFreezeTargetSet(CurrentPrcb);
+    KiFreezeTargetSet(CurrentPrcb, Targets);
     Wait.Valid = FALSE;
     KiReleaseFreezeActiveSet(CurrentPrcb, Acquired && !ReacquireActiveSet);
 
     /* Mark exactly the snapshot */
-    for (ULONG i = 0; i < KeNumberProcessors && i < MAXIMUM_PROCESSORS; i++)
+    for (ULONG i = 0; i < KeProcessorCount; i++)
     {
         PKPRCB TargetPrcb = KiProcessorBlock[i];
         if (KiFreezeFailureRequiresReturn(CurrentPrcb))
             return;
-        if (TargetPrcb == NULL || (Targets & TargetPrcb->SetMember) == 0)
+        if (TargetPrcb == NULL || !KiIsProcessorInSet(Targets, i))
             continue;
 
-        /* Only the active processor is allowed to change IpiFrozen */
+        /* Only the active processor may change another processor's IpiFrozen */
         ASSERT(TargetPrcb->IpiFrozen == IPI_FROZEN_STATE_RUNNING);
 
         RtlZeroMemory(&TargetPrcb->ProcessorState.ContextFrame, sizeof(TargetPrcb->ProcessorState.ContextFrame));
         KeMemoryBarrier();
 
-        /* Request target to freeze */
         TargetPrcb->IpiFrozen = IPI_FROZEN_STATE_TARGET_FREEZE;
     }
 
@@ -505,14 +460,17 @@ KxFreezeExecution(
         return;
 
     /* Send the freeze IPI to exactly the same set */
-    if (Targets != 0)
-        KiIpiSend(Targets, IPI_FREEZE);
+    for (ULONG i = 0; i < KeProcessorCount; i++)
+    {
+        if (KiIsProcessorInSet(Targets, i))
+            KiIpiSendProcessor(i, IPI_FREEZE);
+    }
 
     /* Wait for exactly the same set to be frozen */
-    for (ULONG i = 0; i < KeNumberProcessors && i < MAXIMUM_PROCESSORS; i++)
+    for (ULONG i = 0; i < KeProcessorCount; i++)
     {
         PKPRCB TargetPrcb = KiProcessorBlock[i];
-        if (TargetPrcb == NULL || (Targets & TargetPrcb->SetMember) == 0)
+        if (TargetPrcb == NULL || !KiIsProcessorInSet(Targets, i))
             continue;
 
         while (TargetPrcb->IpiFrozen != IPI_FROZEN_STATE_FROZEN)
@@ -523,11 +481,11 @@ KxFreezeExecution(
                 return;
 
             /* The processor that owns the stop never freezes: leave the machine to it now rather than after the watchdog */
-            for (ULONG j = i; j < KeNumberProcessors && j < MAXIMUM_PROCESSORS && !StopOwnerPending; j++)
+            for (ULONG j = i; j < KeProcessorCount && !StopOwnerPending; j++)
             {
                 PKPRCB PendingPrcb = KiProcessorBlock[j];
 
-                StopOwnerPending = PendingPrcb != NULL && (Targets & PendingPrcb->SetMember) != 0 &&
+                StopOwnerPending = PendingPrcb != NULL && KiIsProcessorInSet(Targets, j) &&
                                    KiIsBugCheckEntryOwner(PendingPrcb);
             }
 
@@ -550,13 +508,11 @@ KxFreezeExecution(
     if (KiFreezeFailureRequiresReturn(CurrentPrcb))
         return;
 
-    /* All targets are frozen, we can continue */
 }
 
 VOID
 NTAPI
-KxThawExecution(
-    VOID)
+KxThawExecution(VOID)
 {
     PKPRCB CurrentPrcb = KeGetCurrentPrcb();
     KI_FREEZE_WAIT Wait = {0};
@@ -566,7 +522,7 @@ KxThawExecution(
     ASSERT(CurrentPrcb->IpiFrozen & IPI_FROZEN_FLAG_ACTIVE);
 
     /* Thaw the marked set, not whatever KeNumberProcessors says now */
-    for (ULONG i = 0; i < KeNumberProcessors && i < MAXIMUM_PROCESSORS; i++)
+    for (ULONG i = 0; i < KeProcessorCount; i++)
     {
         PKPRCB TargetPrcb = KiProcessorBlock[i];
         if (KiFreezeFailureRequiresReturn(CurrentPrcb))
@@ -577,15 +533,12 @@ KxThawExecution(
         if (TargetPrcb->IpiFrozen == IPI_FROZEN_STATE_RUNNING)
             continue;
 
-        /* Make sure they are still frozen */
         ASSERT(TargetPrcb->IpiFrozen == IPI_FROZEN_STATE_FROZEN);
 
-        /* Request target to thaw */
         TargetPrcb->IpiFrozen = IPI_FROZEN_STATE_THAW;
     }
 
-    /* Wait for all targets to be running */
-    for (ULONG i = 0; i < KeNumberProcessors && i < MAXIMUM_PROCESSORS; i++)
+    for (ULONG i = 0; i < KeProcessorCount; i++)
     {
         PKPRCB TargetPrcb = KiProcessorBlock[i];
         if (TargetPrcb == NULL || TargetPrcb == CurrentPrcb)
@@ -607,10 +560,8 @@ KxThawExecution(
     if (KiFreezeFailureRequiresReturn(CurrentPrcb))
         return;
 
-    /* We are running again now */
     CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_RUNNING;
 
-    /* Release the freeze owner */
     InterlockedExchangePointer((volatile PVOID *)&KiFreezeOwner, NULL);
 }
 
@@ -625,24 +576,19 @@ KxSwitchKdProcessor(
     if (KiFreezeFailureRequiresReturn(CurrentPrcb))
         return ContinueSuccess;
 
-    /* Make sure that the processor index is valid */
-    ASSERT(ProcessorIndex < KeNumberProcessors);
+    ASSERT(ProcessorIndex < KeProcessorCount);
 
-    /* We are no longer active */
     ASSERT(CurrentPrcb->IpiFrozen & IPI_FROZEN_FLAG_ACTIVE);
     CurrentPrcb->IpiFrozen &= ~IPI_FROZEN_FLAG_ACTIVE;
 
-    /* Inform the target processor that it's his turn now */
     TargetPrcb = KiProcessorBlock[ProcessorIndex];
     TargetPrcb->IpiFrozen |= IPI_FROZEN_FLAG_ACTIVE;
 
-    /* If we are not the freeze owner, we return back to the freeze loop */
     if (KiFreezeOwner != CurrentPrcb)
     {
         return ContinueNextProcessor;
     }
 
-    /* Loop until it's our turn again */
     while (CurrentPrcb->IpiFrozen == IPI_FROZEN_STATE_OWNER)
     {
         if (KiFreezeFailureRequiresReturn(CurrentPrcb))
@@ -651,16 +597,13 @@ KxSwitchKdProcessor(
         KeMemoryBarrier();
     }
 
-    /* Check if we have been thawed */
     if (CurrentPrcb->IpiFrozen == IPI_FROZEN_STATE_THAW)
     {
-        /* Another CPU has completed, we can leave the debugger now */
-        KdpDprintf("[%u] KxSwitchKdProcessor: ContinueSuccess\n", KeGetCurrentProcessorNumber());
+        KdpDprintf("[%u] KxSwitchKdProcessor: ContinueSuccess\n", KeGetCurrentPrcb()->Number);
         CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_OWNER | IPI_FROZEN_FLAG_ACTIVE;
         return ContinueSuccess;
     }
 
-    /* We have been reselected, return to Kd to continue in the debugger */
     ASSERT(CurrentPrcb->IpiFrozen == (IPI_FROZEN_STATE_OWNER | IPI_FROZEN_FLAG_ACTIVE));
 
     return ContinueProcessorReselected;

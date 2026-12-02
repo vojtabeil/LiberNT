@@ -495,12 +495,77 @@ done:
 }
 
 
+/* ntdll and advapi32 exports that the user-mode headers do not declare */
+NTSYSAPI NTSTATUS NTAPI RtlCreateServiceSid(PUNICODE_STRING ServiceName, PSID ServiceSid, PULONG ServiceSidLength);
+BOOL WINAPI LogonUserExExW(PCWSTR lpszUsername, PCWSTR lpszDomain, PCWSTR lpszPassword,
+                           DWORD dwLogonType, DWORD dwLogonProvider, PTOKEN_GROUPS pTokenGroups,
+                           PHANDLE phToken, PSID *ppLogonSid, PVOID *ppProfileBuffer,
+                           LPDWORD pdwProfileLength, PQUOTA_LIMITS pQuotaLimits);
+
+/*
+ * Builds the token groups that carry the service SID (NT SERVICE\<name>, S-1-5-80-...)
+ * of a service whose ServiceSidType is not SERVICE_SID_TYPE_NONE, as the Windows SCM
+ * does. Returns NULL when the service has no service SID.
+ */
+static
+PTOKEN_GROUPS
+ScmCreateServiceSidGroups(
+    IN PSERVICE pService)
+{
+    UNICODE_STRING ServiceName;
+    PTOKEN_GROUPS pGroups;
+    DWORD dwSidType = SERVICE_SID_TYPE_NONE;
+    DWORD dwSize = sizeof(dwSidType);
+    ULONG SidLength = 0;
+    HKEY hServiceKey;
+    NTSTATUS Status;
+
+    if (ScmOpenServiceKey(pService->lpServiceName, KEY_READ, &hServiceKey) != ERROR_SUCCESS)
+        return NULL;
+    if (RegQueryValueExW(hServiceKey, L"ServiceSidType", NULL, NULL,
+                         (LPBYTE)&dwSidType, &dwSize) != ERROR_SUCCESS)
+        dwSidType = SERVICE_SID_TYPE_NONE;
+    RegCloseKey(hServiceKey);
+
+    if (dwSidType == SERVICE_SID_TYPE_NONE)
+        return NULL;
+
+    RtlInitUnicodeString(&ServiceName, pService->lpServiceName);
+    Status = RtlCreateServiceSid(&ServiceName, NULL, &SidLength);
+    if (Status != STATUS_BUFFER_TOO_SMALL || SidLength == 0)
+        return NULL;
+
+    pGroups = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(TOKEN_GROUPS) + SidLength);
+    if (pGroups == NULL)
+        return NULL;
+
+    pGroups->Groups[0].Sid = (PSID)(pGroups + 1);
+    Status = RtlCreateServiceSid(&ServiceName, pGroups->Groups[0].Sid, &SidLength);
+    if (!NT_SUCCESS(Status))
+    {
+        HeapFree(GetProcessHeap(), 0, pGroups);
+        return NULL;
+    }
+
+    /*
+     * FIXME: SERVICE_SID_TYPE_RESTRICTED should also make the token write-restricted
+     * (restricting SIDs: the service SID, Everyone, the logon SID and WRITE RESTRICTED).
+     * Both types get the service SID as an enabled group for now.
+     */
+    pGroups->GroupCount = 1;
+    pGroups->Groups[0].Attributes = SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT |
+                                    SE_GROUP_ENABLED | SE_GROUP_OWNER;
+    return pGroups;
+}
+
+
 static
 DWORD
 ScmLogonService(
     IN PSERVICE pService,
     IN PSERVICE_IMAGE pImage)
 {
+    PTOKEN_GROUPS pServiceSidGroups = NULL;
     PROFILEINFOW ProfileInfo;
     PWSTR pszUserName = NULL;
     PWSTR pszDomainName = NULL;
@@ -545,13 +610,21 @@ ScmLogonService(
 
     DPRINT("Domain: %S  User: %S  Password: %S\n", pszDomainName, pszUserName, pszPassword);
 
+    /* The service SID, if the service has one, becomes a group of the logon token */
+    pServiceSidGroups = ScmCreateServiceSidGroups(pService);
+
     /* Do the service logon */
-    if (!LogonUserW(pszUserName,
-                    pszDomainName,
-                    pszPassword,
-                    LOGON32_LOGON_SERVICE,
-                    LOGON32_PROVIDER_DEFAULT,
-                    &pImage->hToken))
+    if (!LogonUserExExW(pszUserName,
+                        pszDomainName,
+                        pszPassword,
+                        LOGON32_LOGON_SERVICE,
+                        LOGON32_PROVIDER_DEFAULT,
+                        pServiceSidGroups,
+                        &pImage->hToken,
+                        NULL,
+                        NULL,
+                        NULL,
+                        NULL))
     {
         dwError = GetLastError();
         DPRINT1("LogonUserW() failed (Error %lu)\n", dwError);
@@ -586,6 +659,9 @@ ScmLogonService(
     pImage->hProfile = ProfileInfo.hProfile;
 
 done:
+    if (pServiceSidGroups != NULL)
+        HeapFree(GetProcessHeap(), 0, pServiceSidGroups);
+
     if (pszPassword != NULL)
         HeapFree(GetProcessHeap(), 0, pszPassword);
 
@@ -1016,6 +1092,46 @@ ScmCreateServiceEnvironment(HANDLE hToken, LPVOID *lpEnvironment)
     bResult = CreateEnvironmentBlock(lpEnvironment, hSystemToken, TRUE);
     CloseHandle(hSystemToken);
     return bResult;
+}
+
+static VOID
+ScmApplyServiceEnvironment(PSERVICE Service, LPVOID *lpEnvironment)
+{
+    HKEY hServiceKey;
+    DWORD dwType, dwSize = 0;
+    LPWSTR lpValues, lpEntry;
+
+    if (*lpEnvironment == NULL ||
+        ScmOpenServiceKey(Service->lpServiceName, KEY_READ, &hServiceKey) != ERROR_SUCCESS)
+        return;
+
+    if (RegQueryValueExW(hServiceKey, L"Environment", NULL, &dwType, NULL, &dwSize) != ERROR_SUCCESS ||
+        dwType != REG_MULTI_SZ || dwSize < 2 * sizeof(WCHAR) ||
+        (lpValues = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwSize + 2 * sizeof(WCHAR))) == NULL)
+    {
+        RegCloseKey(hServiceKey);
+        return;
+    }
+
+    if (RegQueryValueExW(hServiceKey, L"Environment", NULL, &dwType, (LPBYTE)lpValues, &dwSize) == ERROR_SUCCESS)
+    {
+        for (lpEntry = lpValues; *lpEntry; lpEntry += wcslen(lpEntry) + 1)
+        {
+            LPWSTR lpEqual = wcschr(lpEntry + 1, L'=');
+            UNICODE_STRING Name, Value;
+
+            if (lpEqual == NULL)
+                continue;
+            Name.Buffer = lpEntry;
+            Name.Length = Name.MaximumLength = (USHORT)((lpEqual - lpEntry) * sizeof(WCHAR));
+            RtlInitUnicodeString(&Value, lpEqual + 1);
+            if (!NT_SUCCESS(RtlSetEnvironmentVariable((PWSTR *)lpEnvironment, &Name, &Value)))
+                DPRINT1("Service '%S': environment entry '%S' not applied\n", Service->lpServiceName, lpEntry);
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, lpValues);
+    RegCloseKey(hServiceKey);
 }
 
 /* A recovery program runs under the account of the service, like its processes. */
@@ -2106,7 +2222,10 @@ ScmWaitForServiceConnect(PSERVICE Service)
     DWORD dwProcessId = 0;
     DWORD dwError = ERROR_SUCCESS;
     BOOL bResult;
-    OVERLAPPED Overlapped = {0};
+    OVERLAPPED Overlapped;
+    DWORD dwStart = GetTickCount();
+    DWORD dwRemaining;
+    ULONG ClientProcessId;
 #if 0
     LPCWSTR lpLogStrings[3];
     WCHAR szBuffer1[20];
@@ -2114,6 +2233,15 @@ ScmWaitForServiceConnect(PSERVICE Service)
 #endif
 
     DPRINT("ScmWaitForServiceConnect()\n");
+
+Retry:
+    if (GetTickCount() - dwStart >= PipeTimeout)
+        return ERROR_SERVICE_REQUEST_TIMEOUT;
+    dwRemaining = PipeTimeout - (GetTickCount() - dwStart);
+    RtlZeroMemory(&Overlapped, sizeof(Overlapped));
+    dwRead = 0;
+    dwProcessId = 0;
+    ClientProcessId = 0;
 
     bResult = ConnectNamedPipe(Service->lpImage->hControlPipe,
                                &Overlapped);
@@ -2136,7 +2264,7 @@ ScmWaitForServiceConnect(PSERVICE Service)
             dwError = WaitForMultipleObjects(WaitCount,
                                              WaitHandles,
                                              FALSE,
-                                             PipeTimeout);
+                                             dwRemaining);
             DPRINT("WaitForMultipleObjects() returned %lu\n", dwError);
 
             if (dwError == WAIT_TIMEOUT || dwError == WAIT_OBJECT_0 + 1)
@@ -2220,7 +2348,7 @@ ScmWaitForServiceConnect(PSERVICE Service)
             dwError = WaitForMultipleObjects(WaitCount,
                                              WaitHandles,
                                              FALSE,
-                                             PipeTimeout);
+                                             dwRemaining);
             if (dwError == WAIT_TIMEOUT || dwError == WAIT_OBJECT_0 + 1)
             {
                 bResult = CancelIo(Service->lpImage->hControlPipe);
@@ -2276,7 +2404,8 @@ ScmWaitForServiceConnect(PSERVICE Service)
     {
         Service->lpImage->dwProcessId = dwProcessId;
     }
-    else if (dwProcessId != Service->lpImage->dwProcessId)
+    else if (!GetNamedPipeClientProcessId(Service->lpImage->hControlPipe, &ClientProcessId) ||
+             ClientProcessId != Service->lpImage->dwProcessId)
     {
 #if 0
         _ultow(Service->lpImage->dwProcessId, szBuffer1, 10);
@@ -2292,7 +2421,10 @@ ScmWaitForServiceConnect(PSERVICE Service)
                     lpLogStrings);
 #endif
 
-        DPRINT1("Log EVENT_SERVICE_DIFFERENT_PID_CONNECTED by %S\n", Service->lpDisplayName);
+        DPRINT1("Process %lu connected to the control pipe of %S instead of process %lu\n",
+                ClientProcessId, Service->lpDisplayName, Service->lpImage->dwProcessId);
+        DisconnectNamedPipe(Service->lpImage->hControlPipe);
+        goto Retry;
     }
 
     DPRINT("ScmWaitForServiceConnect() done\n");
@@ -2334,6 +2466,7 @@ ScmStartUserModeService(PSERVICE Service,
                     GetLastError(), Service->lpServiceName);
             lpEnvironment = NULL;
         }
+        ScmApplyServiceEnvironment(Service, &lpEnvironment);
 
         /* Impersonate the new user */
         Result = ImpersonateLoggedOnUser(Service->lpImage->hToken);
@@ -2374,6 +2507,7 @@ ScmStartUserModeService(PSERVICE Service,
                     GetLastError(), Service->lpServiceName);
             lpEnvironment = NULL;
         }
+        ScmApplyServiceEnvironment(Service, &lpEnvironment);
 
         /* Use the interactive desktop if the service is interactive */
         if ((NoInteractiveServices == 0) &&
@@ -2471,7 +2605,6 @@ ScmLoadService(PSERVICE Service,
                const PCWSTR* argv);
 
 
-static
 DWORD
 ScmWaitForDependency(
     _In_ PSERVICE Dependency)
@@ -2804,6 +2937,20 @@ ScmAutoStartServices(VOID)
     /* Close the SafeBoot key now, it's no longer needed */
     if (hSafeBootKey != NULL)
         RegCloseKey(hSafeBootKey);
+
+    /* cfgmgr32 reaches every device through the Plug and Play service, so it serves before any other service starts */
+    CurrentService = ScmGetServiceEntryByName(L"PlugPlay");
+    if (CurrentService != NULL &&
+        CurrentService->dwStartType == SERVICE_AUTO_START &&
+        CurrentService->ServiceVisited == FALSE)
+    {
+        CurrentService->ServiceVisited = TRUE;
+        dwError = ScmLoadService(CurrentService, 0, NULL);
+        if (dwError == ERROR_SUCCESS)
+            dwError = ScmWaitForDependency(CurrentService);
+        if (dwError != ERROR_SUCCESS)
+            DPRINT1("The Plug and Play service did not start (Error %lu)\n", dwError);
+    }
 
     /* Start all services which are members of an existing group */
     GroupEntry = GroupListHead.Flink;

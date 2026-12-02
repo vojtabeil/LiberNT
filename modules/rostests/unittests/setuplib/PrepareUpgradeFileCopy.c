@@ -6,6 +6,7 @@
  */
 
 #include <apitest.h>
+#include <wchar.h>
 
 #define WIN32_NO_STATUS
 #include <windef.h>
@@ -54,7 +55,11 @@ static const PCSTR TestSif =
     "\r\n"
     "[SystemTrees.Preserve]\r\n"
     "\"Windows\\keep.ini\" = 1\r\n"
-    "\"Windows\\fresh.ini\" = 1\r\n";
+    "\"Windows\\fresh.ini\" = 1\r\n"
+    "\r\n"
+    "[Files.Upgrade.Remove]\r\n"
+    "removed.dll\r\n"
+    "RemovedState,dir\r\n";
 
 static const PCSTR NewInventory =
     "; LiberNT new\n"
@@ -361,6 +366,10 @@ BuildTestTrees(
     ok(WriteTestFile(L"dst\\Windows\\keep.ini", "user"), "keep.ini not written\n");
     ok(WriteTestFile(L"dst\\Windows\\obsolete.dll", "old"), "obsolete.dll not written\n");
     ok(WriteTestFile(L"dst\\Windows\\user.txt", "user"), "user.txt not written\n");
+    /* Neither inventory names these: only [Files.Upgrade.Remove] can reach them */
+    ok(WriteTestFile(L"dst\\Windows\\removed.dll", "old"), "removed.dll not written\n");
+    ok(WriteTestFile(L"dst\\Windows\\RemovedState\\spool\\report.json", "old"),
+       "report.json not written\n");
     ok(WriteTestFile(L"dst\\Windows\\system32\\config\\system", "hive"), "hive not written\n");
     ok(CreateTestDirectory(L"dst\\Windows\\olddir"), "olddir not created\n");
     ok(WriteTestFile(L"dst\\Windows\\olddir2\\gone.txt", "old"), "gone.txt not written\n");
@@ -439,6 +448,10 @@ START_TEST(PrepareUpgradeFileCopy)
     ok(Attributes != INVALID_FILE_ATTRIBUTES && (Attributes & FILE_ATTRIBUTE_DIRECTORY), "obsolete directory with data removed\n");
     Attributes = GetTestAttributes(L"dst\\Windows\\emptydir");
     ok(Attributes != INVALID_FILE_ATTRIBUTES && (Attributes & FILE_ATTRIBUTE_DIRECTORY), "listed directory not created\n");
+    ok(GetTestAttributes(L"dst\\Windows\\removed.dll") == INVALID_FILE_ATTRIBUTES,
+       "a file of a removed component was kept\n");
+    ok(GetTestAttributes(L"dst\\Windows\\RemovedState") == INVALID_FILE_ATTRIBUTES,
+       "the directory of a removed component was kept\n");
 
     BuildTestTrees(NULL);
     if (RunUpgradePlan())
@@ -447,6 +460,8 @@ START_TEST(PrepareUpgradeFileCopy)
         ok(TestFileStartsWith(L"dst\\Windows\\obsolete.dll", "old"), "unlisted file dropped without an old inventory\n");
         ok(TestFileStartsWith(L"dst\\Windows\\servicing\\LiberNT.files", "; LiberNT new"),
            "inventory not written without an old inventory\n");
+        ok(GetTestAttributes(L"dst\\Windows\\removed.dll") == INVALID_FILE_ATTRIBUTES,
+           "a file of a removed component was kept without an old inventory\n");
     }
 
     BuildTestTrees(OtherImageInventory);
@@ -457,7 +472,86 @@ START_TEST(PrepareUpgradeFileCopy)
         ok(GetTestAttributes(L"dst\\Windows\\olddir") != INVALID_FILE_ATTRIBUTES, "directory of another image dropped\n");
         ok(TestFileStartsWith(L"dst\\Windows\\servicing\\LiberNT.files", "; LiberNT new"),
            "inventory not written from another image\n");
+        ok(GetTestAttributes(L"dst\\Windows\\RemovedState") == INVALID_FILE_ATTRIBUTES,
+           "the directory of a removed component was kept from another image\n");
     }
 
     DeleteTree(TestRoot);
+}
+
+START_TEST(KeyboardLayoutCatalog)
+{
+    static const struct
+    {
+        PCWSTR Id;
+        PCWSTR Name;
+    } Expected[] =
+    {
+        { L"0000100C", L"French (Switzerland)" },
+        { L"0000040C", L"French (France)" },
+        { L"00000807", L"German (Swiss)" }
+    };
+    WCHAR Path[MAX_PATH], DefaultLayout[KL_NAMELENGTH];
+    DWORD Length;
+    HRESULT Result;
+    PWSTR Name;
+    UINT ErrorLine = 0;
+    HINF Inf;
+    PGENERIC_LIST List;
+    PGENERIC_LIST_ENTRY Entry;
+    PGENENTRY Data;
+    ULONG Index, Counts[ARRAYSIZE(Expected)] = {0};
+
+    Length = GetEnvironmentVariableW(L"SETUP_TEST_CATALOG", Path, ARRAYSIZE(Path));
+    if (!Length)
+    {
+        Length = GetModuleFileNameW(NULL, Path, ARRAYSIZE(Path));
+        ok(Length && Length < ARRAYSIZE(Path), "Cannot get test executable path\n");
+        if (!Length || Length >= ARRAYSIZE(Path))
+            return;
+        Name = wcsrchr(Path, L'\\');
+        ok(Name != NULL, "Invalid test executable path\n");
+        if (!Name)
+            return;
+        Result = StringCchCopyW(Name + 1, ARRAYSIZE(Path) - (Name + 1 - Path),
+                                L"testdata\\setup-catalog.sif");
+        ok(SUCCEEDED(Result), "Test catalog path is too long\n");
+        if (FAILED(Result))
+            return;
+    }
+    else if (Length >= ARRAYSIZE(Path))
+    {
+        ok(FALSE, "SETUP_TEST_CATALOG is too long\n");
+        return;
+    }
+
+    ProcessHeap = GetProcessHeap();
+    SpInfExports = TestInfExports;
+    Inf = SetupOpenInfFileW(Path, NULL, INF_STYLE_WIN4, &ErrorLine);
+    ok(Inf != INVALID_HANDLE_VALUE, "Cannot open %S, error %lu, line %u\n", Path, GetLastError(), ErrorLine);
+    if (Inf == INVALID_HANDLE_VALUE)
+        return;
+
+    List = CreateKeyboardLayoutList(Inf, L"00000409", DefaultLayout);
+    ok(List != NULL, "CreateKeyboardLayoutList failed\n");
+    if (List)
+    {
+        for (Entry = GetFirstListEntry(List); Entry; Entry = GetNextListEntry(Entry))
+        {
+            Data = GetListEntryData(Entry);
+            for (Index = 0; Index < ARRAYSIZE(Expected); ++Index)
+            {
+                if (!_wcsicmp(Data->Id, Expected[Index].Id))
+                {
+                    ++Counts[Index];
+                    ok(!wcscmp(Data->Value, Expected[Index].Name),
+                       "Layout %S has name %S\n", Data->Id, Data->Value);
+                }
+            }
+        }
+        for (Index = 0; Index < ARRAYSIZE(Expected); ++Index)
+            ok(Counts[Index] == 1, "Layout %S occurs %lu times\n", Expected[Index].Id, Counts[Index]);
+        DestroyGenericList(List, TRUE);
+    }
+    SetupCloseInfFile(Inf);
 }

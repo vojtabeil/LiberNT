@@ -637,7 +637,7 @@ ExpQueryLogicalProcessorInformation(
 
     if (PackageCount == 0)
     {
-        Packages[0] = KeActiveProcessors;
+        Packages[0] = KeActiveProcessors.Bitmap[0];
         PackageCount = 1;
     }
 
@@ -749,6 +749,60 @@ ExpQueryBootEnvironmentInformation(
     Info->FirmwareType = ExGetFirmwareType();
     Info->BootFlags = 0;
 
+    return STATUS_SUCCESS;
+}
+
+C_ASSERT(sizeof(SYSTEM_BOOT_GRAPHICS_INFORMATION) == 0x20);
+
+static
+SYSTEM_PIXEL_FORMAT
+ExpBootGraphicsPixelFormat(
+    _In_ PLOADER_PARAMETER_FRAMEBUFFER FrameBuffer)
+{
+    if ((FrameBuffer->PixelFormat == 32) &&
+        (FrameBuffer->RedMask == 0x00FF0000) &&
+        (FrameBuffer->GreenMask == 0x0000FF00) &&
+        (FrameBuffer->BlueMask == 0x000000FF))
+    {
+        return SystemPixelFormatB8G8R8X8;
+    }
+
+    /* TODO: INFO_NEEDED: the formats Windows reports for the other framebuffer layouts */
+    return SystemPixelFormatUnknown;
+}
+
+NTSTATUS
+NTAPI
+ExpQueryBootGraphicsInformation(
+    _Out_ PSYSTEM_BOOT_GRAPHICS_INFORMATION Info,
+    _In_ ULONG Length,
+    _In_ KPROCESSOR_MODE PreviousMode)
+{
+    LOADER_PARAMETER_FRAMEBUFFER FrameBuffer;
+
+    if (Length != sizeof(SYSTEM_BOOT_GRAPHICS_INFORMATION))
+    {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    /* TODO: INFO_NEEDED: what Windows reports when the firmware left no framebuffer */
+    if (!InbvGetGopFrameBufferInfo(&FrameBuffer))
+    {
+        return STATUS_UNSUCCESSFUL;
+    }
+    ASSERT(FrameBuffer.FrameBufferBase.QuadPart != 0);
+
+    RtlZeroMemory(Info, sizeof(*Info));
+    if (PreviousMode == KernelMode)
+    {
+        Info->FrameBuffer = FrameBuffer.FrameBufferBase;
+    }
+    Info->Width = FrameBuffer.HorizontalResolution;
+    Info->Height = FrameBuffer.VerticalResolution;
+    Info->PixelStride = FrameBuffer.PixelsPerScanLine;
+    Info->Format = ExpBootGraphicsPixelFormat(&FrameBuffer);
+    /* FIXME: a rotated firmware framebuffer is reported unrotated */
+    Info->DisplayRotation = 0;
     return STATUS_SUCCESS;
 }
 
@@ -903,10 +957,7 @@ ExpQueryCpuSetInformation(
         ObDereferenceObject(Process);
     }
 
-    for (Index = 0; Index < (ULONG)KeNumberProcessors; Index++)
-    {
-        if (KeActiveProcessors & AFFINITY_MASK(Index)) Count++;
-    }
+    Count = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
 
     Needed = Count * (ULONG)sizeof(SYSTEM_CPU_SET_INFORMATION);
 
@@ -945,23 +996,32 @@ ExpQueryCpuSetInformation(
 
     _SEH2_TRY
     {
-        for (Index = 0; (Index < (ULONG)KeNumberProcessors) && (Written < Count); Index++)
+        for (Index = 0; (Index < KeProcessorCount) && (Written < Count); Index++)
         {
             PSYSTEM_CPU_SET_INFORMATION Record = &Records[Written];
             PKPRCB Prcb = KiProcessorBlock[Index];
 
-            if (!(KeActiveProcessors & AFFINITY_MASK(Index))) continue;
+            if (!KiIsProcessorInSet(KeActiveProcessors.Bitmap, Index)) continue;
 
             RtlZeroMemory(Record, sizeof(*Record));
             Record->Size = sizeof(*Record);
             Record->Type = CpuSetInformation;
             Record->CpuSet.Id = 0x100 + Index;
-            Record->CpuSet.Group = 0;
-            Record->CpuSet.LogicalProcessorIndex = (UCHAR)Index;
-            Record->CpuSet.CoreIndex = ExpCoreIndex(Index, Cores, CoresLength);
-            Record->CpuSet.LastLevelCacheIndex =
-                ExpLastLevelCacheIndex(Index, Caches, (Caches != NULL) ? CacheCount : 0);
-            Record->CpuSet.NumaNodeIndex = ExpProcessorNode(Index);
+            Record->CpuSet.Group = (USHORT)(Index / KiMaximumGroupSize);
+            Record->CpuSet.LogicalProcessorIndex = (UCHAR)(Index % KiMaximumGroupSize);
+            if (Index < MAXIMUM_PROCESSORS)
+            {
+                Record->CpuSet.CoreIndex = ExpCoreIndex(Index, Cores, CoresLength);
+                Record->CpuSet.LastLevelCacheIndex =
+                    ExpLastLevelCacheIndex(Index, Caches, (Caches != NULL) ? CacheCount : 0);
+                Record->CpuSet.NumaNodeIndex = ExpProcessorNode(Index);
+            }
+            else
+            {
+                /* TODO: the topology records describe only the first word of processors; past it each processor is its own core and cache */
+                Record->CpuSet.CoreIndex = Record->CpuSet.LogicalProcessorIndex;
+                Record->CpuSet.LastLevelCacheIndex = Record->CpuSet.LogicalProcessorIndex;
+            }
             Record->CpuSet.EfficiencyClass = Prcb->PowerState.ArchitecturalEfficiencyClass;
             Record->CpuSet.AllFlags = Prcb->PowerState.Parked ? SYSTEM_CPU_SET_INFORMATION_PARKED : 0;
             Written++;

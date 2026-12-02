@@ -181,10 +181,10 @@ ScmDecryptPassword(
     _Out_ PWSTR *pDecryptedPassword);
 
 
-/* controlset.c */
+/* bootconfig.c */
 
-DWORD
-ScmCreateLastKnownGoodControlSet(VOID);
+VOID
+ScmReadBootConfigPolicy(VOID);
 
 DWORD
 ScmAcceptBoot(VOID);
@@ -205,6 +205,7 @@ DWORD ScmStartService(PSERVICE Service,
                       DWORD argc,
                       const PCWSTR* argv);
 
+DWORD ScmWaitForDependency(PSERVICE Dependency);
 DWORD ScmReferenceService(PSERVICE lpService);
 DWORD ScmDereferenceService(PSERVICE lpService);
 

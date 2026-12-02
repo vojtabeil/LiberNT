@@ -262,12 +262,17 @@ static NTSTATUS open_subkey( HKEY *subkey, HKEY root, UNICODE_STRING *name, DWOR
         options &= ~REG_OPTION_OPEN_LINK;
 
 #ifdef __REACTOS__
-    if (create)
     {
         DWORD next = i;
 
         while (next < len && buffer[next] == '\\') next++;
-        if (next < len) access_64 = KEY_CREATE_SUB_KEY | (access_64 & KEY_WOW64_RES);
+        /* A key on the way to the requested one is opened only to reach the next
+           component. Windows checks only the last key, so a caller may open or create
+           a key it has access to under parents it may only read. Ask for what the caller
+           has (MAXIMUM_ALLOWED); creating a missing component still needs
+           KEY_CREATE_SUB_KEY on its parent, which NtCreateKey checks. */
+        if (next < len)
+            access_64 = MAXIMUM_ALLOWED | (access_64 & KEY_WOW64_RES);
     }
 #endif
     status = open_key( subkey, root, &str, options, access_64, FALSE );
@@ -1595,10 +1600,62 @@ LONG WINAPI RegSetKeyValueA( HKEY hkey, LPCSTR subkey, LPCSTR name, DWORD type, 
 
 /* FIXME: we should read data from system32/perf009c.dat (or perf###c depending
  * on locale) instead */
+static BOOL query_perf_table( const WCHAR *file, DWORD *type, void *data, DWORD *ret_size, BOOL unicode, DWORD *err )
+{
+    WCHAR path[MAX_PATH];
+    DWORD size = *ret_size, len, table_size, read;
+    WCHAR *table;
+    HANDLE handle;
+    UINT dir;
+
+    dir = GetSystemDirectoryW( path, MAX_PATH );
+    if (!dir || dir + lstrlenW( file ) + 2 > MAX_PATH)
+        return FALSE;
+    lstrcatW( path, L"\\" );
+    lstrcatW( path, file );
+    handle = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    if (handle == INVALID_HANDLE_VALUE)
+        return FALSE;
+    len = GetFileSize( handle, NULL );
+    if (len == INVALID_FILE_SIZE || len < 4 || (len & 1) || !(table = HeapAlloc( GetProcessHeap(), 0, len )))
+    {
+        CloseHandle( handle );
+        return FALSE;
+    }
+    if (!ReadFile( handle, table, len, &read, NULL ) || read != len)
+    {
+        HeapFree( GetProcessHeap(), 0, table );
+        CloseHandle( handle );
+        return FALSE;
+    }
+    CloseHandle( handle );
+
+    table_size = len;
+    if (type) *type = REG_MULTI_SZ;
+    *ret_size = unicode ? table_size : table_size / sizeof(WCHAR);
+    if (!data)
+        *err = ERROR_SUCCESS;
+    else if (size < *ret_size)
+        *err = ERROR_MORE_DATA;
+    else
+    {
+        if (unicode)
+            memcpy( data, table, table_size );
+        else
+            RtlUnicodeToMultiByteN( data, size, NULL, table, table_size );
+        *err = ERROR_SUCCESS;
+    }
+    HeapFree( GetProcessHeap(), 0, table );
+    return TRUE;
+}
+
 static DWORD query_perf_names( DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
 {
     static const WCHAR names[] = L"1\0" "1847\0" "1846\0End Marker\0";
-    DWORD size = *ret_size;
+    DWORD size = *ret_size, err;
+
+    if (query_perf_table( L"perfc009.dat", type, data, ret_size, unicode, &err ))
+        return err;
 
     if (type) *type = REG_MULTI_SZ;
     *ret_size = sizeof(names);
@@ -1619,7 +1676,10 @@ static DWORD query_perf_names( DWORD *type, void *data, DWORD *ret_size, BOOL un
 static DWORD query_perf_help( DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
 {
     static const WCHAR names[] = L"1847\0End Marker\0";
-    DWORD size = *ret_size;
+    DWORD size = *ret_size, err;
+
+    if (query_perf_table( L"perfh009.dat", type, data, ret_size, unicode, &err ))
+        return err;
 
     if (type) *type = REG_MULTI_SZ;
     *ret_size = sizeof(names);
@@ -1831,7 +1891,7 @@ static DWORD query_perf_data( const WCHAR *query, DWORD *type, void *data, DWORD
     pdb->TotalByteLength = pdb->HeaderLength;
 
     data_size -= pdb->HeaderLength;
-    data = (char *)data + pdb->HeaderLength;
+    data = (char *)pdb + pdb->HeaderLength;
 
     err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_READ, &root);
     if (err != ERROR_SUCCESS)
@@ -3431,7 +3491,9 @@ LSTATUS WINAPI RegLoadMUIStringW(HKEY hKey, LPCWSTR pwszValue, LPWSTR pwszBuffer
     /* Parameter sanity checks. */
     if (!hKey || (!pwszBuffer && cbBuffer) || (cbBuffer % sizeof(WCHAR))
         || ((dwFlags & REG_MUI_STRING_TRUNCATE) && pcbData)
+#ifdef __REACTOS__
         || (!(dwFlags & REG_MUI_STRING_TRUNCATE) && !pcbData)
+#endif
         || (dwFlags & ~REG_MUI_STRING_TRUNCATE))
         return ERROR_INVALID_PARAMETER;
 

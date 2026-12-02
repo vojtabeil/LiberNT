@@ -1,5 +1,6 @@
 /* Set in read.c; gates cache-manager and section participation. */
 extern const BOOLEAN NtfsCachedReadsEnabled;
+extern ULONG NtfsMaxCachedRecords;
 
 struct _FCB;
 
@@ -144,6 +145,12 @@ NtfsFastIoDetachDevice(
     _In_ PDEVICE_OBJECT SourceDevice,
     _In_ PDEVICE_OBJECT TargetDevice);
 
+BOOLEAN
+NtfsQueryOpen(
+    _In_ PDEVICE_OBJECT VolumeDeviceObject,
+    _Inout_ PIRP Irp,
+    _Out_ PFILE_NETWORK_OPEN_INFORMATION NetworkInformation);
+
 BOOLEAN NTAPI
 NtfsFastIoQueryOpen(
     _In_ PIRP Irp,
@@ -281,7 +288,7 @@ NtfsPurgeStreamCache(_In_ struct _FCB* FileCB,
 
 NTSTATUS
 NtfsPersistPendingSize(_In_ struct _VolumeContextBlock* VolCB,
-                       _In_ struct _FCB* FileCB);
+                       _In_ struct _FCB* FileCB, _In_ BOOLEAN LastHandle);
 
 NTSTATUS
 NtfsCommitFileRange(_In_ struct _VolumeContextBlock* VolCB,

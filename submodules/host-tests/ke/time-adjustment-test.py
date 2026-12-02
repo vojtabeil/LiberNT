@@ -13,10 +13,7 @@ parser.add_argument('--cc', required=True)
 args = parser.parse_args()
 src = kt.Sources(args.root)
 
-set_time = src.definition('clockint.c', 'KeSetSystemTime')
-needle = '        Entry = RemoveHeadList(&AbsoluteList);\n'
-assert set_time.count(needle) == 1
-set_time = set_time.replace(needle, '        TestPause();\n' + needle)
+set_time = src.system_time_setter('TestPause();')
 
 fixture = kt.PRELUDE + r'''
 static volatile int Paused, Attempted, Done, DoneDuringPause;
@@ -32,7 +29,7 @@ static void KiRearmPeriodicTimer(PKTIMER Timer) { (void)Timer; CHECK(!"periodic"
 static void KeQuerySystemTimePrecise(PLARGE_INTEGER Time) { *Time = ReadTime(&KiSystemTimeValue); }
 static BOOLEAN KeInsertQueueDpc(PKDPC Dpc, PVOID A, PVOID B) { (void)Dpc; (void)A; (void)B; return TRUE; }
 '''
-for file, name in [('ke_x.h', 'KiRemoveEntryTimer'), ('ktimer.c', 'KiInsertTimerTable'), ('ktimer.c', 'KiSignalTimer'),
+for file, name in [('ke_x.h', 'KiUnlinkTimerFromTable'), ('ke_x.h', 'KiRemoveEntryTimer'), ('ktimer.c', 'KiInsertTimerTable'), ('ktimer.c', 'KiSignalTimer'),
                    ('ktimer.c', 'KiCompleteTimer'), ('ke_x.h', 'KxInsertTimer'), ('ke_x.h', 'KxRemoveTreeTimer'),
                    ('ktimer.c', 'KeCancelTimer')]:
     fixture += src.definition(file, name)

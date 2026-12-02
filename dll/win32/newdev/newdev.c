@@ -24,6 +24,8 @@
 #include "driver_cache.h"
 
 #include <cfgmgr32.h>
+#include <initguid.h>
+#include <devguid.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <winnls.h>
@@ -69,6 +71,11 @@ IsSelectedDriverBetter(
 static BOOL
 InstallNeedsReboot(
     IN PDEVINSTDATA DevInstData);
+
+static BOOL
+GetCurrentDriverInfoDetail(
+    IN PDEVINSTDATA DevInstData,
+    OUT PSP_DRVINFO_DETAIL_DATA_W *DriverInfoDetail);
 
 static BOOL
 ReadPipeData(
@@ -205,6 +212,8 @@ UpdateDriverForPlugAndPlayDevicesW(
     BOOL FoundHardwareId, FoundAtLeastOneDevice = FALSE;
     BOOL FoundCurrentDriver = FALSE;
     BOOL ret = FALSE, Wow64 = FALSE;
+    BOOL Stopped, StopVetoed, Installed;
+    ULONG Status, Problem;
 
     DevInstData.hDevInfo = INVALID_HANDLE_VALUE;
 
@@ -368,14 +377,31 @@ UpdateDriverForPlugAndPlayDevicesW(
             }
         }
 
+        Stopped = StopVetoed = FALSE;
+        if (CM_Get_DevNode_Status(&Status, &Problem, DevInstData.devInfoData.DevInst, 0) == CR_SUCCESS &&
+            (Status & DN_STARTED))
+        {
+            Stopped = CM_Query_And_Remove_SubTreeW(DevInstData.devInfoData.DevInst, NULL, NULL, 0,
+                                                   CM_REMOVE_UI_NOT_OK) == CR_SUCCESS;
+            StopVetoed = !Stopped;
+        }
+
+        Installed = InstallCurrentDriver(&DevInstData);
+        if (!Installed && Stopped)
+        {
+            LastError = GetLastError();
+            CM_Setup_DevNode(DevInstData.devInfoData.DevInst, CM_SETUP_DEVNODE_READY);
+            SetLastError(LastError);
+        }
+
         /* FIXME: HACK! We shouldn't check of ERROR_PRIVILEGE_NOT_HELD */
         //if (!InstallCurrentDriver(&DevInstData))
-        if (!InstallCurrentDriver(&DevInstData) && GetLastError() != ERROR_PRIVILEGE_NOT_HELD)
+        if (!Installed && GetLastError() != ERROR_PRIVILEGE_NOT_HELD)
         {
             continue;
         }
 
-        if (bRebootRequired && InstallNeedsReboot(&DevInstData))
+        if (bRebootRequired && (StopVetoed || InstallNeedsReboot(&DevInstData)))
             *bRebootRequired = TRUE;
 
         FoundAtLeastOneDevice = TRUE;
@@ -472,6 +498,51 @@ GetDeviceIdRank(
     return MAXDWORD;
 }
 
+static DWORD
+GetInstalledFeatureScore(
+    IN HKEY hKey)
+{
+    WCHAR InfPath[MAX_PATH], Section[2 * LINE_LEN], Extension[LINE_LEN], Text[16];
+    DWORD Size, Type, Score = 0xFF;
+    INFCONTEXT Context;
+    PWSTR End;
+    HINF hInf;
+
+    Size = sizeof(InfPath) - sizeof(WCHAR);
+    if (RegQueryValueExW(hKey, REGSTR_VAL_INFPATH, NULL, &Type, (LPBYTE)InfPath, &Size) != ERROR_SUCCESS || Type != REG_SZ)
+        return Score;
+    InfPath[Size / sizeof(WCHAR)] = UNICODE_NULL;
+
+    Size = sizeof(WCHAR) * (LINE_LEN - 1);
+    if (RegQueryValueExW(hKey, REGSTR_VAL_INFSECTION, NULL, &Type, (LPBYTE)Section, &Size) != ERROR_SUCCESS || Type != REG_SZ)
+        return Score;
+    Section[Size / sizeof(WCHAR)] = UNICODE_NULL;
+
+    Size = sizeof(Extension) - sizeof(WCHAR);
+    if (RegQueryValueExW(hKey, REGSTR_VAL_INFSECTIONEXT, NULL, &Type, (LPBYTE)Extension, &Size) == ERROR_SUCCESS && Type == REG_SZ)
+    {
+        Extension[Size / sizeof(WCHAR)] = UNICODE_NULL;
+        wcscat(Section, Extension);
+    }
+
+    hInf = SetupOpenInfFileW(InfPath, NULL, INF_STYLE_WIN4, NULL);
+    if (hInf == INVALID_HANDLE_VALUE)
+        return Score;
+
+    /* The directive is a single hexadecimal byte, written without a 0x prefix */
+    if (SetupFindFirstLineW(hInf, Section, L"FeatureScore", &Context) &&
+        SetupGetStringFieldW(&Context, 1, Text, ARRAYSIZE(Text), NULL) &&
+        Text[0] != UNICODE_NULL)
+    {
+        Size = wcstoul(Text, &End, 16);
+        if (*End == UNICODE_NULL && Size <= 0xFF)
+            Score = Size;
+    }
+
+    SetupCloseInfFile(hInf);
+    return Score;
+}
+
 static BOOL
 IsSelectedDriverBetter(
     IN PDEVINSTDATA DevInstData)
@@ -521,6 +592,9 @@ IsSelectedDriverBetter(
     InstalledRank = GetDeviceIdRank(HardwareIds, MatchingId, 0);
     if (InstalledRank == MAXDWORD)
         InstalledRank = GetDeviceIdRank(CompatibleIds, MatchingId, 0x2000);
+    /* FIXME: the installed rank ignores whether the INF named the ID as a compatible one */
+    if (InstalledRank != MAXDWORD)
+        InstalledRank |= GetInstalledFeatureScore(hKey) << 16;
 
     Size = sizeof(InstalledDate);
     if (RegQueryValueExW(hKey, L"DriverDateData", NULL, &Type, (LPBYTE)&InstalledDate, &Size) != ERROR_SUCCESS ||
@@ -572,6 +646,155 @@ InstallNeedsReboot(
     return (InstallParams.Flags & (DI_NEEDRESTART | DI_NEEDREBOOT)) != 0;
 }
 
+static BOOL
+IdListContains(
+    IN LPCWSTR List OPTIONAL,
+    IN LPCWSTR Id)
+{
+    for (; List && *List; List += wcslen(List) + 1)
+    {
+        if (!_wcsicmp(List, Id))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static LPWSTR
+GetDeviceIds(
+    IN HDEVINFO DeviceInfoSet,
+    IN PSP_DEVINFO_DATA DeviceInfoData,
+    IN DWORD Property)
+{
+    DWORD Size = 0;
+    LPWSTR Ids;
+
+    if (SetupDiGetDeviceRegistryPropertyW(DeviceInfoSet, DeviceInfoData, Property, NULL, NULL, 0, &Size) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+    {
+        return NULL;
+    }
+
+    Ids = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Size + 2 * sizeof(WCHAR));
+    if (Ids && !SetupDiGetDeviceRegistryPropertyW(DeviceInfoSet, DeviceInfoData, Property, NULL, (PBYTE)Ids, Size, NULL))
+    {
+        HeapFree(GetProcessHeap(), 0, Ids);
+        Ids = NULL;
+    }
+    return Ids;
+}
+
+static BOOL
+ExtensionMatchesDevice(
+    IN HINF hInf,
+    IN HDEVINFO DeviceInfoSet,
+    IN PSP_DEVINFO_DATA DeviceInfoData)
+{
+    WCHAR Models[LINE_LEN], Id[MAX_DEVICE_ID_LEN];
+    INFCONTEXT Manufacturer, Device;
+    LPWSTR HardwareIds, CompatibleIds;
+    DWORD Field, Count;
+    BOOL Found, Match = FALSE;
+
+    HardwareIds = GetDeviceIds(DeviceInfoSet, DeviceInfoData, SPDRP_HARDWAREID);
+    CompatibleIds = GetDeviceIds(DeviceInfoSet, DeviceInfoData, SPDRP_COMPATIBLEIDS);
+
+    for (Found = SetupFindFirstLineW(hInf, L"Manufacturer", NULL, &Manufacturer);
+         Found && !Match && (HardwareIds || CompatibleIds);
+         Found = SetupFindNextLine(&Manufacturer, &Manufacturer))
+    {
+        if (!SetupDiGetActualModelsSectionW(&Manufacturer, NULL, Models, _countof(Models), NULL, NULL) ||
+            !SetupFindFirstLineW(hInf, Models, NULL, &Device))
+        {
+            continue;
+        }
+
+        do
+        {
+            Count = SetupGetFieldCount(&Device);
+            for (Field = 2; Field <= Count && !Match; Field++)
+            {
+                Match = SetupGetStringFieldW(&Device, Field, Id, _countof(Id), NULL) &&
+                        (IdListContains(HardwareIds, Id) || IdListContains(CompatibleIds, Id));
+            }
+        } while (!Match && SetupFindNextLine(&Device, &Device));
+    }
+
+    HeapFree(GetProcessHeap(), 0, HardwareIds);
+    HeapFree(GetProcessHeap(), 0, CompatibleIds);
+    return Match;
+}
+
+/* The base driver installed again brings the device the extensions that now match it */
+static BOOL
+ReapplyInstalledDriver(
+    IN PDEVINSTDATA DevInstData)
+{
+    SP_DEVINSTALL_PARAMS_W Params;
+
+    Params.cbSize = sizeof(Params);
+    if (!SetupDiGetDeviceInstallParamsW(DevInstData->hDevInfo, &DevInstData->devInfoData, &Params))
+        return FALSE;
+    Params.Flags &= ~DI_ENUMSINGLEINF;
+    Params.FlagsEx |= DI_FLAGSEX_INSTALLEDDRIVER;
+    Params.DriverPath[0] = UNICODE_NULL;
+    if (!SetupDiSetDeviceInstallParamsW(DevInstData->hDevInfo, &DevInstData->devInfoData, &Params))
+        return FALSE;
+
+    SetupDiDestroyDriverInfoList(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDIT_COMPATDRIVER);
+    if (!SetupDiBuildDriverInfoList(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDIT_COMPATDRIVER))
+        return FALSE;
+
+    DevInstData->drvInfoData.cbSize = sizeof(DevInstData->drvInfoData);
+    if (!SetupDiEnumDriverInfoW(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDIT_COMPATDRIVER, 0,
+                                &DevInstData->drvInfoData))
+    {
+        return FALSE;
+    }
+
+    return InstallCurrentDriver(DevInstData);
+}
+
+/* An extension package goes on every present device that has a base driver and that it matches (Using an Extension INF File) */
+static DWORD
+InstallExtensionOnDevices(
+    IN PDEVINSTDATA DevInstData,
+    IN LPCWSTR InfPath,
+    OUT PBOOL NeedReboot OPTIONAL)
+{
+    WCHAR Driver[MAX_PATH];
+    DWORD Error = ERROR_SUCCESS;
+    HINF hInf;
+    DWORD i;
+
+    hInf = SetupOpenInfFileW(InfPath, NULL, INF_STYLE_WIN4, NULL);
+    if (hInf == INVALID_HANDLE_VALUE)
+        return GetLastError();
+
+    DevInstData->devInfoData.cbSize = sizeof(SP_DEVINFO_DATA);
+    for (i = 0; SetupDiEnumDeviceInfo(DevInstData->hDevInfo, i, &DevInstData->devInfoData); i++)
+    {
+        if (!SetupDiGetDeviceRegistryPropertyW(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDRP_DRIVER, NULL,
+                                               (PBYTE)Driver, sizeof(Driver), NULL) ||
+            !ExtensionMatchesDevice(hInf, DevInstData->hDevInfo, &DevInstData->devInfoData))
+        {
+            continue;
+        }
+
+        if (!ReapplyInstalledDriver(DevInstData))
+        {
+            if (Error == ERROR_SUCCESS)
+                Error = GetLastError();
+            continue;
+        }
+
+        if (NeedReboot && InstallNeedsReboot(DevInstData))
+            *NeedReboot = TRUE;
+    }
+
+    SetupCloseInfFile(hInf);
+    return Error;
+}
+
 BOOL WINAPI
 DiInstallDriverW(
     IN HWND hwndParent OPTIONAL,
@@ -580,7 +803,8 @@ DiInstallDriverW(
     OUT PBOOL NeedReboot OPTIONAL)
 {
     DEVINSTDATA DevInstData;
-    WCHAR FullInfPath[MAX_PATH];
+    WCHAR FullInfPath[MAX_PATH], ClassName[MAX_CLASS_NAME_LEN];
+    GUID ClassGuid;
     DWORD Length;
     DWORD Error = ERROR_SUCCESS;
     DWORD i;
@@ -595,6 +819,7 @@ DiInstallDriverW(
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    /* TODO: DIIRFLAG_PRE_CONFIGURE_INF, DIIRFLAG_INSTALL_AS_SET, DIIRFLAG_HOTPATCH and DIIRFLAG_NOBACKUP are accepted but ignored */
     if (Flags & ~DIIRFLAG_SYSTEM_BITS)
     {
         SetLastError(ERROR_INVALID_FLAGS);
@@ -624,6 +849,15 @@ DiInstallDriverW(
     DevInstData.hDevInfo = SetupDiGetClassDevsW(NULL, NULL, hwndParent, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     if (DevInstData.hDevInfo == INVALID_HANDLE_VALUE)
         return FALSE;
+
+    if (SetupDiGetINFClassW(FullInfPath, &ClassGuid, ClassName, _countof(ClassName), NULL) &&
+        IsEqualGUID(&ClassGuid, &GUID_DEVCLASS_EXTENSION))
+    {
+        Error = InstallExtensionOnDevices(&DevInstData, FullInfPath, NeedReboot);
+        SetupDiDestroyDeviceInfoList(DevInstData.hDevInfo);
+        SetLastError(Error);
+        return Error == ERROR_SUCCESS;
+    }
 
     DevInstData.devInfoData.cbSize = sizeof(SP_DEVINFO_DATA);
     for (i = 0; SetupDiEnumDeviceInfo(DevInstData.hDevInfo, i, &DevInstData.devInfoData); i++)
@@ -731,6 +965,334 @@ DiInstallDriverA(
     }
 
     return DiInstallDriverW(hwndParent, InfPathW, Flags, NeedReboot);
+}
+
+static BOOL
+ReadWholeFile(
+    IN LPCWSTR Path,
+    OUT PBYTE *Data,
+    OUT PDWORD Size)
+{
+    LARGE_INTEGER FileSize;
+    HANDLE File;
+    DWORD Read = 0;
+    BOOL Ret = FALSE;
+
+    *Data = NULL;
+    File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+    if (File == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    if (GetFileSizeEx(File, &FileSize) && FileSize.QuadPart < MAXDWORD)
+    {
+        *Size = FileSize.LowPart;
+        *Data = HeapAlloc(GetProcessHeap(), 0, *Size ? *Size : 1);
+        if (*Data)
+        {
+            Ret = ReadFile(File, *Data, *Size, &Read, NULL) && Read == *Size;
+            if (!Ret)
+            {
+                HeapFree(GetProcessHeap(), 0, *Data);
+                *Data = NULL;
+            }
+        }
+    }
+
+    CloseHandle(File);
+    return Ret;
+}
+
+static BOOL
+GetPublishedInfName(
+    IN LPCWSTR FullInfPath,
+    IN LPCWSTR FileName,
+    OUT LPWSTR PublishedInf,
+    IN DWORD PublishedInfCch)
+{
+    WCHAR InfDirectory[MAX_PATH], Candidate[MAX_PATH];
+    WIN32_FIND_DATAW FindData;
+    LPCWSTR Digits;
+    PBYTE Source, Published;
+    DWORD SourceSize, PublishedSize;
+    HANDLE Search;
+    UINT Length;
+    BOOL Found = FALSE;
+
+    Length = GetSystemWindowsDirectoryW(InfDirectory, _countof(InfDirectory));
+    if (Length == 0 || Length + 5 >= _countof(InfDirectory))
+        return FALSE;
+    wcscat(InfDirectory, L"\\inf\\");
+    Length = wcslen(InfDirectory);
+
+    if (_wcsnicmp(FullInfPath, InfDirectory, Length) == 0 && FileName == FullInfPath + Length)
+    {
+        Digits = FileName + 3;
+        if (_wcsnicmp(FileName, L"oem", 3) != 0 || !iswdigit(*Digits))
+        {
+            SetLastError(ERROR_NOT_AN_INSTALLED_OEM_INF);
+            return FALSE;
+        }
+        while (iswdigit(*Digits))
+            Digits++;
+        if (_wcsicmp(Digits, L".inf") != 0)
+        {
+            SetLastError(ERROR_NOT_AN_INSTALLED_OEM_INF);
+            return FALSE;
+        }
+        if (wcslen(FileName) >= PublishedInfCch)
+        {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        wcscpy(PublishedInf, FileName);
+        return TRUE;
+    }
+
+    if (!ReadWholeFile(FullInfPath, &Source, &SourceSize))
+        return FALSE;
+
+    if (Length + 8 >= _countof(Candidate))
+    {
+        HeapFree(GetProcessHeap(), 0, Source);
+        return FALSE;
+    }
+    wcscpy(Candidate, InfDirectory);
+    wcscat(Candidate, L"oem*.inf");
+
+    Search = FindFirstFileW(Candidate, &FindData);
+    if (Search != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if ((FindData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                FindData.nFileSizeHigh != 0 || FindData.nFileSizeLow != SourceSize ||
+                Length + wcslen(FindData.cFileName) >= _countof(Candidate) ||
+                wcslen(FindData.cFileName) >= PublishedInfCch)
+            {
+                continue;
+            }
+
+            wcscpy(Candidate + Length, FindData.cFileName);
+            if (!ReadWholeFile(Candidate, &Published, &PublishedSize))
+                continue;
+            Found = PublishedSize == SourceSize && memcmp(Source, Published, SourceSize) == 0;
+            HeapFree(GetProcessHeap(), 0, Published);
+            if (Found)
+                wcscpy(PublishedInf, FindData.cFileName);
+        } while (!Found && FindNextFileW(Search, &FindData));
+        FindClose(Search);
+    }
+
+    HeapFree(GetProcessHeap(), 0, Source);
+    if (!Found)
+        SetLastError(ERROR_NOT_FOUND);
+    return Found;
+}
+
+static BOOL
+IsDeviceUsingInf(
+    IN PDEVINSTDATA DevInstData,
+    IN LPCWSTR PublishedInf)
+{
+    WCHAR InfPath[MAX_PATH];
+    DWORD Size = sizeof(InfPath) - sizeof(WCHAR);
+    DWORD Type;
+    HKEY hKey;
+    LONG rc;
+
+    hKey = SetupDiOpenDevRegKey(DevInstData->hDevInfo, &DevInstData->devInfoData,
+                                DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_QUERY_VALUE);
+    if (hKey == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    rc = RegQueryValueExW(hKey, REGSTR_VAL_INFPATH, NULL, &Type, (LPBYTE)InfPath, &Size);
+    RegCloseKey(hKey);
+    if (rc != ERROR_SUCCESS || Type != REG_SZ)
+        return FALSE;
+
+    InfPath[Size / sizeof(WCHAR)] = UNICODE_NULL;
+    return _wcsicmp(InfPath, PublishedInf) == 0;
+}
+
+static BOOL
+SelectDriverFromOtherPackage(
+    IN PDEVINSTDATA DevInstData,
+    IN LPCWSTR PublishedInf)
+{
+    SP_DEVINSTALL_PARAMS_W Params;
+    SP_DRVINSTALL_PARAMS DriverParams;
+    SP_DRVINFO_DATA_W DriverInfo, BestDriver;
+    PSP_DRVINFO_DETAIL_DATA_W Details;
+    LPCWSTR FileName;
+    DWORD Index, BestRank = 0;
+    BOOL Found = FALSE, SamePackage;
+
+    Params.cbSize = sizeof(Params);
+    if (!SetupDiGetDeviceInstallParamsW(DevInstData->hDevInfo, &DevInstData->devInfoData, &Params))
+        return FALSE;
+    Params.Flags &= ~DI_ENUMSINGLEINF;
+    Params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
+    Params.DriverPath[0] = UNICODE_NULL;
+    if (!SetupDiSetDeviceInstallParamsW(DevInstData->hDevInfo, &DevInstData->devInfoData, &Params))
+        return FALSE;
+
+    SetupDiDestroyDriverInfoList(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDIT_COMPATDRIVER);
+    if (!SetupDiBuildDriverInfoList(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDIT_COMPATDRIVER))
+        return FALSE;
+
+    DriverInfo.cbSize = sizeof(DriverInfo);
+    for (Index = 0;
+         SetupDiEnumDriverInfoW(DevInstData->hDevInfo, &DevInstData->devInfoData, SPDIT_COMPATDRIVER, Index, &DriverInfo);
+         Index++)
+    {
+        DevInstData->drvInfoData = DriverInfo;
+        if (!GetCurrentDriverInfoDetail(DevInstData, &Details))
+            continue;
+        FileName = wcsrchr(Details->InfFileName, L'\\');
+        SamePackage = _wcsicmp(FileName ? FileName + 1 : Details->InfFileName, PublishedInf) == 0;
+        HeapFree(GetProcessHeap(), 0, Details);
+        if (SamePackage)
+            continue;
+
+        DriverParams.cbSize = sizeof(DriverParams);
+        if (!SetupDiGetDriverInstallParamsW(DevInstData->hDevInfo, &DevInstData->devInfoData, &DriverInfo, &DriverParams) ||
+            (DriverParams.Flags & DNF_BAD_DRIVER))
+        {
+            continue;
+        }
+
+        if (!Found || DriverParams.Rank < BestRank ||
+            (DriverParams.Rank == BestRank && CompareFileTime(&DriverInfo.DriverDate, &BestDriver.DriverDate) > 0))
+        {
+            BestDriver = DriverInfo;
+            BestRank = DriverParams.Rank;
+            Found = TRUE;
+        }
+    }
+
+    if (!Found)
+        return FALSE;
+
+    DevInstData->drvInfoData = BestDriver;
+    return SetupDiSetSelectedDriverW(DevInstData->hDevInfo, &DevInstData->devInfoData, &BestDriver);
+}
+
+BOOL WINAPI
+DiUninstallDriverW(
+    IN HWND hwndParent OPTIONAL,
+    IN LPCWSTR InfPath,
+    IN DWORD Flags,
+    OUT PBOOL NeedReboot OPTIONAL)
+{
+    DEVINSTDATA DevInstData;
+    WCHAR FullInfPath[MAX_PATH], PublishedInf[MAX_PATH];
+    LPWSTR FileName = NULL;
+    DWORD Length, Index, Error = ERROR_SUCCESS;
+    BOOL Wow64 = FALSE;
+
+    TRACE("DiUninstallDriverW(%p %s 0x%lx %p)\n", hwndParent, debugstr_w(InfPath), Flags, NeedReboot);
+
+    if (!InfPath)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (Flags & ~DIURFLAG_VALID)
+    {
+        SetLastError(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
+    if (IsWow64Process(GetCurrentProcess(), &Wow64) && Wow64)
+    {
+        SetLastError(ERROR_IN_WOW64);
+        return FALSE;
+    }
+    if (!IsUserAdmin())
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+
+    Length = GetFullPathNameW(InfPath, _countof(FullInfPath), FullInfPath, &FileName);
+    if (Length == 0 || Length >= _countof(FullInfPath) || !FileName ||
+        GetFileAttributesW(FullInfPath) == INVALID_FILE_ATTRIBUTES)
+    {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    if (!GetPublishedInfName(FullInfPath, FileName, PublishedInf, _countof(PublishedInf)))
+        return FALSE;
+
+    if (NeedReboot)
+        *NeedReboot = FALSE;
+
+    ZeroMemory(&DevInstData, sizeof(DevInstData));
+    DevInstData.hDevInfo = SetupDiGetClassDevsW(NULL, NULL, hwndParent, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (DevInstData.hDevInfo == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    DevInstData.devInfoData.cbSize = sizeof(SP_DEVINFO_DATA);
+    for (Index = 0; SetupDiEnumDeviceInfo(DevInstData.hDevInfo, Index, &DevInstData.devInfoData); Index++)
+    {
+        if (!IsDeviceUsingInf(&DevInstData, PublishedInf))
+            continue;
+
+        if (SelectDriverFromOtherPackage(&DevInstData, PublishedInf))
+        {
+            if (!InstallSelectedDriver(&DevInstData))
+            {
+                if (Error == ERROR_SUCCESS)
+                    Error = GetLastError();
+                continue;
+            }
+            if (NeedReboot && InstallNeedsReboot(&DevInstData))
+                *NeedReboot = TRUE;
+            continue;
+        }
+
+        /* FIXME: the null driver cannot be installed yet; the device is removed and comes back without a driver */
+        if (!SetupDiCallClassInstaller(DIF_REMOVE, DevInstData.hDevInfo, &DevInstData.devInfoData) &&
+            Error == ERROR_SUCCESS)
+        {
+            Error = GetLastError();
+        }
+    }
+
+    SetupDiDestroyDeviceInfoList(DevInstData.hDevInfo);
+
+    if (Error == ERROR_SUCCESS && !(Flags & DIURFLAG_NO_REMOVE_INF) &&
+        !SetupUninstallOEMInfW(PublishedInf, 0, NULL))
+    {
+        Error = GetLastError();
+    }
+
+    SetLastError(Error);
+    return Error == ERROR_SUCCESS;
+}
+
+BOOL WINAPI
+DiUninstallDriverA(
+    IN HWND hwndParent OPTIONAL,
+    IN LPCSTR InfPath,
+    IN DWORD Flags,
+    OUT PBOOL NeedReboot OPTIONAL)
+{
+    WCHAR InfPathW[MAX_PATH];
+
+    if (!InfPath)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!MultiByteToWideChar(CP_ACP, 0, InfPath, -1, InfPathW, _countof(InfPathW)))
+    {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    return DiUninstallDriverW(hwndParent, InfPathW, Flags, NeedReboot);
 }
 
 /* Directory and InfFile MUST NOT be specified simultaneously */

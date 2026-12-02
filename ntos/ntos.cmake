@@ -6,7 +6,7 @@ include_directories(
     include
     ${CMAKE_CURRENT_BINARY_DIR}/include
     ${CMAKE_CURRENT_BINARY_DIR}/include/internal
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers)
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/drivers)
 
 add_definitions(
     -D_NTOSKRNL_
@@ -22,9 +22,60 @@ if((ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64") AND CMAKE_C_COMPILER_ID STRE
     set_property(SOURCE ${REACTOS_SOURCE_DIR}/ntos/ke/crash.c APPEND PROPERTY COMPILE_OPTIONS -Xclang -fasync-exceptions)
 endif()
 
-if(ARCH STREQUAL "arm64")
-    set_property(SOURCE ${REACTOS_SOURCE_DIR}/ntos/ke/arm64/irql.c ${REACTOS_SOURCE_DIR}/ntos/ke/arm64/spinlock.c PROPERTY SKIP_PRECOMPILE_HEADERS ON)
-    set_property(SOURCE ${REACTOS_SOURCE_DIR}/ntos/ke/arm64/irql.c ${REACTOS_SOURCE_DIR}/ntos/ke/arm64/spinlock.c APPEND PROPERTY COMPILE_DEFINITIONS _NTHALDLL_)
+if(ARCH STREQUAL "arm" OR ARCH STREQUAL "arm64")
+    # The HAL is part of the kernel.
+    add_definitions(-D_NTHALDLL_)
+endif()
+
+if(ARCH STREQUAL "arm" OR ARCH STREQUAL "arm64")
+    set(_arm_hal_common_dir ${REACTOS_SOURCE_DIR}/ntos/hal/armcommon)
+    set(_arm_hal_arch_dir ${REACTOS_SOURCE_DIR}/ntos/hal/${ARCH})
+    set(_arm_hal_sources
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/acpi/halacpi.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/acpi/halpnpdd.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/acpi/tables.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/acpi/acpival.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/acpi/acpifault.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/display.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/efi.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/fdtpnp.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/inttarget.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/memory.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/misc.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/secondary.c
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/generic/sysinfo_stubs.c
+        ${_arm_hal_common_dir}/acpi/halacpi.c
+        ${_arm_hal_common_dir}/acpi/halpnpdd.c
+        ${_arm_hal_common_dir}/acpi/arm64.c
+        ${_arm_hal_common_dir}/halarm64.c
+        ${_arm_hal_common_dir}/halarm64_acpi_int.c
+        ${_arm_hal_common_dir}/halext.c
+        ${_arm_hal_common_dir}/sysinfo.c
+        ${_arm_hal_common_dir}/devtree.c
+        ${_arm_hal_common_dir}/smp.c
+        ${_arm_hal_arch_dir}/psci.c
+        ${_arm_hal_arch_dir}/start.c
+        ${_arm_hal_common_dir}/kernstubs.c
+        ${_arm_hal_common_dir}/gic/gic_common.c
+        ${_arm_hal_common_dir}/gic/gic_init.c
+        ${_arm_hal_common_dir}/gic/gic_its.c
+        ${_arm_hal_common_dir}/gic/gic_redist.c
+        ${_arm_hal_common_dir}/gic/gicv2.c
+        ${_arm_hal_common_dir}/gic/gicv3.c)
+    if(ARCH STREQUAL "arm")
+        list(APPEND _arm_hal_sources ${_arm_hal_arch_dir}/pciconfig.c)
+    endif()
+    set_property(SOURCE ${_arm_hal_sources} PROPERTY SKIP_PRECOMPILE_HEADERS ON)
+    set_property(SOURCE ${_arm_hal_sources} APPEND PROPERTY COMPILE_DEFINITIONS _NTHAL_)
+    set_property(SOURCE ${_arm_hal_sources} APPEND PROPERTY INCLUDE_DIRECTORIES
+        ${_arm_hal_arch_dir}
+        ${_arm_hal_common_dir}
+        ${_arm_hal_common_dir}/include
+        ${_arm_hal_common_dir}/gic
+        ${REACTOS_SOURCE_DIR}/hal/arch/common/include
+        ${REACTOS_BINARY_DIR}/hal/arch/common)
+    set_source_files_properties(${_arm_hal_common_dir}/acpi/halacpi.c PROPERTIES
+        OBJECT_DEPENDS "${REACTOS_BINARY_DIR}/hal/arch/common/pci_classes.h;${REACTOS_BINARY_DIR}/hal/arch/common/pci_vendors.h")
 endif()
 
 list(APPEND SOURCE
@@ -110,6 +161,7 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntos/fsrtl/exception.c
     ${REACTOS_SOURCE_DIR}/ntos/fsrtl/fastpath.c
     ${REACTOS_SOURCE_DIR}/ntos/fsrtl/filesize.c
+    ${REACTOS_SOURCE_DIR}/ntos/fsrtl/kernelea.c
     ${REACTOS_SOURCE_DIR}/ntos/fsrtl/fsfilterctrl.c
     ${REACTOS_SOURCE_DIR}/ntos/fsrtl/fsinit.c
     ${REACTOS_SOURCE_DIR}/ntos/fsrtl/ftvolume.c
@@ -193,6 +245,7 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnpregutil.c
     ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnpresource.c
     ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnprootbus.c
+    ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnpswdevice.c
     ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnpstart.c
     ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnpdrvdb.c
     ${REACTOS_SOURCE_DIR}/ntos/io/pnpmgr/pnpstate.c
@@ -214,7 +267,6 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntos/kd64/kdlog.c
     ${REACTOS_SOURCE_DIR}/ntos/ke/passint.c
     ${REACTOS_SOURCE_DIR}/ntos/ke/procgrp.c
-    ${REACTOS_SOURCE_DIR}/ntos/ke/procinfo.c
     ${REACTOS_SOURCE_DIR}/ntos/ke/smpdbg.c
     ${REACTOS_SOURCE_DIR}/ntos/ke/apcobj.c
     ${REACTOS_SOURCE_DIR}/ntos/ke/arcconfig.c
@@ -278,6 +330,8 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntos/po/posystem.c
     ${REACTOS_SOURCE_DIR}/ntos/po/popowerreq.c
     ${REACTOS_SOURCE_DIR}/ntos/po/povolumes.c
+    ${REACTOS_SOURCE_DIR}/ntos/po/ppm.c
+    ${REACTOS_SOURCE_DIR}/ntos/po/powersrc.c
     ${REACTOS_SOURCE_DIR}/ntos/ps/apiset.c
     ${REACTOS_SOURCE_DIR}/ntos/ps/energy.c
     ${REACTOS_SOURCE_DIR}/ntos/ps/pico.c
@@ -306,11 +360,11 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntos/ps/psuserprocess.c
     ${REACTOS_SOURCE_DIR}/ntos/ps/psw32callout.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/avltree.c
-    ${REACTOS_SOURCE_DIR}/ntos/rtl/rbtree.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/guid.c
-    ${REACTOS_SOURCE_DIR}/ntos/rtl/libsupp.c
+    ${REACTOS_SOURCE_DIR}/ntos/rtl/rtlsupp.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/locale.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/misc.c
+    ${REACTOS_SOURCE_DIR}/ntos/rtl/prefetch.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/security.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/system.c
     ${REACTOS_SOURCE_DIR}/ntos/rtl/time.c
@@ -377,11 +431,9 @@ if(ARCH STREQUAL "i386")
         ${REACTOS_SOURCE_DIR}/ntos/ke/i386/ctxswitch.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/i386/trap.s
         ${REACTOS_SOURCE_DIR}/ntos/ke/i386/usercall_asm.S
-        ${REACTOS_SOURCE_DIR}/ntos/ke/i386/zeropage.S
         ${REACTOS_SOURCE_DIR}/ntos/rtl/i386/prefetch.S)
     list(APPEND SOURCE
-        ${REACTOS_SOURCE_DIR}/ntos/config/i386/cmhardwr.c
-        ${REACTOS_SOURCE_DIR}/ntos/ex/i386/exinit.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/i386/zeropage.c
         ${REACTOS_SOURCE_DIR}/ntos/ex/i386/interlck.c
         ${REACTOS_SOURCE_DIR}/ntos/kd64/i386/kdx86.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/i386/abios.c
@@ -402,20 +454,22 @@ if(ARCH STREQUAL "i386")
         ${REACTOS_SOURCE_DIR}/ntos/ke/i386/v86vdm.c
         ${REACTOS_SOURCE_DIR}/ntos/ps/i386/psctx.c
         ${REACTOS_SOURCE_DIR}/ntos/ps/i386/psldt.c
+        ${REACTOS_SOURCE_DIR}/ntos/rtl/i386/framewalk.c
         ${REACTOS_SOURCE_DIR}/ntos/vdm/vdmmain.c
         ${REACTOS_SOURCE_DIR}/ntos/vdm/vdmexec.c)
     # x86 debuggers read control space as the processor state at an offset: kd64/i386/kdx86.c
     list(REMOVE_ITEM SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd64/kdcontrolspace.c)
+    # i386 prefetches in rtl/i386/prefetch.S, patched in at boot when the processor has SSE
+    list(REMOVE_ITEM SOURCE ${REACTOS_SOURCE_DIR}/ntos/rtl/prefetch.c)
 elseif(ARCH STREQUAL "amd64")
     list(APPEND ASM_SOURCE
+        ${REACTOS_SOURCE_DIR}/ntos/mm/arch/amd64/cfgpage.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/boot.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/ctxswitch.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/trap.S
-        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/usercall_asm.S
-        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/zeropage.S)
+        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/usercall_asm.S)
     list(APPEND SOURCE
-        ${REACTOS_SOURCE_DIR}/ntos/config/i386/cmhardwr.c
-        ${REACTOS_SOURCE_DIR}/ntos/ex/amd64/exinit.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/zeropage.c
         ${REACTOS_SOURCE_DIR}/ntos/kd64/amd64/kdx64.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/context.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/cpu.c
@@ -426,7 +480,6 @@ elseif(ARCH STREQUAL "amd64")
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/irql.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/kiinit.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/krnlinit.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/spinlock.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/stackwalk.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/thrdini.c
     ${REACTOS_SOURCE_DIR}/ntos/ps/amd64/psarchctx.c
@@ -434,25 +487,6 @@ elseif(ARCH STREQUAL "amd64")
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/traphandler.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/usercall.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/xstate.c)
-elseif(ARCH STREQUAL "arm")
-    list(APPEND ASM_SOURCE
-        ${REACTOS_SOURCE_DIR}/ntos/ex/arm/ioport.s
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/boot.s
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/ctxswtch.s
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/stubs_asm.s
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/trap.s)
-    list(APPEND SOURCE
-        ${REACTOS_SOURCE_DIR}/ntos/config/arm/cmhardwr.c
-        ${REACTOS_SOURCE_DIR}/ntos/kd64/arm/kdarm.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/cpu.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/exp.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/interrupt.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/kiinit.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/thrdini.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/trapc.c
-        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/usercall.c
-        ${REACTOS_SOURCE_DIR}/ntos/ps/arm/psctx.c
-        ${REACTOS_SOURCE_DIR}/ntos/rtl/arm/rtlexcpt.c)
 elseif(ARCH STREQUAL "arm64")
     include_directories(${REACTOS_SOURCE_DIR}/ntos/arch/arm64/include)
     list(APPEND ASM_SOURCE
@@ -468,9 +502,14 @@ elseif(ARCH STREQUAL "arm64")
         ${REACTOS_SOURCE_DIR}/ntos/rtl/arm64/ehandler_asm.S
         ${REACTOS_SOURCE_DIR}/sdk/lib/crt/string/arm64/strcpy.S
         ${REACTOS_SOURCE_DIR}/sdk/lib/crt/string/arm64/wcscmp.S)
+    list(APPEND ASM_SOURCE
+        ${REACTOS_SOURCE_DIR}/ntos/hal/arm64/smp_trampoline.S)
     if(MSVC)
-        list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntos/ke/arm64/msvc.S)
+        list(APPEND ASM_SOURCE
+            ${REACTOS_SOURCE_DIR}/ntos/ke/arm64/msvc.S
+            ${REACTOS_SOURCE_DIR}/ntos/hal/arm64/psci.S)
     endif()
+    list(APPEND SOURCE ${_arm_hal_sources})
     list(APPEND SOURCE
         ${REACTOS_SOURCE_DIR}/ntos/config/arm64/cmhardwr.c
         ${REACTOS_SOURCE_DIR}/ntos/ex/arm64/init.c
@@ -519,7 +558,6 @@ elseif(ARCH STREQUAL "riscv64")
         ${REACTOS_SOURCE_DIR}/ntos/rtl/riscv64/capture.S)
     list(APPEND SOURCE
         ${REACTOS_SOURCE_DIR}/ntos/config/riscv64/cmhardwr.c
-        ${REACTOS_SOURCE_DIR}/ntos/ex/riscv64/exinit.c
         ${REACTOS_SOURCE_DIR}/ntos/kd64/riscv64/kdsup.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/cache.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/console.c
@@ -534,6 +572,7 @@ elseif(ARCH STREQUAL "riscv64")
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/pcr.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/spinlock.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/stack.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/stackwalk.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/stubs.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/syscall.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/riscv64/thrdini.c
@@ -547,6 +586,30 @@ elseif(ARCH STREQUAL "riscv64")
         ${REACTOS_SOURCE_DIR}/ntos/ps/riscv64/psctx.c
         ${REACTOS_SOURCE_DIR}/ntos/rtl/riscv64/rtlexcpt.c
         ${REACTOS_SOURCE_DIR}/ntos/rtl/riscv64/slist.c)
+elseif(ARCH STREQUAL "arm")
+    list(APPEND ASM_SOURCE
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/trap.S)
+    list(APPEND SOURCE ${_arm_hal_sources})
+    list(APPEND SOURCE
+        ${REACTOS_SOURCE_DIR}/ntos/config/arm/cmhardwr.c
+        ${REACTOS_SOURCE_DIR}/ntos/kd64/arm/kdarm.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/dispint.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/idleloop.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/align.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/console.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/context.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/cpu.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/interrupt.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/irql.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/kiinit.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/mproc.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/services.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/syscall.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/thrdini.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/trapc.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/arm/usercall.c
+        ${REACTOS_SOURCE_DIR}/ntos/ps/arm/psctx.c
+        ${REACTOS_SOURCE_DIR}/ntos/rtl/arm/rtlexcpt.c)
 elseif(ARCH STREQUAL "ppc")
     list(APPEND ASM_SOURCE
         ${REACTOS_SOURCE_DIR}/ntos/ke/ppc/ctxswitch.S
@@ -557,7 +620,6 @@ elseif(ARCH STREQUAL "ppc")
         ${REACTOS_SOURCE_DIR}/ntos/ke/ppc/usercall.S)
     list(APPEND SOURCE
         ${REACTOS_SOURCE_DIR}/ntos/config/ppc/cmhardwr.c
-        ${REACTOS_SOURCE_DIR}/ntos/ex/ppc/exinit.c
         ${REACTOS_SOURCE_DIR}/ntos/ex/ppc/ioaccess.c
         ${REACTOS_SOURCE_DIR}/ntos/kd64/ppc/kdsup.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/ppc/atomic64.c
@@ -582,25 +644,42 @@ elseif(ARCH STREQUAL "ppc")
         ${REACTOS_SOURCE_DIR}/ntos/rtl/ppc/rtlexcpt.c)
 endif()
 
+if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64" OR ARCH STREQUAL "arm")
+    list(APPEND SOURCE
+        ${REACTOS_SOURCE_DIR}/ntos/ke/callout.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/excdispatch.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/intobj.c)
+endif()
+
+if(NOT ARCH STREQUAL "ppc")
+    list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd64/kdbus.c)
+endif()
+
+if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
+    list(APPEND SOURCE
+        ${REACTOS_SOURCE_DIR}/ntos/config/i386/cmhardwr.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/dispint.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/idleloop.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/nxpolicy.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/procinfo.c
+        ${REACTOS_SOURCE_DIR}/ntos/kd64/i386/kdx86common.c)
+endif()
+
+if(ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64" OR ARCH STREQUAL "arm")
+    list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/ke/spinlock.c)
+endif()
+
 if(NOT _WINKD_)
 if(KDBG)
     add_definitions(-DKDBG)
 endif()
 
-    if(ARCH STREQUAL "i386")
+    if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
         list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/i386/kdserial.c)
         if(KDBG)
-            list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/i386/kdb_help.S)
-            list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/i386/i386-dis.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/i386/kdbregs.c)
+            list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/${ARCH}/kdb_help.S)
+            list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/i386/i386-dis.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/i386/kdbwatch.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/${ARCH}/kdbregs.c)
         endif()
-    elseif(ARCH STREQUAL "amd64")
-        list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/i386/kdserial.c)
-        if(KDBG)
-            list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/amd64/kdb_help.S)
-            list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/i386/i386-dis.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/amd64/kdbregs.c)
-        endif()
-    elseif(ARCH STREQUAL "arm")
-        list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/arm/kdserial.c)
     elseif(ARCH STREQUAL "arm64")
         list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/arm64/kdserial.c)
         if(KDBG)
@@ -609,11 +688,17 @@ endif()
         endif()
     elseif(ARCH STREQUAL "ppc")
         list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/ppc/kdserial.c)
+    elseif(ARCH STREQUAL "arm")
+        list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/arm/kdserial.c)
+        if(KDBG)
+            list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/arm/kdb_help.S)
+            list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/arm/kdbregs.c)
+        endif()
     elseif(ARCH STREQUAL "riscv64")
         list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kd/riscv64/kdserial.c)
         if(KDBG)
             list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/riscv64/kdb_help.S)
-            list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/riscv64/riscv64-dis.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/riscv64/kdbregs.c)
+            list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntos/kdbg/riscv64/riscv64-decode.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/riscv64/riscv64-dis.c ${REACTOS_SOURCE_DIR}/ntos/kdbg/riscv64/kdbregs.c)
         endif()
     endif()
 
@@ -634,6 +719,7 @@ endif()
     ${REACTOS_SOURCE_DIR}/ntos/kdbg/kdbscript.c
     ${REACTOS_SOURCE_DIR}/ntos/kdbg/kdbshim.c
     ${REACTOS_SOURCE_DIR}/ntos/kdbg/kdbsymbols.c
+    ${REACTOS_SOURCE_DIR}/ntos/kdbg/kdbtest.c
     ${REACTOS_SOURCE_DIR}/ntos/kdbg/kdbtypes.c
             ${REACTOS_SOURCE_DIR}/ntos/kdbg/kdb_symz.c)
     endif()

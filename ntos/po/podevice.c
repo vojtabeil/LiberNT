@@ -74,9 +74,6 @@ PopGetDope(
     RtlZeroMemory(Made, sizeof(*Made));
     Made->DeviceObject = DeviceObject;
     Made->State = PowerDeviceD0;
-    InitializeListHead(&Made->IdleList);
-    InitializeListHead(&Made->NotifySourceList);
-    InitializeListHead(&Made->NotifyTargetList);
     InitializeListHead(&Made->Volume);
 
     KeAcquireSpinLock(&PopDopeGlobalLock, &OldIrql);
@@ -508,12 +505,17 @@ PopNotifySystemTimeWorker(
     if (SetSystemTimeCallback != NULL)
         ExNotifyCallback(SetSystemTimeCallback, NULL, NULL);
 
-    if ((PopEventCallout != NULL) && PopEnterConsoleSession(&Session, &ApcState))
+    if (PopEventCallout == NULL)
+        return;
+    Parameters.EventNumber = PsW32SystemTime;
+    Parameters.Code = 0;
+    for (Session = MmGetNextSession(NULL); Session != NULL; Session = MmGetNextSession(Session))
     {
-        Parameters.EventNumber = PsW32SystemTime;
-        Parameters.Code = 0;
-        (VOID)PopEventCallout(&Parameters);
-        PopLeaveConsoleSession(Session, &ApcState);
+        if (!NT_SUCCESS(MmAttachSession(Session, &ApcState)))
+            continue;
+        if (MmIsSessionImageAddress((PVOID)PopEventCallout))
+            (VOID)PopEventCallout(&Parameters);
+        MmDetachSession(Session, &ApcState);
     }
 }
 
@@ -564,21 +566,4 @@ PoQueryWatchdogTime(
 
     /* TODO: no device is timed while it answers, so none is ever given up on */
     return FALSE;
-}
-
-NTSTATUS
-NTAPI
-PopApplyProcessorPowerSetting(
-    _In_ LPCGUID SettingGuid,
-    _In_reads_bytes_(ValueLength) PVOID Value,
-    _In_ ULONG ValueLength)
-{
-    PAGED_CODE();
-
-    UNREFERENCED_PARAMETER(SettingGuid);
-    UNREFERENCED_PARAMETER(Value);
-    UNREFERENCED_PARAMETER(ValueLength);
-
-    /* TODO: a processor is not told to run differently by a setting */
-    return STATUS_NOT_SUPPORTED;
 }

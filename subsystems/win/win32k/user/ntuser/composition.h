@@ -24,7 +24,7 @@
 
 #pragma once
 
-#include <reactos/dwmframe.h>
+#include <libernt/dwmframe.h>
 
 extern BOOL gbCompositionEnabled;
 
@@ -116,13 +116,14 @@ NTSTATUS IntCompositionDwmAttach(_In_ PVOID pUser);
 
 /* Called under USER before the exiting process loses its GDI state. */
 VOID IntCompositionCleanupProcess(_In_ PEPROCESS Process);
+VOID IntCompositionUnload(VOID);
 
 /* User-mode dwm.exe frame pull (ONEPARAM_ROUTINE_DWMGETFRAME): fills the
  * dwm-provided buffer with the Z-ordered compositable windows + their backing
- * pixels. See sdk/include/reactos/dwmframe.h for the layout. */
+ * pixels. See sdk/include/libernt/dwmframe.h for the layout. */
 NTSTATUS IntCompositionDwmGetFrame(_In_ PVOID pUser);
 NTSTATUS IntCompositionDwmFlush(VOID);
-NTSTATUS IntCompositionDwmPresented(VOID);
+NTSTATUS IntCompositionDwmPresented(_In_ DWORD_PTR Param);
 
 /* Open a window FRONT section into dwm's process (ONEPARAM_ROUTINE_
  * DWMOPENSURFACE); see DWM_OPEN_SURFACE in dwmframe.h. */
@@ -140,6 +141,8 @@ BOOL FASTCALL IntCompositionGetLayered(PWND pWnd, BYTE *pAlpha, COLORREF *pKey, 
  * is not redirected — callers then fall back to the primary). */
 PSURFACE IntCompositionGetRedirectSurface(_In_ PWND Wnd);
 
+PREGION IntCompositionComputeVisibleRegion(_In_ PWND Wnd, _In_ BOOLEAN ClientArea, _In_ BOOLEAN ClipChildren, _In_ BOOLEAN ClipSiblings);
+
 /* Redirect a window DC into its top-level ancestor's backing surface (no-op
  * when composition is off). DcxFlags/hrgnClip are the owning DCE's — they pick
  * the window vs client origin and reproduce the DCX_INTERSECTRGN/EXCLUDERGN
@@ -149,6 +152,8 @@ PSURFACE IntCompositionGetRedirectSurface(_In_ PWND Wnd);
  * DC is already redirected at the current backing/origin, the (expensive)
  * VisRgn rebuild is skipped — the existing clip is still valid. */
 VOID IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _In_opt_ HRGN hrgnClip, _In_ BOOL Revalidate);
+BOOL IntCompositionBeginPrintRedirect(_In_ PWND Wnd);
+VOID IntCompositionEndPrintRedirect(_In_ PWND Wnd);
 
 /* Undo a DC redirect (release the backing ref, restore the primary). Called
  * from DceReleaseDC and DceFreeWindowDCE. Runs even when composition has been
@@ -177,6 +182,7 @@ VOID IntCompositionOnDisplayChangeEnd(VOID);
 VOID IntCompositionDamageWindow(_In_opt_ PWND Wnd);
 VOID IntCompositionPointerChanged(VOID);
 VOID IntCompositionPrepareScreenRead(_In_opt_ HDC hDC);
+VOID IntCompositionScreenReadServed(_In_ ULONG Request);
 VOID IntCompositionAnimateMove(_In_opt_ PWND Wnd, _In_opt_ const RECTL *From);
 VOID IntCompositionDamageWindowMetadata(_In_opt_ PWND Wnd);
 BOOLEAN IntCompositionIsFrameAtom(_In_ ATOM Atom);
@@ -237,9 +243,13 @@ VOID IntCompositionDamageFromGdi(VOID);
 BOOL IntCompositionIsAttachedProcess(VOID);
 BOOL IntCompositionIsGpuOutputWindow(_In_opt_ PWND Window);
 HWND IntCompositionGetGpuOutputWindow(VOID);
+NTSTATUS D3dkmtQueryDisplayDeviceSource(_In_ PCWSTR DeviceName,
+                                        _Out_ LUID *AdapterLuid,
+                                        _Out_ ULONG *VidPnSourceId);
 BOOL IntCompositionIsGpuOutputPresent(_In_opt_ HWND Window,
                                       _In_ const RECT *SourceRect,
-                                      _In_ const RECT *DestinationRect);
+                                      _In_ const RECT *DestinationRect,
+                                      _Out_opt_ PULONG VidPnSourceId);
 
 /* BeginPaint/EndPaint bracket for redirected composition. */
 VOID IntCompositionPaintBegin(_In_ PWND Wnd);

@@ -28,6 +28,7 @@ typedef struct _DATAGRAM_QUEUED_DATA
 {
     LIST_ENTRY ListEntry;
     DATAGRAM_INFO Info;
+    NTSTATUS Status;
     ULONG DataSize;
     UCHAR Data[ANYSIZE_ARRAY];
 } DATAGRAM_QUEUED_DATA, *PDATAGRAM_QUEUED_DATA;
@@ -98,9 +99,48 @@ DGBuildControlData(
     PIP_ADDRESS DstAddress = &Info->DstAddress;
     ULONG Written = 0;
     ULONG PktInfo[2];
+    UCHAR PktInfo6[sizeof(IPv6_RAW_ADDRESS) + sizeof(ULONG)];
     INT Value;
 
-    if (!Buffer || !Info->PacketIsV4 || DstAddress->Type != IP_ADDRESS_V4)
+    if (!Buffer)
+        return 0;
+
+    if (!Info->PacketIsV4 && DstAddress->Type == IP_ADDRESS_V6)
+    {
+        if (AddrFile->RecvPktInfo6)
+        {
+            C_ASSERT(sizeof(PktInfo6) == 20);
+            RtlCopyMemory(PktInfo6, DstAddress->Address.IPv6Address, sizeof(IPv6_RAW_ADDRESS));
+            RtlCopyMemory(PktInfo6 + sizeof(IPv6_RAW_ADDRESS), &Info->InterfaceIndex, sizeof(ULONG));
+            Written += DGAppendControl(Buffer + Written, BufferLength - Written,
+                                       WS_IPPROTO_IPV6, WS_IPV6_PKTINFO, PktInfo6, sizeof(PktInfo6));
+        }
+
+        if (AddrFile->RecvEcn6)
+        {
+            Value = Info->Tos & 3;
+            Written += DGAppendControl(Buffer + Written, BufferLength - Written,
+                                       WS_IPPROTO_IPV6, WS_IPV6_ECN, &Value, sizeof(Value));
+        }
+
+        if (AddrFile->RecvHopLimit6)
+        {
+            Value = Info->Ttl;
+            Written += DGAppendControl(Buffer + Written, BufferLength - Written,
+                                       WS_IPPROTO_IPV6, WS_IPV6_HOPLIMIT, &Value, sizeof(Value));
+        }
+
+        if (AddrFile->RecvTclass6)
+        {
+            Value = Info->Tos;
+            Written += DGAppendControl(Buffer + Written, BufferLength - Written,
+                                       WS_IPPROTO_IPV6, WS_IPV6_TCLASS, &Value, sizeof(Value));
+        }
+
+        return Written;
+    }
+
+    if (!Info->PacketIsV4 || DstAddress->Type != IP_ADDRESS_V4)
         return 0;
 
     if (AddrFile->RecvPktInfo)
@@ -223,6 +263,7 @@ DGQueueDatagram(
         return;
 
     Queued->Info = *Info;
+    Queued->Status = STATUS_SUCCESS;
     Queued->DataSize = DataSize;
     RtlCopyMemory(Queued->Data, Data, DataSize);
     AddrFile->QueuedBytes += DataSize;
@@ -242,6 +283,73 @@ DGFreeQueuedDatagrams(
         AddrFile->QueuedBytes -= Queued->DataSize;
         ExFreePoolWithTag(Queued, DATAGRAM_QUEUE_TAG);
     }
+}
+
+VOID
+DGDeliverError(
+    PADDRESS_FILE AddrFile,
+    PIP_ADDRESS RemoteAddress,
+    USHORT RemotePort,
+    NTSTATUS Status)
+/*
+ * FUNCTION: Reports that a datagram sent from an address file could not be delivered
+ * ARGUMENTS:
+ *     AddrFile      = Address file the datagram was sent from
+ *     RemoteAddress = Address the datagram was sent to
+ *     RemotePort    = Port the datagram was sent to
+ *     Status        = Why it could not be delivered
+ * NOTES:
+ *     The error takes the place of a datagram from that address: it fails
+ *     the next receive request, in order with the datagrams around it.
+ */
+{
+    PDATAGRAM_RECEIVE_REQUEST Current;
+    PDATAGRAM_QUEUED_DATA Queued;
+    DATAGRAM_INFO Info;
+
+    ASSERT(!NT_SUCCESS(Status));
+
+    RtlZeroMemory(&Info, sizeof(Info));
+    Info.SrcAddress = *RemoteAddress;
+    Info.SrcPort = RemotePort;
+
+    LockObject(AddrFile);
+
+    if (AddrFile->NoPortUnreachable)
+    {
+        UnlockObject(AddrFile);
+        return;
+    }
+
+    if (!IsListEmpty(&AddrFile->ReceiveQueue))
+    {
+        Current = CONTAINING_RECORD(RemoveHeadList(&AddrFile->ReceiveQueue), DATAGRAM_RECEIVE_REQUEST, ListEntry);
+        DGCopyDatagram(AddrFile, &Info, &Info, 0, Current->Buffer, Current->BufferSize, Current->ReturnInfo);
+
+        ReferenceObject(AddrFile);
+        UnlockObject(AddrFile);
+        Current->Complete(Current->Context, Status, 0);
+        DereferenceObject(AddrFile);
+        return;
+    }
+
+    /* TODO: a client that takes datagrams through its receive handler is not told */
+    /* One undelivered report is enough to fail the next receive */
+    if (!AddrFile->RegisteredReceiveDatagramHandler &&
+        (IsListEmpty(&AddrFile->DatagramQueue) ||
+         NT_SUCCESS(CONTAINING_RECORD(AddrFile->DatagramQueue.Blink, DATAGRAM_QUEUED_DATA, ListEntry)->Status)))
+    {
+        Queued = ExAllocatePoolWithTag(NonPagedPool, FIELD_OFFSET(DATAGRAM_QUEUED_DATA, Data), DATAGRAM_QUEUE_TAG);
+        if (Queued)
+        {
+            Queued->Info = Info;
+            Queued->Status = Status;
+            Queued->DataSize = 0;
+            InsertTailList(&AddrFile->DatagramQueue, &Queued->ListEntry);
+        }
+    }
+
+    UnlockObject(AddrFile);
 }
 
 VOID
@@ -282,8 +390,21 @@ DGDeliverData(
     Info.DstAddress = *DstAddress;
     Info.SrcPort = SrcPort;
     Info.PacketIsV4 = IPPacket->Type == IP_ADDRESS_V4;
-    Info.Ttl = Info.PacketIsV4 ? ((PIPv4_HEADER)IPPacket->Header)->Ttl : 0;
-    Info.Tos = Info.PacketIsV4 ? ((PIPv4_HEADER)IPPacket->Header)->Tos : 0;
+    if (Info.PacketIsV4)
+    {
+        Info.Ttl = ((PIPv4_HEADER)IPPacket->Header)->Ttl;
+        Info.Tos = ((PIPv4_HEADER)IPPacket->Header)->Tos;
+    }
+    else if (IPPacket->Type == IP_ADDRESS_V6 && IPPacket->HeaderSize >= sizeof(IPv6_HEADER))
+    {
+        Info.Ttl = ((PIPv6_HEADER)IPPacket->Header)->HopLimit;
+        Info.Tos = (UCHAR)(DN2H(((PIPv6_HEADER)IPPacket->Header)->VTF) >> 20);
+    }
+    else
+    {
+        Info.Ttl = 0;
+        Info.Tos = 0;
+    }
     Info.InterfaceIndex = Interface ? Interface->Index : 0;
 
     LockObject(AddrFile);
@@ -451,7 +572,7 @@ NTSTATUS DGReceiveDatagram(
                                         BufferData, ReceiveLength, ReturnInfo);
         UnlockObject(AddrFile);
 
-        Status = Queued->DataSize > ReceiveLength ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+        Status = Queued->DataSize > ReceiveLength ? STATUS_BUFFER_OVERFLOW : Queued->Status;
         ExFreePoolWithTag(Queued, DATAGRAM_QUEUE_TAG);
         return Status;
     }

@@ -12,12 +12,12 @@
 
 #include <ntoskrnl.h>
 #if defined(_M_ARM64)
-#include <reactos/cpuaudit.h>
+#include <libernt/cpuaudit.h>
 #endif
 #define NDEBUG
 #include <debug.h>
 #include <arm64pl011.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 
 /* HAL extension: not yet declared in public headers for ARM64 */
 extern ULONG FASTCALL HalGetInterruptSource(VOID);
@@ -182,6 +182,7 @@ static volatile LONG KiArm64ClockOwnerState = KI_ARM64_CLOCK_STATE(0, KI_ARM64_C
 static volatile LONG KiArm64DynamicTickEnabled;
 static ULONGLONG KiArm64ClockOwnerCounter;
 static ULONGLONG KiArm64ClockOwnerRemainder;
+static ULONGLONG KiArm64ClockStopCounter;
 static KDPC KiArm64ClockDeadlineDpc[MAXIMUM_PROCESSORS];
 
 /* Include nested and secondary dispatches in interrupt-object rundown. */
@@ -572,6 +573,7 @@ static __inline VOID KiArm64WriteTimerCompare(ULONGLONG Value)
         ARM64_WRITE_SYSREG(CNTV_CVAL_EL0, Value);
     else
         ARM64_WRITE_SYSREG(CNTP_CVAL_EL0, Value);
+    ARM64_ISB();
 }
 
 static __inline VOID KiArm64WriteCntpCtl(ULONG v)
@@ -617,6 +619,57 @@ BOOLEAN
 KiArm64ProfilingActive(VOID)
 {
     return ReadPointerNoFence((PVOID const volatile *)&KiProfileSourceListHead.Flink) != &KiProfileSourceListHead;
+}
+
+VOID
+NTAPI
+KiArm64StopClockAccounting(VOID)
+{
+    ASSERT(KeGetCurrentIrql() == HIGH_LEVEL);
+    ASSERT((ARM64_READ_SYSREG(DAIF) & ARM64_PSTATE_IRQ_MASK) != 0);
+
+    KiArm64ClockStopCounter = KiArm64ReadCounter();
+}
+
+/* The counter ran on while the machine was stopped: move every baseline past the stop so that no processor charges it as clock time */
+VOID
+NTAPI
+KiArm64RestartClockAccounting(
+    _In_ KAFFINITY Processors)
+{
+    ULONGLONG Stopped, Counter;
+    ULONG Cpu, Owner;
+
+    ASSERT(KeGetCurrentIrql() == HIGH_LEVEL);
+    ASSERT((ARM64_READ_SYSREG(DAIF) & ARM64_PSTATE_IRQ_MASK) != 0);
+    ASSERT(KiArm64ClockStopCounter != 0);
+    ASSERT(Processors & KeGetCurrentPrcb()->SetMember);
+
+    Counter = KiArm64ReadCounter();
+    ASSERT(Counter >= KiArm64ClockStopCounter);
+    Stopped = Counter - KiArm64ClockStopCounter;
+    KiArm64ClockStopCounter = 0;
+
+    for (Cpu = 0; Cpu < (ULONG)KeNumberProcessors; Cpu++)
+    {
+        PKI_ARM64_TIMER_STATE TimerState = &KiArm64TimerState[Cpu];
+
+        if ((KiProcessorBlock[Cpu] == NULL) || !(Processors & KiProcessorBlock[Cpu]->SetMember))
+            continue;
+        ASSERT(TimerState->LastCounter + Stopped <= Counter);
+        TimerState->LastCounter += Stopped;
+        if (TimerState->PeriodicDeadline != 0)
+            TimerState->PeriodicDeadline += Stopped;
+    }
+
+    Owner = KI_ARM64_CLOCK_OWNER(ReadAcquire(&KiArm64ClockOwnerState));
+    if ((KiArm64ClockOwnerCounter != 0) && (KiProcessorBlock[Owner] != NULL) &&
+        (Processors & KiProcessorBlock[Owner]->SetMember))
+    {
+        ASSERT(KiArm64ClockOwnerCounter + Stopped <= Counter);
+        KiArm64ClockOwnerCounter += Stopped;
+    }
+    KeMemoryBarrier();
 }
 
 static
@@ -1002,7 +1055,7 @@ KiArm64ClockArmForIdle(
     {
         ASSERT(State == KI_ARM64_CLOCK_STATE(Cpu, KI_ARM64_CLOCK_RUNNING));
         ASSERT(TimerState->Owner);
-        if ((KeActiveProcessors & ~(KiIdleSummary | Prcb->SetMember)) != 0)
+        if ((KeActiveProcessors.Bitmap[0] & ~(KiIdleSummary[0] | Prcb->SetMember)) != 0)
             return;
         Previous = InterlockedCompareExchange(&KiArm64ClockOwnerState,
                                               KI_ARM64_CLOCK_STATE(Cpu, KI_ARM64_CLOCK_ARMING),
@@ -1102,7 +1155,7 @@ KiArm64ClockResumeFromIdle(
         KiUpdateClockTime(Prcb, KiArm64TakeClockOwnerIncrement(KiArm64ReadCounter()));
     }
     if (Ticks != 0)
-        KiUpdateRunTime(&TrapFrame, DISPATCH_LEVEL, Ticks);
+        KiUpdateIdleRunTime(&TrapFrame, Ticks);
     else
         Prcb->InterruptCount++;
     KiArm64ArmPeriodicClock(TimerState, KiArm64ReadCounter(), TRUE);
@@ -1492,7 +1545,7 @@ KeReenableTimerInterrupt(VOID)
     KiArm64StartLocalTimer();
     ASSERT(KeGetCurrentProcessorNumber() == 0);
     if (InterlockedExchange(&KiArm64DynamicTickEnabled, 1) == 0)
-        DPRINT1("[clock] Dynamic tick enabled: idle processors stop their clock interrupt, the clock owner sleeps up to %I64u ms\n",
+        DPRINT("[clock] Dynamic tick enabled: idle processors stop their clock interrupt, the clock owner sleeps up to %I64u ms\n",
                 KI_ARM64_MAXIMUM_IDLE_CLOCK_INTERVAL / 10000);
 }
 
@@ -1939,45 +1992,6 @@ KiArm64SynchronizeInterruptChain(_In_ PKINTERRUPT Interrupt, _In_ BOOLEAN Connec
     KfLowerIrql(OldIrql);
 }
 
-VOID
-NTAPI
-KeInitializeInterrupt(IN PKINTERRUPT Interrupt,
-                      IN PKSERVICE_ROUTINE ServiceRoutine,
-                      IN PVOID ServiceContext,
-                      IN PKSPIN_LOCK SpinLock,
-                      IN ULONG Vector,
-                      IN KIRQL Irql,
-                      IN KIRQL SynchronizeIrql,
-                      IN KINTERRUPT_MODE InterruptMode,
-                      IN BOOLEAN ShareVector,
-                      IN CHAR ProcessorNumber,
-                      IN BOOLEAN FloatingSave)
-{
-    Interrupt->Type = InterruptObject;
-    Interrupt->Size = sizeof(KINTERRUPT);
-    if (!SpinLock) SpinLock = &Interrupt->SpinLock;
-    KeInitializeSpinLock(&Interrupt->SpinLock);
-
-    Interrupt->ServiceRoutine = ServiceRoutine;
-    Interrupt->ServiceContext = ServiceContext;
-    Interrupt->ActualLock = SpinLock;
-    Interrupt->Vector = Vector;
-    Interrupt->Irql = Irql;
-    Interrupt->SynchronizeIrql = SynchronizeIrql;
-    Interrupt->Mode = InterruptMode;
-    Interrupt->ShareVector = ShareVector;
-    Interrupt->Number = ProcessorNumber;
-    Interrupt->FloatingSave = FloatingSave;
-
-    Interrupt->TickCount = 0;
-    Interrupt->Connected = FALSE;
-    Interrupt->ServiceCount = 0;
-    Interrupt->DispatchCount = 0;
-    Interrupt->DispatchAddress = NULL;
-
-    InitializeListHead(&Interrupt->InterruptListEntry);
-}
-
 static
 BOOLEAN
 KiArm64ConnectInterrupt(IN PKINTERRUPT Interrupt)
@@ -2103,24 +2117,6 @@ Done:
     if (Connected) KiArm64WaitForForeignDispatch();
     if (RestoreAffinity) KeRevertToUserAffinityThreadEx(PreviousAffinity);
     return Connected;
-}
-
-BOOLEAN
-NTAPI
-KeSynchronizeExecution(IN OUT PKINTERRUPT Interrupt,
-                       IN PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
-                       IN PVOID SynchronizeContext OPTIONAL)
-{
-    BOOLEAN Success;
-    KIRQL OldIrql;
-    if (Interrupt->Irql == PASSIVE_LEVEL)
-        return KiSynchronizePassiveInterrupt(Interrupt, SynchronizeRoutine, SynchronizeContext);
-    OldIrql = KfRaiseIrql(Interrupt->SynchronizeIrql);
-    KeAcquireSpinLockAtDpcLevel(Interrupt->ActualLock);
-    Success = SynchronizeRoutine(SynchronizeContext);
-    KeReleaseSpinLockFromDpcLevel(Interrupt->ActualLock);
-    KeLowerIrql(OldIrql);
-    return Success;
 }
 
 /* Legacy alias retained for parity with other arches */

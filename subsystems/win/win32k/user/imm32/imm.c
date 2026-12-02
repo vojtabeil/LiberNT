@@ -1186,6 +1186,9 @@ ImmSetActiveContext(
         return FALSE;
     }
 
+    if (fActive && IS_CICERO_MODE() && !IS_16BIT_MODE())
+        CtfImmTIMActivate(GetKeyboardLayout(0));
+
     pClientImc = ImmLockClientImc(hIMC);
 
     if (!fActive)
@@ -1371,12 +1374,13 @@ ImmDllInitialize(
             break;
 
         case DLL_THREAD_DETACH:
-            if (!IS_IMM_MODE() || NtCurrentTeb()->Win32ThreadInfo == NULL)
-                return TRUE;
-
-            hKL = GetKeyboardLayout(0);
-            hIMC = (HIMC)NtUserGetThreadState(THREADSTATE_DEFAULTINPUTCONTEXT);
-            Imm32DestroyInputContext(hIMC, hKL, TRUE);
+            if (IS_IMM_MODE() && NtCurrentTeb()->Win32ThreadInfo != NULL)
+            {
+                hKL = GetKeyboardLayout(0);
+                hIMC = (HIMC)NtUserGetThreadState(THREADSTATE_DEFAULTINPUTCONTEXT);
+                Imm32DestroyInputContext(hIMC, hKL, TRUE);
+            }
+            Imm32FreeTLS();
             break;
 
         case DLL_PROCESS_DETACH:

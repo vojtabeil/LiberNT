@@ -14,15 +14,15 @@
 
 **Né de l'amour de l'architecture NT. Compatible Windows® 11, pour amd64, arm64 et riscv64.**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=main-nt10&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=master&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
 [![License: GPL 3.0](https://img.shields.io/badge/License-GPL_3.0-0161B6?style=for-the-badge&logo=gnu&logoColor=white)](#licence)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/BpcKg7FZ2)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/ETvp4kxHDZ)
 [![Matrix](https://img.shields.io/badge/Matrix-%23libernt-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#libernt:matrix.org)
 
 <img src="https://img.shields.io/github/repo-size/LiberNT/LiberNT?style=flat-square&color=blue" alt="Repo Size">
 <img src="https://img.shields.io/github/stars/LiberNT/LiberNT?style=flat-square&color=yellow" alt="Stars">
 <img src="https://img.shields.io/github/forks/LiberNT/LiberNT?style=flat-square&color=lightgrey" alt="Forks">
-<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/main-nt10?style=flat-square&color=green" alt="Last Commit">
+<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/master?style=flat-square&color=green" alt="Last Commit">
 <img src="https://img.shields.io/github/issues/LiberNT/LiberNT?style=flat-square&color=orange" alt="Issues">
 
 <br>
@@ -119,13 +119,11 @@ Chaque compilation de la page [Releases](https://github.com/LiberNT/LiberNT/rele
 
 | Fichier | Ce que c'est |
 | --- | --- |
-| `bootcd-iso-…-<arch>-…zip` | `bootcd.iso`, une image de CD qui lance LiberNT ou démarre l'installation de LiberNT |
+| `LiberNT-…-<arch>-….iso` | `LiberNT.iso`, une image de CD qui lance LiberNT ou démarre l'installation de LiberNT |
 | `LiberNT-img-…-<arch>-…zip` | `LiberNT.img`, un disque où LiberNT est déjà installé |
-| `LiberNT-vhd-…-<arch>-…zip` | `LiberNT.vhd`, le même disque préinstallé pour les machines virtuelles utilisant VHD |
-| `LiberNT-vhdx-…-<arch>-…zip` | `LiberNT.vhdx`, le même disque préinstallé pour Hyper-V génération 2 |
 
 > [!NOTE]
-> Ce sont des compilations Debug réalisées avec Clang par GitHub Actions à partir de la branche `main-nt10`.
+> Ce sont des compilations Debug réalisées avec Clang par GitHub Actions à partir de la branche `master`.
 
 ### Étape 2 : la démarrer
 
@@ -140,7 +138,7 @@ Le moyen le plus rapide d'essayer LiberNT est le disque préinstallé :
 
 ### Étape 3 : installer LiberNT
 
-Démarrez `bootcd.iso` dans une machine virtuelle ou sur un PC, et suivez les instructions de l'**installation de LiberNT**.
+Démarrez `LiberNT.iso` dans une machine virtuelle ou sur un PC, et suivez les instructions de l'**installation de LiberNT**.
 
 Le disque préinstallé contient aussi l'installation de LiberNT. Lancez `C:\<architecture>\libernt.exe`, par exemple `C:\arm64\libernt.exe`, pour installer LiberNT sur un autre disque depuis le système en cours d'exécution.
 
@@ -222,7 +220,7 @@ ninja liberntimg
 
 | Commande | Crée | Pour |
 | --- | --- | --- |
-| `ninja bootcd` | `bootcd.iso` | Installer LiberNT depuis une image de CD, dans une machine virtuelle ou sur un PC. |
+| `ninja liberntiso` | `LiberNT.iso` | Installer LiberNT depuis une image de CD, dans une machine virtuelle ou sur un PC. |
 | `ninja liberntimg` | `LiberNT.img` | Démarrer un disque où LiberNT est déjà installé. Lancez-le dans une machine virtuelle comme QEMU, ou écrivez-le sur une clé USB ou une carte SD. Il démarre en UEFI ou en BIOS. |
 | `ninja liberntvhd` | `LiberNT.vhd`, `LiberNT.vhdx` | Utiliser le même disque préinstallé dans des machines virtuelles : le VHD dans VirtualBox et Hyper-V génération 1, le VHDX dans Hyper-V génération 2, qui n'accepte pas les disques VHD. |
 
@@ -269,7 +267,7 @@ LiberNT/
 
 Signalez les bogues et proposez des fonctions dans les [Issues](https://github.com/LiberNT/LiberNT/issues), et trouvez des guides et des notes dans le [Wiki](https://github.com/LiberNT/LiberNT/wiki).
 
-Consultez [CONTRIBUTING.md](CONTRIBUTING.md) et [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md). Si vous prévoyez une modification importante, posez d'abord la question dans les [Issues](https://github.com/LiberNT/LiberNT/issues) ou sur [Discord](https://discord.gg/BpcKg7FZ2).
+Consultez [CONTRIBUTING.md](CONTRIBUTING.md) et [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md). Si vous prévoyez une modification importante, posez d'abord la question dans les [Issues](https://github.com/LiberNT/LiberNT/issues) ou sur [Discord](https://discord.gg/ETvp4kxHDZ).
 
 > [!WARNING]
 > **Avis juridique :** si vous avez vu du code source propriétaire de Microsoft Windows (notamment, sans s'y limiter, le code source divulgué de Windows NT 3.5, NT 4 et 2000, et le Windows Research Kernel), votre contribution ne sera pas acceptée en raison d'une possible violation du droit d'auteur.
@@ -312,4 +310,4 @@ LiberNT est développé par les **contributeurs de LiberNT** ; il a été lanc�
 - [Site web](https://libernt.com)
 - [Télécharger la dernière compilation](https://github.com/LiberNT/LiberNT/releases)
 - [Wiki](https://github.com/LiberNT/LiberNT/wiki)
-- Discutez sur [Discord](https://discord.gg/BpcKg7FZ2) ou sur [Matrix](https://matrix.to/#/#libernt:matrix.org)
+- Discutez sur [Discord](https://discord.gg/ETvp4kxHDZ) ou sur [Matrix](https://matrix.to/#/#libernt:matrix.org)

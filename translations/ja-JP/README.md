@@ -14,15 +14,15 @@
 
 **NT アーキテクチャへの愛から生まれました。Windows® 11 互換、amd64・arm64・riscv64 対応。**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=main-nt10&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=master&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
 [![License: GPL 3.0](https://img.shields.io/badge/License-GPL_3.0-0161B6?style=for-the-badge&logo=gnu&logoColor=white)](#ライセンス)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/BpcKg7FZ2)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/ETvp4kxHDZ)
 [![Matrix](https://img.shields.io/badge/Matrix-%23libernt-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#libernt:matrix.org)
 
 <img src="https://img.shields.io/github/repo-size/LiberNT/LiberNT?style=flat-square&color=blue" alt="Repo Size">
 <img src="https://img.shields.io/github/stars/LiberNT/LiberNT?style=flat-square&color=yellow" alt="Stars">
 <img src="https://img.shields.io/github/forks/LiberNT/LiberNT?style=flat-square&color=lightgrey" alt="Forks">
-<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/main-nt10?style=flat-square&color=green" alt="Last Commit">
+<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/master?style=flat-square&color=green" alt="Last Commit">
 <img src="https://img.shields.io/github/issues/LiberNT/LiberNT?style=flat-square&color=orange" alt="Issues">
 
 <br>
@@ -119,13 +119,11 @@ LiberNT は最新のハードウェアとプラットフォームを NT アー�
 
 | ファイル | 内容 |
 | --- | --- |
-| `bootcd-iso-…-<arch>-…zip` | `bootcd.iso`。LiberNT を実行するか、LiberNT セットアップを起動する CD イメージ |
+| `LiberNT-…-<arch>-….iso` | `LiberNT.iso`。LiberNT を実行するか、LiberNT セットアップを起動する CD イメージ |
 | `LiberNT-img-…-<arch>-…zip` | `LiberNT.img`。LiberNT がインストール済みのディスク |
-| `LiberNT-vhd-…-<arch>-…zip` | `LiberNT.vhd`。VHD ベースの仮想マシン向けの、同じプリインストール済みディスク |
-| `LiberNT-vhdx-…-<arch>-…zip` | `LiberNT.vhdx`。Hyper-V 第 2 世代向けの、同じプリインストール済みディスク |
 
 > [!NOTE]
-> これらは、GitHub Actions が `main-nt10` ブランチから作成した Clang の Debug ビルドです。
+> これらは、GitHub Actions が `master` ブランチから作成した Clang の Debug ビルドです。
 
 ### ステップ 2: 起動する
 
@@ -140,7 +138,7 @@ LiberNT を最も手早く試せるのは、プリインストール済みディ
 
 ### ステップ 3: LiberNT をインストールする
 
-仮想マシンまたは PC で `bootcd.iso` を起動し、**LiberNT セットアップ**の指示に従います。
+仮想マシンまたは PC で `LiberNT.iso` を起動し、**LiberNT セットアップ**の指示に従います。
 
 プリインストール済みディスクにも LiberNT セットアップが入っています。実行中のシステムから別のディスクに LiberNT をインストールするには、`C:\<アーキテクチャ>\libernt.exe`（たとえば `C:\arm64\libernt.exe`）を実行します。
 
@@ -222,7 +220,7 @@ ninja liberntimg
 
 | コマンド | 作成されるもの | 用途 |
 | --- | --- | --- |
-| `ninja bootcd` | `bootcd.iso` | 仮想マシンまたは PC で、CD イメージから LiberNT をインストールする。 |
+| `ninja liberntiso` | `LiberNT.iso` | 仮想マシンまたは PC で、CD イメージから LiberNT をインストールする。 |
 | `ninja liberntimg` | `LiberNT.img` | LiberNT がインストール済みのディスクを起動する。QEMU などの仮想マシンで起動するか、USB ドライブや SD カードに書き込みます。UEFI と BIOS のどちらでも起動します。 |
 | `ninja liberntvhd` | `LiberNT.vhd`、`LiberNT.vhdx` | 同じプリインストール済みディスクを仮想マシンで使う。VHD は VirtualBox と Hyper-V 第 1 世代で、VHDX は VHD ディスクを受け付けない Hyper-V 第 2 世代で使います。 |
 
@@ -269,7 +267,7 @@ LiberNT/
 
 バグの報告や機能の提案は [Issues](https://github.com/LiberNT/LiberNT/issues) で、ガイドやメモは [Wiki](https://github.com/LiberNT/LiberNT/wiki) で見つけられます。
 
-[CONTRIBUTING.md](CONTRIBUTING.md) と [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md) を参照してください。大きな変更を計画している場合は、先に [Issues](https://github.com/LiberNT/LiberNT/issues) または [Discord](https://discord.gg/BpcKg7FZ2) で相談してください。
+[CONTRIBUTING.md](CONTRIBUTING.md) と [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md) を参照してください。大きな変更を計画している場合は、先に [Issues](https://github.com/LiberNT/LiberNT/issues) または [Discord](https://discord.gg/ETvp4kxHDZ) で相談してください。
 
 > [!WARNING]
 > **法的注意事項:** Microsoft Windows のプロプライエタリなソースコード（流出した Windows NT 3.5、NT 4、2000 のソースコードや Windows Research Kernel を含みますが、これらに限りません）を見たことがある場合、著作権侵害のおそれがあるため、あなたの貢献は受け付けられません。
@@ -312,4 +310,4 @@ LiberNT は **LiberNT コントリビューター**によって開発されて�
 - [ウェブサイト](https://libernt.com)
 - [最新のビルドをダウンロード](https://github.com/LiberNT/LiberNT/releases)
 - [Wiki](https://github.com/LiberNT/LiberNT/wiki)
-- [Discord](https://discord.gg/BpcKg7FZ2) または [Matrix](https://matrix.to/#/#libernt:matrix.org) でチャット
+- [Discord](https://discord.gg/ETvp4kxHDZ) または [Matrix](https://matrix.to/#/#libernt:matrix.org) でチャット

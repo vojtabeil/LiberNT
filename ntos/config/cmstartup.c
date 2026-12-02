@@ -217,6 +217,19 @@ CmpWriteNumberAsString(
     CmpWriteStringValue(KeyHandle, ValueName, &Text);
 }
 
+static
+VOID
+CmpWriteDwordValue(
+    _In_ HANDLE KeyHandle,
+    _In_ PCWSTR ValueName,
+    _In_ ULONG Value)
+{
+    UNICODE_STRING Name;
+
+    RtlInitUnicodeString(&Name, ValueName);
+    ZwSetValueKey(KeyHandle, &Name, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
 /* The hive owns every string it holds, because it outlives this routine */
 static
 VOID
@@ -853,12 +866,11 @@ CmpSetSystemValues(
  * What the system says about itself: the version the rest of the world reads
  * out of the software hive.
  */
+static
 VOID
-NTAPI
-CmpSetVersionData(VOID)
+CmpWriteVersionData(
+    _In_ PCUNICODE_STRING VersionPath)
 {
-    UNICODE_STRING VersionPath = RTL_CONSTANT_STRING(
-        L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     UNICODE_STRING KernelType = RTL_CONSTANT_STRING(CMP_KERNEL_TYPE);
     UNICODE_STRING BuildLab;
     UNICODE_STRING Minor;
@@ -869,7 +881,7 @@ CmpSetVersionData(VOID)
     HANDLE KeyHandle;
     NTSTATUS Status;
 
-    Status = CmpCreateStartupKey(&VersionPath,
+    Status = CmpCreateStartupKey(VersionPath,
                                  REG_OPTION_NON_VOLATILE,
                                  &KeyHandle);
     if (!NT_SUCCESS(Status)) return;
@@ -892,6 +904,8 @@ CmpSetVersionData(VOID)
 
     CmpWriteNumberAsString(KeyHandle, L"CurrentBuildNumber", NtBuildNumber);
     CmpWriteNumberAsString(KeyHandle, L"CurrentBuild", NtBuildNumber);
+    CmpWriteDwordValue(KeyHandle, L"CurrentMajorVersionNumber", NtMajorVersion);
+    CmpWriteDwordValue(KeyHandle, L"CurrentMinorVersionNumber", NtMinorVersion);
     CmpWriteStringValue(KeyHandle, L"CurrentType", &KernelType);
 
     RtlInitAnsiString(&Narrow, NtBuildLab);
@@ -910,6 +924,21 @@ CmpSetVersionData(VOID)
     CmpWriteStringValue(KeyHandle, L"SystemRoot", &NtSystemRoot);
 
     ZwClose(KeyHandle);
+}
+
+VOID
+NTAPI
+CmpSetVersionData(VOID)
+{
+    UNICODE_STRING VersionPath = RTL_CONSTANT_STRING(
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    UNICODE_STRING Wow64VersionPath = RTL_CONSTANT_STRING(
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion");
+
+    CmpWriteVersionData(&VersionPath);
+
+    /* 32-bit programs read their own view of this key, which is not shared */
+    if (sizeof(PVOID) == sizeof(ULONGLONG)) CmpWriteVersionData(&Wow64VersionPath);
 }
 
 static
@@ -972,6 +1001,26 @@ CmpMarkPerformanceKeys(VOID)
     }
 }
 
+static
+VOID
+CmpMachineHiveNotLoaded(
+    _In_ PCUNICODE_STRING HiveName,
+    _In_ NTSTATUS Status)
+{
+    ASSERT(!NT_SUCCESS(Status));
+
+    /* Text-mode setup boots with the system hive alone */
+    if (ExpInTextModeSetup) return;
+
+    DPRINT1("CM: machine hive %wZ could not be loaded (0x%08lx)\n", HiveName, Status);
+
+#if DBG
+    KeBugCheckEx(BAD_SYSTEM_CONFIG_INFO, 0, 0, 0, (ULONG_PTR)Status);
+#else
+    /* FIXME: release builds go on without the hive instead of stopping with BAD_SYSTEM_CONFIG_INFO */
+#endif
+}
+
 /*
  * Reads in every hive the machine is made of that is not already in memory.
  * Only possible once a file system is running, so it is asked for again from
@@ -1029,7 +1078,11 @@ CmpInitializeHiveList(VOID)
                                      &Allocate,
                                      CM_CHECK_REGISTRY_VALIDATE_HIVE |
                                      CM_CHECK_REGISTRY_PURGE_VOLATILES);
-        if (!NT_SUCCESS(Status)) continue;
+        if (!NT_SUCCESS(Status))
+        {
+            CmpMachineHiveNotLoaded(&HiveName, Status);
+            continue;
+        }
 
         Hive->Flags |= Entry->CmHiveFlags;
         Entry->CmHive = Hive;
@@ -1043,6 +1096,7 @@ CmpInitializeHiveList(VOID)
         {
             Entry->CmHive = NULL;
             CmpDestroyHive(Hive);
+            CmpMachineHiveNotLoaded(&HiveName, Status);
             continue;
         }
 
@@ -1052,6 +1106,13 @@ CmpInitializeHiveList(VOID)
 
         CmpAddToHiveFileList(Hive);
         CmpNotifyMachineHiveLoaded(&HiveName, Hive);
+    }
+
+    for (i = 0; i < CM_NUMBER_OF_MACHINE_HIVES; i++)
+    {
+        ASSERT(ExpInTextModeSetup ||
+               CmpMachineHiveList[i].BaseName == NULL ||
+               CmpMachineHiveList[i].CmHive != NULL);
     }
 
     /* Published only once every hive is in place, so the unlocked fast path above cannot see a half-built list */

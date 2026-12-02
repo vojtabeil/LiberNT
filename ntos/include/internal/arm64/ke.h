@@ -10,6 +10,8 @@
 #define KI_DPC_TARGET_PROCESSOR_OFFSET 0x800
 
 #define KI_EMULATED_USER_MACHINE IMAGE_FILE_MACHINE_AMD64
+/* Windows 11 ARM64 spends about 960 ns on a yield with nothing to run, and spin loops are sized on it */
+#define KI_EMPTY_YIELD_STALL_NS 700
 #define KI_EMULATED_USER_SYSTEM_DLL NULL
 #define KiEmulationProcessorArchitecture(Process) \
     ((PsWow64GetProcessMachine(Process) == IMAGE_FILE_MACHINE_I386) ? PROCESSOR_ARCHITECTURE_INTEL : PROCESSOR_ARCHITECTURE_ARM)
@@ -41,8 +43,13 @@
 
 /* TLBI VA operands carry VA[55:12] in bits [43:0]. */
 #define KI_ARM64_TLBI_VA_MASK 0x00000FFFFFFFFFFFULL
-/* TCR_EL1.AS is clear, so the implemented process tag is TTBR1[55:48]. */
-#define KI_ARM64_TLBI_ASID_MASK 0x00FF000000000000ULL
+/* The process tag is TTBR1[63:48]; with TCR_EL1.AS clear its upper byte is zero. */
+#define KI_ARM64_TLBI_ASID_MASK 0xFFFF000000000000ULL
+#define KI_ARM64_TLBI_USER_ASID (1ULL << 48)
+
+extern BOOLEAN KiArm64KvaShadow;
+
+#define KI_ARM64_IDLE_POLLING 2
 
 #define ARM64_SYNC_BARRIER() do { __dmb(_ARM64_BARRIER_SY); __isb(_ARM64_BARRIER_SY); } while (0)
 
@@ -50,6 +57,7 @@
 #define ARM64_PSTATE_IRQ_MASK         0x080UL
 #define ARM64_PSTATE_FIQ_MASK         0x040UL
 #define ARM64_PSTATE_SSBS             0x1000UL
+#define ARM64_PSTATE_CONTEXT_USER     0xF0200000UL
 
 #ifndef KI_MAX_NUMA_NODES
 #define KI_MAX_NUMA_NODES MAXIMUM_PROCESSORS
@@ -167,6 +175,55 @@ KeInvalidateTlbEntry(
 }
 
 FORCEINLINE
+BOOLEAN
+KiArm64IdleProcessorNeedsWake(
+    _In_ PKPRCB Prcb)
+{
+    /* Pairs with the barrier after the idle loop publishes or retracts its awake state */
+    ARM64_DMB(ISH);
+    return ReadNoFence(&Prcb->Sleeping) != KI_ARM64_IDLE_POLLING;
+}
+
+#define KiArchIdleProcessorNeedsWake(Prcb) KiArm64IdleProcessorNeedsWake(Prcb)
+#define KiArchIdleLoopPollsForWork() FALSE
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+ExArm64PostHalInitSystemPhase0(VOID);
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+ExArm64PostHalInitSystemPhase1(VOID);
+
+#define ExArchPostHalInitSystemPhase0() ExArm64PostHalInitSystemPhase0()
+#define ExArchPostHalInitSystemPhase1() ExArm64PostHalInitSystemPhase1()
+
+/* ELR already points at the BRK instruction */
+#define KI_BREAKPOINT_PC_ADJUST 0
+#define KiArchExceptionContextFlags(PreviousMode) ((VOID)(PreviousMode), (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS))
+#define KI_CALLOUT_STACK_RESERVE 16
+
+VOID
+KiArm64FinishExceptionContext(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _Inout_ PCONTEXT Context);
+#define KiArchFinishExceptionContext(TrapFrame, Context) KiArm64FinishExceptionContext(TrapFrame, Context)
+
+BOOLEAN
+KiArm64LastChanceKernelDebugger(
+    _In_ PEXCEPTION_RECORD ExceptionRecord,
+    _Inout_ PCONTEXT Context);
+#define KiArchLastChanceKernelDebugger(ExceptionRecord, Context) KiArm64LastChanceKernelDebugger(ExceptionRecord, Context)
+
+VOID
+KiArm64PrepareUserBreakpoint(
+    _Inout_ PEXCEPTION_RECORD ExceptionRecord,
+    _Inout_ PKTRAP_FRAME TrapFrame);
+#define KiArchPrepareUserBreakpoint(ExceptionRecord, TrapFrame) KiArm64PrepareUserBreakpoint(ExceptionRecord, TrapFrame)
+
+FORCEINLINE
 ULONG64
 KiArm64CurrentTlbAsid(VOID)
 {
@@ -189,6 +246,8 @@ KiArm64InvalidateUserTlbEntry(
     if (Asid != 0)
     {
         ARM64_TLBI(VAE1IS, Operand);
+        if (KiArm64KvaShadow)
+            ARM64_TLBI(VAE1IS, Operand | KI_ARM64_TLBI_USER_ASID);
     }
     else
     {
@@ -266,6 +325,8 @@ KiArm64InvalidateUserTlbRange(
     if (PageCount >= KI_ARM64_TLBI_RANGE_FULL_THRESHOLD)
     {
         ARM64_TLBI(ASIDE1IS, Asid);
+        if (KiArm64KvaShadow)
+            ARM64_TLBI(ASIDE1IS, Asid | KI_ARM64_TLBI_USER_ASID);
     }
     else
     {
@@ -274,6 +335,8 @@ KiArm64InvalidateUserTlbRange(
         for (Index = 0; Index < PageCount; Index++, Operand++)
         {
             ARM64_TLBI(VAE1IS, Operand);
+            if (KiArm64KvaShadow)
+                ARM64_TLBI(VAE1IS, Operand | KI_ARM64_TLBI_USER_ASID);
         }
     }
 
@@ -291,6 +354,8 @@ KeFlushProcessTb(VOID)
     if (Asid != 0)
     {
         ARM64_TLBI(ASIDE1IS, Asid);
+        if (KiArm64KvaShadow)
+            ARM64_TLBI(ASIDE1IS, Asid | KI_ARM64_TLBI_USER_ASID);
     }
     else
     {
@@ -390,14 +455,37 @@ KiResolveUserDispatcherAddress(
 /*
  * The TTBR masks isolate translation-table bases from tagged TTBR values.
  * TTBR1 retains bit 11 because T1SZ=17 selects the upper 256-entry half of the
- * shared L0 page. TCR.A1=1 is forced on every CPU, so the current 8-bit ASID
- * is selected from TTBR1_EL1[55:48]. Mirror the tag in TTBR0_EL1 as NT does,
+ * shared L0 page. TCR.A1=1 is forced on every CPU, so the current ASID is
+ * selected from TTBR1_EL1[63:48] (8 bits unless TCR.AS). Mirror the tag in TTBR0_EL1 as NT does,
  * even though A1 makes the TTBR0 copy architecturally inactive. User and
  * process-local leaf descriptors are nG; shared kernel leaves remain global.
  */
 #define KI_ARM64_TTBR_ADDR_MASK   0x0000FFFFFFFFF000ULL
 #define KI_ARM64_TTBR1_ADDR_MASK  0x0000FFFFFFFFF800ULL
 #define KI_ARM64_TTBR_ASID_SHIFT  48
+
+extern ULONGLONG KiArm64EmptyUserRootPhysical;
+
+VOID
+NTAPI
+KiArm64InitializeBranchPredictorHardening(VOID);
+
+VOID
+NTAPI
+KiArm64InitializeAsidSpace(
+    _In_ ULONG AsidBits);
+
+VOID
+NTAPI
+KiArm64EnableKvaShadow(VOID);
+
+BOOLEAN
+NTAPI
+KiArm64CpuNeedsKvaShadow(VOID);
+
+VOID
+NTAPI
+KiArm64NoteKvaShadowNeed(VOID);
 
 FORCEINLINE
 ULONGLONG
@@ -421,7 +509,7 @@ VOID
 KiArm64WriteUserTtbr(
     _In_ ULONGLONG UserDirectoryBase,
     _In_ ULONGLONG KernelRootBase,
-    _In_ UCHAR Asid,
+    _In_ USHORT Asid,
     _In_ BOOLEAN FlushAll)
 {
     /*
@@ -441,9 +529,13 @@ KiArm64WriteUserTtbr(
     ARM64_DAIFSET(0xF);
 
     ARM64_DSB(ISHST);
-    ARM64_WRITE_SYSREG(TTBR0_EL1, TaggedUserRoot);
-    ARM64_ISB();
+    ASSERT(KiArm64EmptyUserRootPhysical != 0);
+    if (KiArm64EmptyUserRootPhysical != 0)
+    {
+        ARM64_WRITE_SYSREG(TTBR0_EL1, KiArm64EmptyUserRootPhysical);
+    }
     ARM64_WRITE_SYSREG(TTBR1_EL1, TaggedKernelRoot);
+    ARM64_WRITE_SYSREG(TTBR0_EL1, TaggedUserRoot);
     ARM64_ISB();
 
     if (FlushAll)
@@ -827,6 +919,15 @@ KiArm64RefreshProcessorRunTime(
 
 VOID
 NTAPI
+KiArm64StopClockAccounting(VOID);
+
+VOID
+NTAPI
+KiArm64RestartClockAccounting(
+    _In_ KAFFINITY Processors);
+
+VOID
+NTAPI
 KiArm64QueryClockTickBaseline(
     _Out_ PLARGE_INTEGER Counter,
     _Out_ PULONGLONG Remainder);
@@ -909,6 +1010,7 @@ typedef struct _ARM64_CPU_FEATURES
     ULONG HaEnabled:1;          /* TCR_EL1.HA committed by BSP                   */
     ULONG HdEnabled:1;          /* TCR_EL1.HD committed (DBM hardware dirty)     */
     ULONG SsbsSupported:1;
+    ULONG Lse2Supported:4;
     ULONG DcacheLineSize;       /* CTR_EL0.DminLine decoded in bytes             */
     ULONG IcacheLineSize;       /* CTR_EL0.IminLine decoded in bytes             */
 } ARM64_CPU_FEATURES;
@@ -1181,6 +1283,8 @@ VOID KiReportCpuFeatures(IN PKPRCB Prcb);
 #define KI_DPC_NORMAL_DPC_PRESENT          0x00000010L
 #define KI_DPC_THREAD_ACTIVE               0x00010000L
 #define KI_DPC_THREAD_REQUESTED            0x00020000L
+
+#define KI_ARCH_DPC_REQUEST_STATE
 
 FORCEINLINE
 BOOLEAN

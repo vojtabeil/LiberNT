@@ -21,12 +21,14 @@ typedef struct _NWIFI_SYNC_OID_CONTEXT
     NDIS_STATUS Status;
 } NWIFI_SYNC_OID_CONTEXT, *PNWIFI_SYNC_OID_CONTEXT;
 
+static
 NDIS_STATUS
-NwifiDoRequestEx(
+NwifiIssueRequest(
     _In_ PNWIFI_ADAPTER Adapter,
     _In_ NDIS_REQUEST_TYPE RequestType,
     _In_ NDIS_OID Oid,
     _Inout_ PVOID Buffer,
+    _In_ ULONG InputLength,
     _In_ ULONG Length,
     _Out_opt_ PULONG BytesProcessed,
     _Out_opt_ PULONG BytesNeeded)
@@ -37,6 +39,7 @@ NwifiDoRequestEx(
 
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
     ASSERT(Adapter->FilterHandle != NULL);
+    ASSERT(RequestType == NdisRequestMethod || InputLength == Length);
 
     RtlZeroMemory(&Context, sizeof(Context));
     Context.Signature = NWIFI_SYNC_OID_SIGNATURE;
@@ -58,7 +61,7 @@ NwifiDoRequestEx(
     {
         Request->DATA.METHOD_INFORMATION.Oid = Oid;
         Request->DATA.METHOD_INFORMATION.InformationBuffer = Buffer;
-        Request->DATA.METHOD_INFORMATION.InputBufferLength = Length;
+        Request->DATA.METHOD_INFORMATION.InputBufferLength = InputLength;
         Request->DATA.METHOD_INFORMATION.OutputBufferLength = Length;
     }
     else
@@ -101,6 +104,34 @@ NwifiDoRequestEx(
     }
 
     return Status;
+}
+
+NDIS_STATUS
+NwifiDoRequestEx(
+    _In_ PNWIFI_ADAPTER Adapter,
+    _In_ NDIS_REQUEST_TYPE RequestType,
+    _In_ NDIS_OID Oid,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG Length,
+    _Out_opt_ PULONG BytesProcessed,
+    _Out_opt_ PULONG BytesNeeded)
+{
+    return NwifiIssueRequest(Adapter, RequestType, Oid, Buffer, Length, Length, BytesProcessed, BytesNeeded);
+}
+
+NDIS_STATUS
+NwifiDoMethodRequest(
+    _In_ PNWIFI_ADAPTER Adapter,
+    _In_ NDIS_OID Oid,
+    _Inout_updates_bytes_(OutputLength) PVOID Buffer,
+    _In_ ULONG InputLength,
+    _In_ ULONG OutputLength,
+    _Out_ PULONG BytesWritten,
+    _Out_ PULONG BytesNeeded)
+{
+    ASSERT(InputLength <= OutputLength);
+
+    return NwifiIssueRequest(Adapter, NdisRequestMethod, Oid, Buffer, InputLength, OutputLength, BytesWritten, BytesNeeded);
 }
 
 NDIS_STATUS
@@ -236,7 +267,7 @@ NwifiFilterAttach(
     if (AttachParameters->MiniportMediaType != NdisMediumNative802_11)
         return NDIS_STATUS_NOT_SUPPORTED;
 
-    DPRINT1("NWIFI: attaching to '%wZ'\n", AttachParameters->BaseMiniportName);
+    DPRINT("NWIFI: attaching to '%wZ'\n", AttachParameters->BaseMiniportName);
 
     Adapter = (PNWIFI_ADAPTER)NwifiAllocate(sizeof(NWIFI_ADAPTER));
     if (Adapter == NULL)
@@ -244,6 +275,7 @@ NwifiFilterAttach(
 
     InitializeListHead(&Adapter->Link);
     NdisAllocateSpinLock(&Adapter->DataLock);
+    ExInitializeRundownProtection(&Adapter->Rundown);
     Adapter->FilterHandle = NdisFilterHandle;
     Adapter->State = NwifiStatePaused;
     Adapter->CurrentLookahead = ETH_MAX_FRAME;
@@ -295,14 +327,14 @@ NwifiFilterDetach(
     DPRINT1("NWIFI: detaching interface %u\n", Adapter->InterfaceIndex);
 
     Adapter->State = NwifiStateHalting;
-    if (Adapter->Announced)
-        NwifiMsmInterfaceRemoval(Adapter);
-    NwifiMsmDestroy(Adapter);
-
     NdisAcquireSpinLock(&gNwifi.AdapterLock);
     RemoveEntryList(&Adapter->Link);
     NdisReleaseSpinLock(&gNwifi.AdapterLock);
+    ExWaitForRundownProtectionRelease(&Adapter->Rundown);
 
+    if (Adapter->Announced)
+        NwifiMsmInterfaceRemoval(Adapter);
+    NwifiMsmDestroy(Adapter);
     NwifiDestroyAdapter(Adapter);
 }
 
@@ -341,7 +373,7 @@ NwifiPrepareLowerAdapter(
     if (Status != NDIS_STATUS_SUCCESS)
         DPRINT1("NWIFI: set lower packet filter failed 0x%08X\n", Status);
 
-    DPRINT1("NWIFI: interface %u MAC %02x:%02x:%02x:%02x:%02x:%02x ready\n",
+    DPRINT("NWIFI: interface %u MAC %02x:%02x:%02x:%02x:%02x:%02x ready\n",
             Adapter->InterfaceIndex,
             Adapter->MacAddress[0], Adapter->MacAddress[1], Adapter->MacAddress[2],
             Adapter->MacAddress[3], Adapter->MacAddress[4], Adapter->MacAddress[5]);

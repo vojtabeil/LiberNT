@@ -10,6 +10,8 @@ list(APPEND SOURCE
     pseh.c
     pseh_cpp.cpp
     psehtest2.c
+    seh_context.c
+    setjmp_align.c
     testlist.c)
 
 add_executable(compiler_apitest ${SOURCE})

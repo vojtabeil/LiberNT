@@ -3021,6 +3021,13 @@ REnumDependentServicesW(
         goto Done;
 
     /* If buffer size is less than the bytes needed or pointer is null */
+    /* No dependent services: nothing to return, and no buffer is needed (as on Windows) */
+    if (dwServicesReturned == 0)
+    {
+        *pcbBytesNeeded = 0;
+        goto Done;
+    }
+
     if ((!lpServices) || (cbBufSize < *pcbBytesNeeded))
     {
         dwError = ERROR_MORE_DATA;
@@ -3327,28 +3334,32 @@ RQueryServiceConfigW(
                         &lpDependencies,
                         &dwDependenciesLength);
 
-    dwRequiredSize = sizeof(QUERY_SERVICE_CONFIGW);
+    dwRequiredSize = ALIGN_UP_BY(sizeof(QUERY_SERVICE_CONFIGW), sizeof(PVOID));
 
     if (lpImagePath != NULL)
         dwRequiredSize += (DWORD)((wcslen(lpImagePath) + 1) * sizeof(WCHAR));
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if ((lpService->lpGroup != NULL) && (lpService->lpGroup->lpGroupName != NULL))
         dwRequiredSize += (DWORD)((wcslen(lpService->lpGroup->lpGroupName) + 1) * sizeof(WCHAR));
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if (lpDependencies != NULL)
         dwRequiredSize += dwDependenciesLength * sizeof(WCHAR);
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if (lpServiceStartName != NULL)
         dwRequiredSize += (DWORD)((wcslen(lpServiceStartName) + 1) * sizeof(WCHAR));
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if (lpService->lpDisplayName != NULL)
         dwRequiredSize += (DWORD)((wcslen(lpService->lpDisplayName) + 1) * sizeof(WCHAR));
     else
@@ -3365,7 +3376,8 @@ RQueryServiceConfigW(
         lpServiceConfig->dwErrorControl = lpService->dwErrorControl;
         lpServiceConfig->dwTagId = lpService->dwTag;
 
-        lpStr = (LPWSTR)(lpServiceConfig + 1);
+        ASSERT(((ULONG_PTR)lpServiceConfig & (sizeof(PVOID) - 1)) == 0);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpServiceConfig + 1, sizeof(PVOID));
 
         /* Append the image path */
         if (lpImagePath != NULL)
@@ -3378,7 +3390,7 @@ RQueryServiceConfigW(
         }
 
         lpServiceConfig->lpBinaryPathName = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
-        lpStr += (wcslen(lpStr) + 1);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr + wcslen(lpStr) + 1, sizeof(PVOID));
 
         /* Append the group name */
         if ((lpService->lpGroup != NULL) && (lpService->lpGroup->lpGroupName != NULL))
@@ -3391,7 +3403,7 @@ RQueryServiceConfigW(
         }
 
         lpServiceConfig->lpLoadOrderGroup = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
-        lpStr += (wcslen(lpStr) + 1);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr + wcslen(lpStr) + 1, sizeof(PVOID));
 
         /* Append Dependencies */
         if (lpDependencies != NULL)
@@ -3402,14 +3414,16 @@ RQueryServiceConfigW(
         }
         else
         {
-            *lpStr = 0;
+            lpStr[0] = 0;
+            lpStr[1] = 0;
         }
 
         lpServiceConfig->lpDependencies = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
         if (lpDependencies != NULL)
             lpStr += dwDependenciesLength;
         else
-            lpStr += (wcslen(lpStr) + 1);
+            lpStr += 2;
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr, sizeof(PVOID));
 
         /* Append the service start name */
         if (lpServiceStartName != NULL)
@@ -3422,7 +3436,7 @@ RQueryServiceConfigW(
         }
 
         lpServiceConfig->lpServiceStartName = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
-        lpStr += (wcslen(lpStr) + 1);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr + wcslen(lpStr) + 1, sizeof(PVOID));
 
         /* Append the display name */
         if (lpService->lpDisplayName != NULL)
@@ -4055,6 +4069,13 @@ REnumDependentServicesA(
         goto Done;
 
     /* If buffer size is less than the bytes needed or pointer is null*/
+    /* No dependent services: nothing to return, and no buffer is needed (as on Windows) */
+    if (dwServicesReturned == 0)
+    {
+        *pcbBytesNeeded = 0;
+        goto Done;
+    }
+
     if ((!lpServices) || (cbBufSize < *pcbBytesNeeded))
     {
         dwError = ERROR_MORE_DATA;
@@ -4484,14 +4505,15 @@ RQueryServiceConfigA(
         }
         else
         {
-            *lpStr = 0;
+            lpStr[0] = 0;
+            lpStr[1] = 0;
         }
 
         lpServiceConfig->lpDependencies = (LPSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
         if (lpDependencies)
             lpStr += dwDependenciesLength;
         else
-            lpStr += (strlen(lpStr) + 1);
+            lpStr += 2;
 
         if (lpServiceStartName)
         {
@@ -5252,14 +5274,139 @@ Done:
 }
 
 
-/* TODO: SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_SID_INFO, REQUIRED_PRIVILEGES_INFO and PRESHUTDOWN_INFO */
 static BOOL
 ScmIsSupportedConfigLevel(DWORD dwInfoLevel)
 {
     return dwInfoLevel == SERVICE_CONFIG_DESCRIPTION ||
            dwInfoLevel == SERVICE_CONFIG_FAILURE_ACTIONS ||
+           dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO ||
            dwInfoLevel == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG ||
+           dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO ||
+           dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO ||
+           dwInfoLevel == SERVICE_CONFIG_PRESHUTDOWN_INFO ||
            dwInfoLevel == SERVICE_CONFIG_TRIGGER_INFO;
+}
+
+/* The DWORD-valued levels: delayed auto-start, service SID type and preshutdown timeout */
+static BOOL
+ScmGetDwordConfigLevel(DWORD dwInfoLevel, PCWSTR *ppszValueName, DWORD *pdwDefault)
+{
+    switch (dwInfoLevel)
+    {
+        case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
+            *ppszValueName = L"DelayedAutostart";
+            *pdwDefault = 0;
+            return TRUE;
+        case SERVICE_CONFIG_SERVICE_SID_INFO:
+            *ppszValueName = L"ServiceSidType";
+            *pdwDefault = SERVICE_SID_TYPE_NONE;
+            return TRUE;
+        case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+            *ppszValueName = L"PreshutdownTimeout";
+            *pdwDefault = 180000;
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static DWORD
+ScmSetDwordConfig(HKEY hServiceKey, DWORD dwInfoLevel, const VOID *lpInfo)
+{
+    PCWSTR pszValueName;
+    DWORD dwDefault, dwValue;
+
+    if (lpInfo == NULL)
+        return ERROR_SUCCESS;
+    if (!ScmGetDwordConfigLevel(dwInfoLevel, &pszValueName, &dwDefault))
+        return ERROR_INVALID_LEVEL;
+
+    /* All three structures are a single DWORD/BOOL */
+    dwValue = *(const DWORD *)lpInfo;
+    if (dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+        dwValue = (dwValue != 0);
+    else if (dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO &&
+             dwValue != SERVICE_SID_TYPE_NONE &&
+             dwValue != SERVICE_SID_TYPE_UNRESTRICTED &&
+             dwValue != SERVICE_SID_TYPE_RESTRICTED)
+        return ERROR_INVALID_PARAMETER;
+
+    return RegSetValueExW(hServiceKey, pszValueName, 0, REG_DWORD,
+                          (LPBYTE)&dwValue, sizeof(dwValue));
+}
+
+static DWORD
+ScmQueryDwordConfig(HKEY hServiceKey, DWORD dwInfoLevel, LPBYTE lpBuffer, DWORD cbBufSize, LPBOUNDED_DWORD_8K pcbBytesNeeded)
+{
+    PCWSTR pszValueName;
+    DWORD dwDefault, dwValue, dwSize = sizeof(dwValue), dwType = REG_NONE;
+
+    if (!ScmGetDwordConfigLevel(dwInfoLevel, &pszValueName, &dwDefault))
+        return ERROR_INVALID_LEVEL;
+    *pcbBytesNeeded = sizeof(DWORD);
+    if (cbBufSize < sizeof(DWORD))
+        return ERROR_INSUFFICIENT_BUFFER;
+    if (RegQueryValueExW(hServiceKey, pszValueName, NULL, &dwType,
+                         (LPBYTE)&dwValue, &dwSize) != ERROR_SUCCESS || dwType != REG_DWORD)
+        dwValue = dwDefault;
+    *(DWORD *)lpBuffer = dwValue;
+    return ERROR_SUCCESS;
+}
+
+/* RequiredPrivileges: a REG_MULTI_SZ of privilege names */
+static DWORD
+ScmSetRequiredPrivileges(HKEY hServiceKey, const SERVICE_RPC_REQUIRED_PRIVILEGES_INFO *lpInfo)
+{
+    const WCHAR *pszMulti;
+    DWORD cch;
+
+    if (lpInfo == NULL)
+        return ERROR_SUCCESS;
+    if (lpInfo->cbRequiredPrivileges == 0 || lpInfo->pRequiredPrivileges == NULL)
+    {
+        RegDeleteValueW(hServiceKey, L"RequiredPrivileges");
+        return ERROR_SUCCESS;
+    }
+
+    /* It must be a double-NUL-terminated string list */
+    pszMulti = (const WCHAR *)lpInfo->pRequiredPrivileges;
+    cch = lpInfo->cbRequiredPrivileges / sizeof(WCHAR);
+    if (cch < 2 || pszMulti[cch - 1] != UNICODE_NULL || pszMulti[cch - 2] != UNICODE_NULL)
+        return ERROR_INVALID_PARAMETER;
+
+    return RegSetValueExW(hServiceKey, L"RequiredPrivileges", 0, REG_MULTI_SZ,
+                          lpInfo->pRequiredPrivileges, cch * sizeof(WCHAR));
+}
+
+static DWORD
+ScmQueryRequiredPrivileges(HKEY hServiceKey, LPBYTE lpBuffer, DWORD cbBufSize, LPBOUNDED_DWORD_8K pcbBytesNeeded)
+{
+    LPSERVICE_REQUIRED_PRIVILEGES_INFOW lpInfo = (LPSERVICE_REQUIRED_PRIVILEGES_INFOW)lpBuffer;
+    DWORD dwType = REG_NONE, dwSize = 0, dwError;
+    LPWSTR lpStr;
+
+    dwError = RegQueryValueExW(hServiceKey, L"RequiredPrivileges", NULL, &dwType, NULL, &dwSize);
+    if (dwError != ERROR_SUCCESS || dwType != REG_MULTI_SZ)
+        dwSize = 0;
+
+    /* The structure, then the list with room for the double NUL */
+    *pcbBytesNeeded = sizeof(SERVICE_REQUIRED_PRIVILEGES_INFOW) + dwSize + 2 * sizeof(WCHAR);
+    if (cbBufSize < *pcbBytesNeeded)
+        return ERROR_INSUFFICIENT_BUFFER;
+
+    ZeroMemory(lpBuffer, *pcbBytesNeeded);
+    lpStr = (LPWSTR)(lpInfo + 1);
+    if (dwSize != 0 &&
+        RegQueryValueExW(hServiceKey, L"RequiredPrivileges", NULL, &dwType, (LPBYTE)lpStr, &dwSize) == ERROR_SUCCESS &&
+        lpStr[0] != UNICODE_NULL)
+    {
+        /* Relative to the structure; the client turns it into a pointer */
+        lpInfo->pmszRequiredPrivileges = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpInfo);
+    }
+    else
+    {
+        lpInfo->pmszRequiredPrivileges = NULL;
+    }
+    return ERROR_SUCCESS;
 }
 
 static DWORD
@@ -5315,6 +5462,14 @@ RChangeServiceConfig2A(
         InfoW.psfaf = Info.psfaf;
     else if (Info.dwInfoLevel == SERVICE_CONFIG_TRIGGER_INFO)
         InfoW.psti = Info.psti;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+        InfoW.psda = Info.psda;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO)
+        InfoW.pssid = Info.pssid;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+        InfoW.psrp = Info.psrp;
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_PRESHUTDOWN_INFO)
+        InfoW.psps = Info.psps;
 
     if (InfoW.dwInfoLevel == SERVICE_CONFIG_DESCRIPTION)
     {
@@ -5775,6 +5930,22 @@ RChangeServiceConfig2W(
         if (dwError == ERROR_SUCCESS)
             ScmTriggersChanged();
     }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+    {
+        dwError = ScmSetDwordConfig(hServiceKey, Info.dwInfoLevel, Info.psda);
+    }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_SERVICE_SID_INFO)
+    {
+        dwError = ScmSetDwordConfig(hServiceKey, Info.dwInfoLevel, Info.pssid);
+    }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_PRESHUTDOWN_INFO)
+    {
+        dwError = ScmSetDwordConfig(hServiceKey, Info.dwInfoLevel, Info.psps);
+    }
+    else if (Info.dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+    {
+        dwError = ScmSetRequiredPrivileges(hServiceKey, Info.psrp);
+    }
 
 done:
     if (hServiceKey != NULL)
@@ -5996,6 +6167,14 @@ RQueryServiceConfig2A(
     {
         dwError = ScmQueryServiceTriggers(hServiceKey, lpBuffer, cbBufSize, pcbBytesNeeded);
     }
+    else if (dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+    {
+        dwError = ERROR_INVALID_LEVEL;
+    }
+    else
+    {
+        dwError = ScmQueryDwordConfig(hServiceKey, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
+    }
 
 done:
     /* Unlock the service database */
@@ -6202,6 +6381,14 @@ RQueryServiceConfig2W(
     else if (dwInfoLevel == SERVICE_CONFIG_TRIGGER_INFO)
     {
         dwError = ScmQueryServiceTriggers(hServiceKey, lpBuffer, cbBufSize, pcbBytesNeeded);
+    }
+    else if (dwInfoLevel == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
+    {
+        dwError = ScmQueryRequiredPrivileges(hServiceKey, lpBuffer, cbBufSize, pcbBytesNeeded);
+    }
+    else
+    {
+        dwError = ScmQueryDwordConfig(hServiceKey, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
     }
 
 done:
@@ -6738,14 +6925,152 @@ Done:
 }
 
 
+typedef struct _SCM_SESSION_EVENT
+{
+    DWORD dwControl;
+    DWORD dwEventType;
+    DWORD dwEventSize;
+    BYTE Data[ANYSIZE_ARRAY];
+} SCM_SESSION_EVENT, *PSCM_SESSION_EVENT;
+
+static DWORD
+ScmSendServiceEvent(
+    _In_ PSERVICE pService,
+    _In_ DWORD dwControl,
+    _In_ DWORD dwEventType,
+    _In_ DWORD dwEventSize,
+    _In_reads_bytes_opt_(dwEventSize) LPBYTE pEventData);
+
+static BOOL
+ScmAcceptsSessionChange(
+    _In_ PSERVICE pService)
+{
+    return pService->lpImage != NULL &&
+           pService->Status.dwCurrentState == SERVICE_RUNNING &&
+           !(pService->Status.dwServiceType & SERVICE_DRIVER) &&
+           (pService->Status.dwControlsAccepted & SERVICE_ACCEPT_SESSIONCHANGE);
+}
+
+static DWORD WINAPI
+ScmSessionEventThread(
+    _In_ PVOID Context)
+{
+    PSCM_SESSION_EVENT Event = Context;
+    PLIST_ENTRY Entry;
+    PWSTR *Names;
+    DWORD Count = 0, Index;
+
+    ScmLockDatabaseShared();
+    for (Entry = ServiceListHead.Flink; Entry != &ServiceListHead; Entry = Entry->Flink)
+    {
+        if (ScmAcceptsSessionChange(CONTAINING_RECORD(Entry, SERVICE, ServiceListEntry)))
+            Count++;
+    }
+    Names = Count != 0 ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Count * sizeof(PWSTR)) : NULL;
+    Index = 0;
+    for (Entry = ServiceListHead.Flink; Names != NULL && Entry != &ServiceListHead && Index < Count; Entry = Entry->Flink)
+    {
+        PSERVICE pService = CONTAINING_RECORD(Entry, SERVICE, ServiceListEntry);
+        SIZE_T Bytes;
+
+        if (!ScmAcceptsSessionChange(pService))
+            continue;
+        Bytes = (wcslen(pService->lpServiceName) + 1) * sizeof(WCHAR);
+        Names[Index] = HeapAlloc(GetProcessHeap(), 0, Bytes);
+        if (Names[Index] != NULL)
+            RtlCopyMemory(Names[Index], pService->lpServiceName, Bytes);
+        Index++;
+    }
+    ScmUnlockDatabase();
+
+    /* A start holds the control pipe lock until the service reports its status, which needs the database lock. */
+    for (Index = 0; Names != NULL && Index < Count; Index++)
+    {
+        PSERVICE pService;
+        BOOL Send;
+
+        if (Names[Index] == NULL)
+            continue;
+        ScmLockDatabaseShared();
+        pService = ScmGetServiceEntryByName(Names[Index]);
+        Send = pService != NULL && ScmAcceptsSessionChange(pService);
+        ScmUnlockDatabase();
+        if (Send)
+            ScmSendServiceEvent(pService, Event->dwControl, Event->dwEventType, Event->dwEventSize, Event->Data);
+        HeapFree(GetProcessHeap(), 0, Names[Index]);
+    }
+    if (Names != NULL)
+        HeapFree(GetProcessHeap(), 0, Names);
+    HeapFree(GetProcessHeap(), 0, Event);
+    return 0;
+}
+
+static BOOL
+ScmIsCallerLocalSystem(VOID)
+{
+    BOOL IsMember = FALSE;
+    HANDLE Token;
+    PSID SystemSid = NULL;
+    SID_IDENTIFIER_AUTHORITY NtAuthority = {SECURITY_NT_AUTHORITY};
+
+    if (RpcImpersonateClient(NULL) != RPC_S_OK)
+        return FALSE;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &Token))
+    {
+        RpcRevertToSelf();
+        return FALSE;
+    }
+    RpcRevertToSelf();
+    if (AllocateAndInitializeSid(&NtAuthority, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &SystemSid))
+    {
+        if (!CheckTokenMembership(Token, SystemSid, &IsMember))
+            IsMember = FALSE;
+        FreeSid(SystemSid);
+    }
+    CloseHandle(Token);
+    return IsMember;
+}
+
 /* Function 43 */
 DWORD
 WINAPI
 RSendTSMessage(
-    handle_t BindingHandle)  /* FIXME */
+    SVCCTL_HANDLEW lpMachineName,
+    DWORD dwControl,
+    DWORD dwEventType,
+    DWORD dwEventSize,
+    LPBYTE pEventData)
 {
-    UNIMPLEMENTED;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    PSCM_SESSION_EVENT Event;
+    HANDLE Thread;
+
+    DPRINT("RSendTSMessage(%S %lu %lu %lu %p)\n", lpMachineName, dwControl, dwEventType, dwEventSize, pEventData);
+
+    if (lpMachineName != NULL && *lpMachineName != UNICODE_NULL)
+        return ERROR_INVALID_PARAMETER;
+    if (dwControl != SERVICE_CONTROL_SESSIONCHANGE)
+        return ERROR_INVALID_SERVICE_CONTROL;
+    if (!ScmIsCallerLocalSystem())
+        return ERROR_ACCESS_DENIED;
+
+    Event = HeapAlloc(GetProcessHeap(), 0, FIELD_OFFSET(SCM_SESSION_EVENT, Data[dwEventSize]));
+    if (Event == NULL)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    Event->dwControl = dwControl;
+    Event->dwEventType = dwEventType;
+    Event->dwEventSize = dwEventSize;
+    if (dwEventSize != 0)
+        RtlCopyMemory(Event->Data, pEventData, dwEventSize);
+
+    /* Session notifications are asynchronous: a slow service must not hold up the session. */
+    Thread = CreateThread(NULL, 0, ScmSessionEventThread, Event, 0, NULL);
+    if (Thread == NULL)
+    {
+        HeapFree(GetProcessHeap(), 0, Event);
+        return GetLastError();
+    }
+    CloseHandle(Thread);
+    return ERROR_SUCCESS;
 }
 
 
@@ -7167,12 +7492,8 @@ RI_ScSendPnPMessage(
     _In_ DWORD dwEventSize,
     _In_ LPBYTE pEventData)
 {
-    PSCM_CONTROL_PACKET ControlPacket;
-    DWORD PacketSize;
     PSERVICE pService;
-    ULONG_PTR Ptr;
     DWORD dwControlsAccepted, dwCurrentState;
-    DWORD dwError = ERROR_SUCCESS;
 
     DPRINT("RI_ScSendPnPMessage(%lu %lx %lu %lu %p)\n",
            hServiceStatus, dwControl, dwEventType, dwEventSize, pEventData);
@@ -7222,6 +7543,23 @@ RI_ScSendPnPMessage(
         default:
             return ERROR_INVALID_SERVICE_CONTROL;
     }
+
+    return ScmSendServiceEvent(pService, dwControl, dwEventType, dwEventSize, pEventData);
+}
+
+
+static DWORD
+ScmSendServiceEvent(
+    _In_ PSERVICE pService,
+    _In_ DWORD dwControl,
+    _In_ DWORD dwEventType,
+    _In_ DWORD dwEventSize,
+    _In_reads_bytes_opt_(dwEventSize) LPBYTE pEventData)
+{
+    PSCM_CONTROL_PACKET ControlPacket;
+    DWORD PacketSize;
+    ULONG_PTR Ptr;
+    DWORD dwError;
 
     /* Calculate the total size of the control packet:
      * initial structure, event type, event data and service name */

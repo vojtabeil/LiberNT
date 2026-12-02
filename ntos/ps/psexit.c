@@ -20,42 +20,6 @@ BOOLEAN PspReaping;
 /* PRIVATE FUNCTIONS **********************************************************/
 
 /*
- * A thread that leaves through RtlExitUserThread or ExitThread cannot release
- * the stack it is still running on, so it marks its TEB and the stack is
- * released here, on its way out of kernel mode for good. Without this every
- * exited thread leaves its whole stack reservation behind, and a process that
- * keeps starting threads runs out of address space.
- */
-static
-VOID
-PspFreeUserStack(
-    _In_ PTEB Teb)
-{
-    PVOID StackBase = NULL;
-    SIZE_T Size = 0;
-
-    _SEH2_TRY
-    {
-#if (NTDDI_VERSION >= NTDDI_WIN7)
-        if (Teb->ReservedPad1)
-#elif (NTDDI_VERSION >= NTDDI_LONGHORN)
-        if (Teb->SpareBool1)
-#else
-        if (Teb->FreeStackOnTermination)
-#endif
-            StackBase = Teb->DeallocationStack;
-    }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        StackBase = NULL;
-    }
-    _SEH2_END;
-
-    if (StackBase != NULL)
-        ZwFreeVirtualMemory(NtCurrentProcess(), &StackBase, &Size, MEM_RELEASE);
-}
-
-/*
  * Whether the process has begun to go away. A caller that sees this is told
  * the process is terminating rather than being allowed to act on it.
  */
@@ -156,14 +120,15 @@ PspNotifyExceptionPortOfExit(
 }
 
 /*
- * A user-mode APC that was queued but never delivered is dropped here. A
+ * An APC that was queued but never delivered is dropped here. A
  * thread on its way out will not run one, and whoever queued it has no claim
  * on the memory the control block sits in.
  */
 static
 VOID
-PspDrainUserApcs(
-    _In_ PETHREAD Thread)
+PspDrainApcs(
+    _In_ PETHREAD Thread,
+    _In_ KPROCESSOR_MODE Mode)
 {
     PLIST_ENTRY First;
     PLIST_ENTRY Entry;
@@ -173,7 +138,7 @@ PspDrainUserApcs(
     /* A timer still set by the thread could queue its APC again while the ring below is walked */
     ASSERT(IsListEmpty(&Thread->ActiveTimerListHead));
 
-    First = KeFlushQueueApc(&Thread->Tcb, UserMode);
+    First = KeFlushQueueApc(&Thread->Tcb, Mode);
     if (First == NULL) return;
 
     /* What comes back is the list with its head taken out, so it is a ring */
@@ -185,7 +150,7 @@ PspDrainUserApcs(
         Entry = Entry->Flink;
 
         if (Apc->RundownRoutine != NULL) Apc->RundownRoutine(Apc);
-        else ExFreePool(Apc);
+        else if (Mode == UserMode) ExFreePool(Apc);
     } while (Entry != First);
 }
 
@@ -236,6 +201,39 @@ PspReapRoutine(
     }
 }
 
+/* TODO: a thread made by NtCreateThreadEx and ended by another thread keeps the stack the kernel allocated for it */
+static
+VOID
+PspReleaseUserStack(
+    _In_ PTEB Teb)
+{
+    PVOID Stack = NULL, Stack32 = NULL;
+    SIZE_T Size = 0;
+    TEB32 *Teb32;
+
+    PAGED_CODE();
+
+    _SEH2_TRY
+    {
+        if (Teb->ReservedPad1) Stack = Teb->DeallocationStack;
+        if (Teb->WowTebOffset != 0)
+        {
+            Teb32 = (TEB32 *)((PUCHAR)Teb + Teb->WowTebOffset);
+            if (Teb32->ReservedPad1) Stack32 = UlongToPtr(Teb32->DeallocationStack);
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Stack = NULL;
+        Stack32 = NULL;
+    }
+    _SEH2_END;
+
+    if (Stack != NULL) ZwFreeVirtualMemory(NtCurrentProcess(), &Stack, &Size, MEM_RELEASE);
+    Size = 0;
+    if (Stack32 != NULL) ZwFreeVirtualMemory(NtCurrentProcess(), &Stack32, &Size, MEM_RELEASE);
+}
+
 /*
  * Everything a thread does on its own way out, running on the thread itself.
  * It never returns: the scheduler takes the thread away at the end.
@@ -252,6 +250,7 @@ PspExitThread(
 
     PAGED_CODE();
 
+    InterlockedCompareExchange((PLONG)&Thread->ExitStatus, ExitStatus, STATUS_PENDING);
     PspSetCrossThreadFlag(Thread, CT_TERMINATED_BIT);
 
     if (Thread->BreakOnTermination)
@@ -261,7 +260,6 @@ PspExitThread(
                               (PCSTR)Process->ImageFileName);
     }
 
-    Thread->ExitStatus = ExitStatus;
     KeQuerySystemTime(&Thread->ExitTime);
 
     /*
@@ -273,7 +271,7 @@ PspExitThread(
     IoCancelThreadIo(Thread);
     ExTimerRundown();
     CmpFlushNotifyThread(Thread);
-    PspDrainUserApcs(Thread);
+    PspDrainApcs(Thread, UserMode);
     PspSendTerminationMessages(Thread);
     LpcExitThread(Thread);
     DbgkCloseThreadDebugObject(Thread);
@@ -292,6 +290,7 @@ PspExitThread(
     PspRundownPropertySet(&Thread->PropertySet);
     PopReleaseThreadPowerObject(Thread->LegacyPowerObject);
     Thread->LegacyPowerObject = NULL;
+    PopRemoveShutdownWait(Thread);
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Process->ProcessLock);
@@ -329,16 +328,24 @@ PspExitThread(
     Teb = Thread->Tcb.Teb;
     if (Teb != NULL)
     {
-        /* A process that lives on keeps its address space, so the stack goes now */
-        if (!LastThread) PspFreeUserStack(Teb);
-
-        MmDeleteTeb(Process, Teb);
+        /* The last thread's stack and TEB went with the address space PspExitProcess cleaned */
+        if (!LastThread)
+        {
+            PspReleaseUserStack(Teb);
+            MmDeleteTeb(Process, Teb);
+        }
         Thread->Tcb.Teb = NULL;
     }
 
     PspRunLegoRoutine(&Thread->Tcb);
 
     KeDisableThreadApcQueueing(&Thread->Tcb);
+
+    ASSERT(Thread->Tcb.CombinedApcDisable == 0);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    if (!IsListEmpty(&Thread->Tcb.ApcState.ApcListHead[KernelMode])) KiCheckForKernelApcDelivery();
+    PspDrainApcs(Thread, KernelMode);
+    PspDrainApcs(Thread, UserMode);
 
     /* The scheduler does not come back to a terminated thread */
     KeTerminateThread(0);
@@ -424,6 +431,7 @@ PsExitSpecialApc(
 
     *NormalRoutine = NULL;
 
+    KeAlertThread(KeGetCurrentThread(), UserMode);
     KeInitializeApc(Apc,
                     KeGetCurrentThread(),
                     OriginalApcEnvironment,
@@ -449,6 +457,13 @@ PspExitNormalApc(
     PAGED_CODE();
 
     ExFreePoolWithTag(SystemArgument1, TAG_PS_APC);
+    /* A thread already on its way out, for one it began itself, does not start again */
+    if (InterlockedCompareExchange((PLONG)&PsGetCurrentThread()->ExitStatus,
+                                   (LONG)(ULONG_PTR)NormalContext,
+                                   STATUS_PENDING) != STATUS_PENDING)
+    {
+        return;
+    }
     PspExitThread((NTSTATUS)(ULONG_PTR)NormalContext);
 }
 
@@ -511,11 +526,16 @@ PspTerminateThreadByPointer(
                     KernelMode,
                     (PVOID)(ULONG_PTR)ExitStatus);
 
+    /* A thread that no longer takes APCs is already past the point where it could be stopped from ending */
     if (!KeInsertQueueApc(Apc, Apc, NULL, 2))
     {
         ExFreePoolWithTag(Apc, TAG_PS_APC);
-        return STATUS_UNSUCCESSFUL;
+        return STATUS_SUCCESS;
     }
+
+    /* An alertable wait, in either mode, ends with STATUS_ALERTED when the thread is told to end */
+    /* Woken only once the APC is queued: a thread that sees it is ending must not get back to user mode first */
+    KeAlertThread(&Thread->Tcb, KernelMode);
 
     /*
      * A thread waiting in user mode has to be woken for the APC to run, and
@@ -523,6 +543,8 @@ PspTerminateThreadByPointer(
      */
     if (Thread->Tcb.State == Terminated) return STATUS_SUCCESS;
 
+    /* An alertable wait in kernel mode ends with STATUS_ALERTED so the thread reaches its exit */
+    KeAlertThread(&Thread->Tcb, KernelMode);
     KeForceResumeThread(&Thread->Tcb);
     return STATUS_SUCCESS;
 }
@@ -968,17 +990,17 @@ NtTerminateThread(
         return STATUS_INVALID_HANDLE;
     }
 
-    if (Thread->Terminated)
-    {
-        ObDereferenceObject(Thread);
-        return STATUS_THREAD_IS_TERMINATING;
-    }
-
     /* A thread ending itself does not come back, so it lets go of the object first: running keeps it alive */
     if (Thread == Self)
     {
         ObDereferenceObject(Thread);
         return PspTerminateThreadByPointer(Thread, ExitStatus, TRUE);
+    }
+
+    if (Thread->Terminated)
+    {
+        ObDereferenceObject(Thread);
+        return STATUS_THREAD_IS_TERMINATING;
     }
 
     Status = PspTerminateThreadByPointer(Thread, ExitStatus, FALSE);

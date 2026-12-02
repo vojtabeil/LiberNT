@@ -257,6 +257,16 @@ DWORD _RpcGetInterfaceCapability(
     PWLAN_INTERFACE_CAPABILITY *ppCapability)
 {
     PWLANSVCHANDLE lpWlanSvcHandle;
+    PWLANSVC_INTERFACE iface;
+    PWLAN_INTERFACE_CAPABILITY pCapability;
+    NWIFI_INTERFACE_CAPABILITY caps;
+    ULONG index;
+    ULONG64 luid;
+    DOT11_MAC_ADDRESS mac;
+    DWORD dwResult;
+    ULONG i;
+
+    C_ASSERT(NWIFI_MAX_PHY_TYPES == WLAN_MAX_PHY_INDEX);
 
     lpWlanSvcHandle = WlanSvcGetHandleEntry(hClientHandle);
     if (!lpWlanSvcHandle)
@@ -264,8 +274,38 @@ DWORD _RpcGetInterfaceCapability(
         return ERROR_INVALID_HANDLE;
     }
 
-    UNIMPLEMENTED;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    *ppCapability = NULL;
+    EnterCriticalSection(&WlanSvcLock);
+    iface = WlanSvcFindInterface(pInterfaceGuid);
+    if (iface == NULL)
+    {
+        LeaveCriticalSection(&WlanSvcLock);
+        return ERROR_NOT_FOUND;
+    }
+    index = iface->NwifiIndex;
+    luid = iface->UpperLuid;
+    mac = iface->MacAddress;
+    LeaveCriticalSection(&WlanSvcLock);
+
+    dwResult = NwifiQueryCapability(index, luid, &mac, &caps);
+    if (dwResult != ERROR_SUCCESS)
+        return dwResult;
+    if (caps.Size < sizeof(caps) || caps.NumberOfPhyTypes > WLAN_MAX_PHY_INDEX)
+        return ERROR_INVALID_DATA;
+
+    pCapability = midl_user_allocate(sizeof(*pCapability));
+    if (pCapability == NULL)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    ZeroMemory(pCapability, sizeof(*pCapability));
+    pCapability->interfaceType = wlan_interface_type_native_802_11;
+    pCapability->bDot11DSupported = caps.Dot11DSupported ? TRUE : FALSE;
+    pCapability->dwMaxDesiredSsidListSize = caps.MaxDesiredSsidListSize;
+    pCapability->dwMaxDesiredBssidListSize = caps.MaxDesiredBssidListSize;
+    pCapability->dwNumberOfSupportedPhys = caps.NumberOfPhyTypes;
+    for (i = 0; i < caps.NumberOfPhyTypes; i++)
+        pCapability->dot11PhyTypes[i] = caps.PhyTypes[i];
+    *ppCapability = pCapability;
+    return ERROR_SUCCESS;
 }
 
 DWORD _RpcSetInterface(
@@ -336,6 +376,8 @@ DWORD _RpcSetInterface(
             WlanSvcIndicateAcm(iface, iface->AutoConfigEnabled ?
                                wlan_notification_acm_autoconf_enabled :
                                wlan_notification_acm_autoconf_disabled);
+            if (iface->AutoConfigEnabled)
+                WlanSvcKickAutoConfig();
             break;
         }
 
@@ -379,6 +421,8 @@ DWORD _RpcQueryInterface(
     return dwResult;
 }
 
+static DWORD WlanSvcCheckObjectWrite(WLAN_SECURABLE_OBJECT SecurableObject);
+
 DWORD _RpcIhvControl(
     WLANSVC_RPC_HANDLE hClientHandle,
     const GUID *pInterfaceGuid,
@@ -389,8 +433,40 @@ DWORD _RpcIhvControl(
     LPBYTE pOutBuffer,
     LPDWORD pdwBytesReturned)
 {
-    UNIMPLEMENTED;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    PWLANSVC_INTERFACE iface;
+    DWORD dwResult;
+
+    *pdwBytesReturned = 0;
+
+    if (!WlanSvcValidateHandle(hClientHandle))
+        return ERROR_INVALID_HANDLE;
+
+    if (Type != wlan_ihv_control_type_service && Type != wlan_ihv_control_type_driver)
+        return ERROR_INVALID_PARAMETER;
+
+    dwResult = WlanSvcCheckObjectWrite(wlan_secure_ihv_control);
+    if (dwResult != ERROR_SUCCESS)
+        return dwResult;
+
+    /* TODO: forward wlan_ihv_control_type_service to the adapter's IHV extensibility module (Dot11ExtIhvControl); none is hosted */
+    if (Type == wlan_ihv_control_type_service)
+        return ERROR_NOT_SUPPORTED;
+
+    EnterCriticalSection(&WlanSvcLock);
+    iface = WlanSvcFindInterface(pInterfaceGuid);
+    if (iface == NULL)
+    {
+        dwResult = ERROR_NOT_FOUND;
+    }
+    else
+    {
+        dwResult = NwifiIhvControl(iface->NwifiIndex, pInBuffer, dwInBufferSize,
+                                   pOutBuffer, dwOutBufferSize, pdwBytesReturned);
+    }
+    LeaveCriticalSection(&WlanSvcLock);
+
+    ASSERT(*pdwBytesReturned <= dwOutBufferSize);
+    return dwResult;
 }
 
 DWORD
@@ -452,14 +528,18 @@ WlanSvcScanInterface(const GUID *pInterfaceGuid, PDOT11_SSID pDot11Ssid)
 }
 
 static HANDLE WlanSvcAutoStopEvent = NULL;
+static HANDLE WlanSvcAutoKickEvent = NULL;
 static HANDLE WlanSvcAutoThread = NULL;
 
 static DWORD WINAPI
 WlanSvcAutoConfigThread(PVOID Context)
 {
+    HANDLE Events[2] = { WlanSvcAutoStopEvent, WlanSvcAutoKickEvent };
+    DWORD Wait;
+
     UNREFERENCED_PARAMETER(Context);
 
-    while (WaitForSingleObject(WlanSvcAutoStopEvent, 15000) == WAIT_TIMEOUT)
+    while ((Wait = WaitForMultipleObjects(2, Events, FALSE, 15000)) == WAIT_TIMEOUT || Wait == WAIT_OBJECT_0 + 1)
     {
         GUID guids[8];
         DWORD count = 0, i;
@@ -479,7 +559,7 @@ WlanSvcAutoConfigThread(PVOID Context)
                 iface->State == wlan_interface_state_associating ||
                 iface->State == wlan_interface_state_authenticating)
                 continue;
-            if (now - iface->LastAutoConnectTick < 30000)
+            if (Wait == WAIT_TIMEOUT && now - iface->LastAutoConnectTick < 30000)
                 continue;
             iface->LastAutoConnectTick = now;
             guids[count++] = iface->InterfaceGuid;
@@ -500,12 +580,30 @@ WlanSvcStartAutoConfig(VOID)
     WlanSvcAutoStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (WlanSvcAutoStopEvent == NULL)
         return;
-    WlanSvcAutoThread = CreateThread(NULL, 0, WlanSvcAutoConfigThread, NULL, 0, NULL);
-    if (WlanSvcAutoThread == NULL)
+    WlanSvcAutoKickEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (WlanSvcAutoKickEvent == NULL)
     {
         CloseHandle(WlanSvcAutoStopEvent);
         WlanSvcAutoStopEvent = NULL;
+        return;
     }
+    WlanSvcAutoThread = CreateThread(NULL, 0, WlanSvcAutoConfigThread, NULL, 0, NULL);
+    if (WlanSvcAutoThread == NULL)
+    {
+        CloseHandle(WlanSvcAutoKickEvent);
+        CloseHandle(WlanSvcAutoStopEvent);
+        WlanSvcAutoKickEvent = NULL;
+        WlanSvcAutoStopEvent = NULL;
+    }
+}
+
+VOID
+WlanSvcKickAutoConfig(VOID)
+{
+    HANDLE Kick = WlanSvcAutoKickEvent;
+
+    if (Kick != NULL)
+        SetEvent(Kick);
 }
 
 VOID
@@ -516,8 +614,10 @@ WlanSvcStopAutoConfig(VOID)
     SetEvent(WlanSvcAutoStopEvent);
     WaitForSingleObject(WlanSvcAutoThread, 5000);
     CloseHandle(WlanSvcAutoThread);
+    CloseHandle(WlanSvcAutoKickEvent);
     CloseHandle(WlanSvcAutoStopEvent);
     WlanSvcAutoThread = NULL;
+    WlanSvcAutoKickEvent = NULL;
     WlanSvcAutoStopEvent = NULL;
 }
 
@@ -686,6 +786,8 @@ DWORD _RpcDisconnect(
 
     dwResult = WlanSvcDisconnect(iface);
     LeaveCriticalSection(&WlanSvcLock);
+    if (dwResult == ERROR_SUCCESS)
+        WlanSvcKickAutoConfig();
     return dwResult;
 }
 
@@ -786,6 +888,8 @@ DWORD _RpcSetProfile(
     dwResult = WlanSvcSetProfile(iface, dwFlags, strProfileXml, bOverwrite,
                                  pdwReasonCode);
     LeaveCriticalSection(&WlanSvcLock);
+    if (dwResult == ERROR_SUCCESS)
+        WlanSvcKickAutoConfig();
     return dwResult;
 }
 
@@ -1222,6 +1326,26 @@ WlanSvcClientObjectAccess(PSECURITY_DESCRIPTOR SecurityDescriptor)
 
     RpcRevertToSelf();
     return GrantedAccess & WLAN_WRITE_ACCESS;
+}
+
+static DWORD
+WlanSvcCheckObjectWrite(WLAN_SECURABLE_OBJECT SecurableObject)
+{
+    PSECURITY_DESCRIPTOR Current = NULL;
+    DWORD dwResult;
+
+    if (WlanSvcClientIsPrivileged())
+        return ERROR_SUCCESS;
+
+    dwResult = WlanSvcLoadObjectSecurity(SecurableObject, &Current);
+    if (dwResult == ERROR_SUCCESS &&
+        WlanSvcClientObjectAccess(Current) != WLAN_WRITE_ACCESS)
+    {
+        dwResult = ERROR_ACCESS_DENIED;
+    }
+    if (Current != NULL)
+        LocalFree(Current);
+    return dwResult;
 }
 
 DWORD _RpcSetSecuritySettings(

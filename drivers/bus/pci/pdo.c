@@ -10,12 +10,6 @@
 
 #include "pci.h"
 
-#if defined(_M_ARM64)
-#define PCI_PDO_EXPOSE_IO_BARS 0
-#else
-#define PCI_PDO_EXPOSE_IO_BARS 1
-#endif
-
 #include <initguid.h>
 #include <devpkey.h>
 #include <wdmguid.h>
@@ -49,6 +43,20 @@ NTAPI
 HalpGetMessageRoutingInfo(
     _Inout_ PHAL_MESSAGE_ROUTING_INFO RoutingInfo);
 #endif
+
+static
+BOOLEAN
+PciPdoIoBarReachable(
+    _In_ ULONG BusNumber,
+    _In_ ULONGLONG Base)
+{
+    PHYSICAL_ADDRESS BusAddress;
+    PHYSICAL_ADDRESS Translated;
+    ULONG AddressSpace = 1;
+
+    BusAddress.QuadPart = (LONGLONG)Base;
+    return HalTranslateBusAddress(PCIBus, BusNumber, BusAddress, &AddressSpace, &Translated);
+}
 
 #if defined(_M_ARM64)
 static
@@ -1570,6 +1578,76 @@ PciPdoEnableMsi(
     return STATUS_SUCCESS;
 }
 
+typedef struct _PCI_MSIX_ROUTE
+{
+    ULONG AddressLow;
+    ULONG AddressHigh;
+    ULONG Data;
+} PCI_MSIX_ROUTE, *PPCI_MSIX_ROUTE;
+
+static
+VOID
+PciPdoFreeMsixConfig(
+    _Inout_ PPCI_DEVICE Device)
+{
+    PVOID Table = InterlockedExchangePointer(&Device->MsixConfigTable, NULL);
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (Table != NULL)
+        MmUnmapIoSpace(Table, Device->MsixTableSize * sizeof(PCI_MSIX_TABLE_ENTRY));
+    if (Device->MsixRoutes != NULL)
+        ExFreePoolWithTag(Device->MsixRoutes, TAG_PCI);
+    if (Device->MsixEntryMessages != NULL)
+        ExFreePoolWithTag(Device->MsixEntryMessages, TAG_PCI);
+    Device->MsixRoutes = NULL;
+    Device->MsixEntryMessages = NULL;
+    Device->MsixRouteCount = 0;
+}
+
+static
+VOID
+PciPdoRecordMsixRoutes(
+    _Inout_ PPCI_DEVICE Device,
+    _In_reads_(Count) PPCI_MSIX_TABLE_ENTRY Table,
+    _In_ ULONG Count)
+{
+    PPCI_MSIX_ROUTE Routes;
+    PULONG Messages;
+    ULONG i;
+
+    ASSERT(Device->MsixRoutes == NULL && Device->MsixEntryMessages == NULL && Device->MsixConfigTable == NULL);
+    ASSERT(Count != 0);
+
+    if (Device->MsixTableSize == 0 || Count > Device->MsixTableSize)
+        return;
+
+    Routes = ExAllocatePoolWithTag(NonPagedPool, Count * sizeof(*Routes), TAG_PCI);
+    Messages = ExAllocatePoolWithTag(NonPagedPool, Device->MsixTableSize * sizeof(*Messages), TAG_PCI);
+    if (Routes == NULL || Messages == NULL)
+    {
+        if (Routes != NULL)
+            ExFreePoolWithTag(Routes, TAG_PCI);
+        if (Messages != NULL)
+            ExFreePoolWithTag(Messages, TAG_PCI);
+        return;
+    }
+
+    /* TODO: Windows also points the table entries past the last message at message 0; here they stay masked */
+    RtlZeroMemory(Messages, Device->MsixTableSize * sizeof(*Messages));
+    for (i = 0; i < Count; i++)
+    {
+        Routes[i].AddressLow = READ_REGISTER_ULONG(&Table[i].MessageAddressLow);
+        Routes[i].AddressHigh = READ_REGISTER_ULONG(&Table[i].MessageAddressHigh);
+        Routes[i].Data = READ_REGISTER_ULONG(&Table[i].MessageData);
+        Messages[i] = i;
+    }
+
+    Device->MsixRoutes = Routes;
+    Device->MsixEntryMessages = Messages;
+    Device->MsixRouteCount = Count;
+}
+
 static
 NTSTATUS
 PciPdoEnableMsix(
@@ -1595,6 +1673,8 @@ PciPdoEnableMsix(
 
     if (!PciPdoGetMsixTableAddress(DeviceExtension, &TableAddress))
         return STATUS_INVALID_DEVICE_STATE;
+
+    PciPdoFreeMsixConfig(Device);
 
     ProgramCount = MessageCount;
     if (Device->MsixTableSize != 0 && ProgramCount > Device->MsixTableSize)
@@ -1758,6 +1838,7 @@ PciPdoEnableMsix(
     }
 
     Device->MsixControl = ReadControl;
+    PciPdoRecordMsixRoutes(Device, TableMapping, ProgramCount);
     Status = STATUS_SUCCESS;
 
 CleanupMapping:
@@ -1782,6 +1863,178 @@ CleanupDecode:
     }
 
     return Status;
+}
+
+static
+PPCI_DEVICE
+PciMsixConfigDevice(
+    _In_ PVOID Context)
+{
+    PDEVICE_OBJECT DeviceObject = Context;
+    PPDO_DEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
+
+    ASSERT(DeviceExtension->PciDevice != NULL);
+    return DeviceExtension->PciDevice;
+}
+
+static
+PPCI_MSIX_TABLE_ENTRY
+PciMsixConfigEntry(
+    _In_ PVOID Context,
+    _In_ ULONG TableEntry)
+{
+    PPCI_DEVICE Device = PciMsixConfigDevice(Context);
+    PPCI_MSIX_TABLE_ENTRY Table = Device->MsixConfigTable;
+
+    if (Table == NULL || TableEntry >= Device->MsixTableSize)
+        return NULL;
+
+    return &Table[TableEntry];
+}
+
+static
+NTSTATUS
+NTAPI
+PciMsixSetTableEntry(
+    _In_ PVOID Context,
+    _In_ ULONG TableEntry,
+    _In_ ULONG MessageNumber)
+{
+    PPCI_DEVICE Device = PciMsixConfigDevice(Context);
+    PPCI_MSIX_TABLE_ENTRY Entry = PciMsixConfigEntry(Context, TableEntry);
+    PPCI_MSIX_ROUTE Route;
+    ULONG Control;
+
+    if (Entry == NULL || MessageNumber >= Device->MsixRouteCount)
+        return STATUS_INVALID_PARAMETER;
+
+    Route = (PPCI_MSIX_ROUTE)Device->MsixRoutes + MessageNumber;
+    Control = READ_REGISTER_ULONG(&Entry->VectorControl);
+    WRITE_REGISTER_ULONG(&Entry->VectorControl, Control | PCI_MSIX_VECTOR_CONTROL_MASK);
+    WRITE_REGISTER_ULONG(&Entry->MessageAddressLow, Route->AddressLow);
+    WRITE_REGISTER_ULONG(&Entry->MessageAddressHigh, Route->AddressHigh);
+    WRITE_REGISTER_ULONG(&Entry->MessageData, Route->Data);
+    WRITE_REGISTER_ULONG(&Entry->VectorControl, Control);
+    Device->MsixEntryMessages[TableEntry] = MessageNumber;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+NTAPI
+PciMsixMaskTableEntry(
+    _In_ PVOID Context,
+    _In_ ULONG TableEntry)
+{
+    PPCI_MSIX_TABLE_ENTRY Entry = PciMsixConfigEntry(Context, TableEntry);
+
+    if (Entry == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    WRITE_REGISTER_ULONG(&Entry->VectorControl,
+                         READ_REGISTER_ULONG(&Entry->VectorControl) | PCI_MSIX_VECTOR_CONTROL_MASK);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+NTAPI
+PciMsixUnmaskTableEntry(
+    _In_ PVOID Context,
+    _In_ ULONG TableEntry)
+{
+    PPCI_MSIX_TABLE_ENTRY Entry = PciMsixConfigEntry(Context, TableEntry);
+
+    if (Entry == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    WRITE_REGISTER_ULONG(&Entry->VectorControl,
+                         READ_REGISTER_ULONG(&Entry->VectorControl) & ~PCI_MSIX_VECTOR_CONTROL_MASK);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+NTAPI
+PciMsixGetTableEntry(
+    _In_ PVOID Context,
+    _In_ ULONG TableEntry,
+    _Out_ PULONG MessageNumber,
+    _Out_ PBOOLEAN Masked)
+{
+    PPCI_DEVICE Device = PciMsixConfigDevice(Context);
+    PPCI_MSIX_TABLE_ENTRY Entry = PciMsixConfigEntry(Context, TableEntry);
+
+    if (Entry == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    *MessageNumber = Device->MsixEntryMessages[TableEntry];
+    *Masked = (READ_REGISTER_ULONG(&Entry->VectorControl) & PCI_MSIX_VECTOR_CONTROL_MASK) != 0;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+NTAPI
+PciMsixGetTableSize(
+    _In_ PVOID Context,
+    _Out_ PULONG TableSize)
+{
+    PPCI_DEVICE Device = PciMsixConfigDevice(Context);
+
+    if (Device->MsixConfigTable == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    *TableSize = Device->MsixTableSize;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+PciPdoGetMsixConfigInterface(
+    _In_ PPDO_DEVICE_EXTENSION DeviceExtension,
+    _Out_writes_bytes_(Size) PPCI_MSIX_TABLE_CONFIG_INTERFACE Interface,
+    _In_ USHORT Size)
+{
+    PPCI_DEVICE Device = DeviceExtension->PciDevice;
+    PHYSICAL_ADDRESS TableAddress;
+    PVOID Table;
+
+    PAGED_CODE();
+    ASSERT(Size >= PCI_MSIX_TABLE_CONFIG_MINIMUM_SIZE);
+
+    if (Device->MsixRoutes == NULL || Device->MsixRouteCount == 0)
+        return STATUS_NOT_SUPPORTED;
+
+    if (Device->MsixConfigTable == NULL)
+    {
+        if (!PciPdoGetMsixTableAddress(DeviceExtension, &TableAddress))
+            return STATUS_INVALID_DEVICE_STATE;
+
+        Table = MmMapIoSpace(TableAddress, Device->MsixTableSize * sizeof(PCI_MSIX_TABLE_ENTRY), MmNonCached);
+        if (Table == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        if (InterlockedCompareExchangePointer(&Device->MsixConfigTable, Table, NULL) != NULL)
+            MmUnmapIoSpace(Table, Device->MsixTableSize * sizeof(PCI_MSIX_TABLE_ENTRY));
+    }
+
+    Interface->Version = PCI_MSIX_TABLE_CONFIG_INTERFACE_VERSION;
+    Interface->SetTableEntry = PciMsixSetTableEntry;
+    Interface->MaskTableEntry = PciMsixMaskTableEntry;
+    Interface->UnmaskTableEntry = PciMsixUnmaskTableEntry;
+    if (Size >= sizeof(PCI_MSIX_TABLE_CONFIG_INTERFACE))
+    {
+        Interface->GetTableEntry = PciMsixGetTableEntry;
+        Interface->GetTableSize = PciMsixGetTableSize;
+        Interface->Size = sizeof(PCI_MSIX_TABLE_CONFIG_INTERFACE);
+    }
+    else
+    {
+        Interface->Size = PCI_MSIX_TABLE_CONFIG_MINIMUM_SIZE;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 /*** PRIVATE *****************************************************************/
@@ -2035,6 +2288,14 @@ PdoQueryCapabilities(
     DeviceCapabilities->UniqueID = FALSE;
     DeviceCapabilities->Address = ((DeviceNumber << 16) & 0xFFFF0000) + (FunctionNumber & 0xFFFF);
     DeviceCapabilities->UINumber = MAXULONG; /* FIXME */
+
+    /* Windows 11 records 0xC0 (raw device OK, surprise removal OK) for a host bridge and nothing for other functions */
+    if (Device->PciConfig.BaseClass == PCI_CLASS_BRIDGE_DEV &&
+        Device->PciConfig.SubClass == PCI_SUBCLASS_BR_HOST)
+    {
+        DeviceCapabilities->RawDeviceOK = TRUE;
+        DeviceCapabilities->SurpriseRemovalOK = TRUE;
+    }
 
     /*
      * A PCI PDO always maps S0 to D0. Keep the sleep-state mapping
@@ -2383,27 +2644,32 @@ PciPdoSetMemoryRequirement(
         return;
     }
 
+    /* The length picks the encoding; an alignment finer than its unit is rounded up, which only tightens it */
     Descriptor->Type = CmResourceTypeMemoryLarge;
-    if (Length <= CM_RESOURCE_MEMORY_LARGE_40_MAXLEN &&
-        (Length & 0xFF) == 0 && (Alignment & 0xFF) == 0)
+    if (Length <= CM_RESOURCE_MEMORY_LARGE_40_MAXLEN && (Length & 0xFF) == 0)
     {
+        Alignment = (Alignment + 0xFF) & ~0xFFULL;
         Descriptor->Flags |= CM_RESOURCE_MEMORY_LARGE_40;
         Descriptor->u.Memory40.Length40 = (ULONG)(Length >> 8);
         Descriptor->u.Memory40.Alignment40 = (ULONG)(Alignment >> 8);
         Descriptor->u.Memory40.MinimumAddress.QuadPart = Minimum;
         Descriptor->u.Memory40.MaximumAddress.QuadPart = Maximum;
+        ASSERT(((ULONGLONG)Descriptor->u.Memory40.Length40 << 8) == Length);
     }
-    else if (Length <= CM_RESOURCE_MEMORY_LARGE_48_MAXLEN &&
-             (Length & 0xFFFF) == 0 && (Alignment & 0xFFFF) == 0)
+    else if (Length <= CM_RESOURCE_MEMORY_LARGE_48_MAXLEN && (Length & 0xFFFF) == 0)
     {
+        Alignment = (Alignment + 0xFFFF) & ~0xFFFFULL;
         Descriptor->Flags |= CM_RESOURCE_MEMORY_LARGE_48;
         Descriptor->u.Memory48.Length48 = (ULONG)(Length >> 16);
         Descriptor->u.Memory48.Alignment48 = (ULONG)(Alignment >> 16);
         Descriptor->u.Memory48.MinimumAddress.QuadPart = Minimum;
         Descriptor->u.Memory48.MaximumAddress.QuadPart = Maximum;
+        ASSERT(((ULONGLONG)Descriptor->u.Memory48.Length48 << 16) == Length);
     }
     else
     {
+        ASSERT((Length & 0xFFFFFFFFULL) == 0);
+        Alignment = (Alignment + 0xFFFFFFFFULL) & ~0xFFFFFFFFULL;
         Descriptor->Flags |= CM_RESOURCE_MEMORY_LARGE_64;
         Descriptor->u.Memory64.Length64 = (ULONG)(Length >> 32);
         Descriptor->u.Memory64.Alignment64 = (ULONG)(Alignment >> 32);
@@ -2861,7 +3127,7 @@ PdoQueryResourceRequirements(
                 continue;
             }
 
-            if (!PCI_PDO_EXPOSE_IO_BARS && (Flags & PCI_ADDRESS_IO_SPACE))
+            if ((Flags & PCI_ADDRESS_IO_SPACE) && !PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base))
                 continue;
 
             Descriptor = PciPdoAppendBarRequirements(FdoExtension, Descriptor, BaseDescriptors + RTL_NUMBER_OF(BaseDescriptors), PciPdoPreferredBarBase(FdoExtension, Base, Length, Flags, (Flags & PCI_ADDRESS_IO_SPACE) ? IoDecode : MemDecode), Length, Flags, MaximumAddress);
@@ -2899,7 +3165,7 @@ PdoQueryResourceRequirements(
                 continue;
             }
 
-            if (!PCI_PDO_EXPOSE_IO_BARS && (Flags & PCI_ADDRESS_IO_SPACE))
+            if ((Flags & PCI_ADDRESS_IO_SPACE) && !PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base))
                 continue;
 
             Descriptor = PciPdoAppendBarRequirements(FdoExtension, Descriptor, BaseDescriptors + RTL_NUMBER_OF(BaseDescriptors), PciPdoPreferredBarBase(FdoExtension, Base, Length, Flags, (Flags & PCI_ADDRESS_IO_SPACE) ? IoDecode : MemDecode), Length, Flags, MaximumAddress);
@@ -3286,7 +3552,7 @@ PdoQueryResources(
                 break;
 
             if (Length && Base != 0 &&
-                (PCI_PDO_EXPOSE_IO_BARS || !(Flags & PCI_ADDRESS_IO_SPACE)) &&
+                (!(Flags & PCI_ADDRESS_IO_SPACE) || PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base)) &&
                 ((Flags & PCI_ADDRESS_IO_SPACE) ? IoDecode : MemDecode))
                 ResCount += 2;
         }
@@ -3318,7 +3584,7 @@ PdoQueryResources(
                 break;
 
             if (Length != 0 && Base != 0 &&
-                (PCI_PDO_EXPOSE_IO_BARS || !(Flags & PCI_ADDRESS_IO_SPACE)) &&
+                (!(Flags & PCI_ADDRESS_IO_SPACE) || PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base)) &&
                 ((Flags & PCI_ADDRESS_IO_SPACE) ? IoDecode : MemDecode))
                 ResCount += 2;
         }
@@ -3425,7 +3691,7 @@ PdoQueryResources(
                 continue;
             }
 
-            if (!PCI_PDO_EXPOSE_IO_BARS && (Flags & PCI_ADDRESS_IO_SPACE))
+            if ((Flags & PCI_ADDRESS_IO_SPACE) && !PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base))
                 continue;
 
             if (!((Flags & PCI_ADDRESS_IO_SPACE) ? IoDecode : MemDecode))
@@ -3501,7 +3767,7 @@ PdoQueryResources(
                 continue;
             }
 
-            if (!PCI_PDO_EXPOSE_IO_BARS && (Flags & PCI_ADDRESS_IO_SPACE))
+            if ((Flags & PCI_ADDRESS_IO_SPACE) && !PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base))
                 continue;
 
             if (!((Flags & PCI_ADDRESS_IO_SPACE) ? IoDecode : MemDecode))
@@ -4010,6 +4276,7 @@ InterfacePciDevicePresent(
                 PciDevice->PciConfig.DeviceID == DeviceID)
             {
                 if (!(Flags & PCI_USE_SUBSYSTEM_IDS) ||
+                    /* TODO: a bridge's subsystem is its capability 0Dh value, as in pciids.c */
                     (PciDevice->PciConfig.u.type0.SubVendorID == SubVendorID &&
                      PciDevice->PciConfig.u.type0.SubSystemID == SubSystemID))
                 {
@@ -4060,6 +4327,7 @@ CheckPciDevice(
     }
 
     if ((Parameters->Flags & PCI_USE_SUBSYSTEM_IDS) &&
+        /* TODO: a bridge's subsystem is its capability 0Dh value, as in pciids.c */
         (PciConfig->u.type0.SubVendorID != Parameters->SubVendorID ||
          PciConfig->u.type0.SubSystemID != Parameters->SubSystemID))
     {
@@ -4684,6 +4952,25 @@ PdoQueryInterface(
         }
     }
     else if (RtlCompareMemory(IrpSp->Parameters.QueryInterface.InterfaceType,
+                              &GUID_MSIX_TABLE_CONFIG_INTERFACE, sizeof(GUID)) == sizeof(GUID))
+    {
+        if (IrpSp->Parameters.QueryInterface.Version != PCI_MSIX_TABLE_CONFIG_INTERFACE_VERSION)
+        {
+            Status = STATUS_NOT_SUPPORTED;
+        }
+        else if (IrpSp->Parameters.QueryInterface.Size < PCI_MSIX_TABLE_CONFIG_MINIMUM_SIZE)
+        {
+            Status = STATUS_BUFFER_TOO_SMALL;
+        }
+        else
+        {
+            Status = PciPdoGetMsixConfigInterface(
+                         (PPDO_DEVICE_EXTENSION)DeviceObject->DeviceExtension,
+                         (PPCI_MSIX_TABLE_CONFIG_INTERFACE)IrpSp->Parameters.QueryInterface.Interface,
+                         IrpSp->Parameters.QueryInterface.Size);
+        }
+    }
+    else if (RtlCompareMemory(IrpSp->Parameters.QueryInterface.InterfaceType,
                               &GUID_AGP_TARGET_BUS_INTERFACE_STANDARD, sizeof(GUID)) == sizeof(GUID))
     {
         DPRINT("GUID_AGP_TARGET_BUS_INTERFACE_STANDARD requested\n");
@@ -4843,6 +5130,7 @@ PciPdoProgramType0Bars(
     UCHAR Bar;
     USHORT OriginalCommand;
     USHORT DisabledCommand;
+    BOOLEAN DecodeDisabled = FALSE;
     NTSTATUS Status = STATUS_SUCCESS;
 
     if (PCI_CONFIGURATION_TYPE(PciConfig) != PCI_DEVICE_TYPE)
@@ -4883,11 +5171,6 @@ PciPdoProgramType0Bars(
 
     OriginalCommand = PciConfig->Command;
     DisabledCommand = OriginalCommand & ~(PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_IO_SPACE);
-    if (DisabledCommand != OriginalCommand &&
-        PciPdoSetBusDataByOffset(DeviceExtension, &DisabledCommand, FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(DisabledCommand)) != sizeof(DisabledCommand))
-    {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
 
     for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
     {
@@ -4918,7 +5201,7 @@ PciPdoProgramType0Bars(
             continue;
 
         IsIo = !!(Flags & PCI_ADDRESS_IO_SPACE);
-        if (IsIo && !PCI_PDO_EXPOSE_IO_BARS)
+        if (IsIo && !PciPdoIoBarReachable(DeviceExtension->PciDevice->BusNumber, Base))
             continue;
         for (ResourceIndex = 0; ResourceIndex < AssignedCount; ResourceIndex++)
         {
@@ -4982,6 +5265,21 @@ PciPdoProgramType0Bars(
         LowPart = (ULONG)BarValue;
         HighPart = (ULONG)(BarValue >> 32);
 
+        if (LowPart == OriginalBars[CurrentBar] &&
+            (NextBar != CurrentBar + 2 || HighPart == OriginalBars[CurrentBar + 1]))
+        {
+            continue;
+        }
+        if (!DecodeDisabled && DisabledCommand != OriginalCommand)
+        {
+            if (PciPdoSetBusDataByOffset(DeviceExtension, &DisabledCommand, FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(DisabledCommand)) != sizeof(DisabledCommand))
+            {
+                Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+                break;
+            }
+            DecodeDisabled = TRUE;
+        }
+
         if (PciPdoSetBusDataByOffset(DeviceExtension, &LowPart, 0x10 + CurrentBar * sizeof(ULONG), sizeof(LowPart)) != sizeof(LowPart))
         {
             Status = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -5036,7 +5334,7 @@ PciPdoProgramType0Bars(
         RtlCopyMemory(PciConfig->u.type0.BaseAddresses, OriginalBars, sizeof(OriginalBars));
     }
 
-    if (DisabledCommand != OriginalCommand)
+    if (DecodeDisabled)
     {
         if (PciPdoSetBusDataByOffset(DeviceExtension, &OriginalCommand, FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(OriginalCommand)) != sizeof(OriginalCommand) &&
             NT_SUCCESS(Status))
@@ -5049,49 +5347,212 @@ PciPdoProgramType0Bars(
 }
 
 static
-VOID
-PciPdoProgramBridgeMemoryWindow(
+BOOLEAN
+PciPdoWindowBounds(
+    _In_ PCM_PARTIAL_RESOURCE_DESCRIPTOR Window,
+    _In_ ULONGLONG Granularity,
+    _In_ ULONGLONG Highest,
+    _Out_ PULONGLONG Start,
+    _Out_ PULONGLONG End)
+{
+    ULONGLONG Length;
+
+    ASSERT(Granularity != 0 && (Granularity & (Granularity - 1)) == 0);
+
+    if (Window->Type == CmResourceTypePort)
+    {
+        *Start = (ULONGLONG)Window->u.Port.Start.QuadPart;
+        Length = Window->u.Port.Length;
+    }
+    else
+    {
+        Length = PciMemoryDescriptorLength(Window);
+        *Start = (ULONGLONG)Window->u.Memory.Start.QuadPart;
+    }
+
+    if (Length == 0 || Length - 1 > Highest || *Start > Highest - (Length - 1))
+        return FALSE;
+
+    *End = *Start + (Length - 1);
+    return ((*Start & (Granularity - 1)) == 0) && (((*End + 1) & (Granularity - 1)) == 0);
+}
+
+/* A bridge forwards exactly the windows it was given: a window that differs from the registers is written with decoding off */
+static
+NTSTATUS
+PciPdoProgramBridgeWindows(
     _Inout_ PPDO_DEVICE_EXTENSION DeviceExtension,
     _In_ PCM_RESOURCE_LIST ResourceList)
 {
     PCI_COMMON_CONFIG *PciConfig = &DeviceExtension->PciDevice->PciConfig;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Memory = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Prefetch = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Io = NULL;
     PCM_FULL_RESOURCE_DESCRIPTOR FullDescriptor;
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR Partial;
-    ULONGLONG Start, End;
-    USHORT Base, Limit;
+    ULONGLONG MemStart = 0, MemEnd = 0, PrefStart = 0, PrefEnd = 0, IoStart = 0, IoEnd = 0;
+    ULONGLONG CurrentStart, CurrentEnd;
+    BOOLEAN WriteMem = FALSE, WritePref = FALSE, WriteIo = FALSE;
+    USHORT OriginalCommand, DisabledCommand;
+    BOOLEAN Prefetch64, Io32;
     ULONG FullIndex, PartialIndex;
 
-    if (PCI_CONFIGURATION_TYPE(PciConfig) != PCI_BRIDGE_TYPE ||
-        (((ULONG)PciConfig->u.type1.MemoryBase << 16) & 0xFFF00000) <= (((ULONG)PciConfig->u.type1.MemoryLimit << 16) | 0x000FFFFF))
-        return;
+    if (PCI_CONFIGURATION_TYPE(PciConfig) != PCI_BRIDGE_TYPE)
+        return STATUS_SUCCESS;
+
     FullDescriptor = &ResourceList->List[0];
     for (FullIndex = 0; FullIndex < ResourceList->Count; FullIndex++)
     {
         for (PartialIndex = 0; PartialIndex < FullDescriptor->PartialResourceList.Count; PartialIndex++)
         {
-            Partial = &FullDescriptor->PartialResourceList.PartialDescriptors[PartialIndex];
-            if (Partial->Type != CmResourceTypeMemory || !(Partial->Flags & CM_RESOURCE_MEMORY_WINDOW_DECODE) ||
-                (Partial->Flags & CM_RESOURCE_MEMORY_PREFETCHABLE) || Partial->u.Memory.Length == 0)
-                continue;
-            Start = (ULONGLONG)Partial->u.Memory.Start.QuadPart;
-            End = Start + Partial->u.Memory.Length - 1;
-            if (End > 0xFFFFFFFFULL || (Start & 0xFFFFF) || ((End + 1) & 0xFFFFF))
-                continue;
-            Base = (USHORT)((Start >> 16) & 0xFFF0);
-            Limit = (USHORT)((End >> 16) & 0xFFF0);
-            PciPdoSetBusDataByOffset(DeviceExtension, &Base, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.MemoryBase), sizeof(Base));
-            PciPdoSetBusDataByOffset(DeviceExtension, &Limit, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.MemoryLimit), sizeof(Limit));
-            PciConfig->u.type1.MemoryBase = Base;
-            PciConfig->u.type1.MemoryLimit = Limit;
-            DPRINT1("PCI: bridge %02lx:%02x.%u memory window [0x%I64x-0x%I64x] for bus %u\n",
-                    DeviceExtension->PciDevice->BusNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber,
-                    DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber, Start, End,
-                    PciConfig->u.type1.SecondaryBus);
-            return;
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR Partial = &FullDescriptor->PartialResourceList.PartialDescriptors[PartialIndex];
+
+            if ((Partial->Type == CmResourceTypeMemory || Partial->Type == CmResourceTypeMemoryLarge) &&
+                (Partial->Flags & CM_RESOURCE_MEMORY_WINDOW_DECODE))
+            {
+                if (Partial->Flags & CM_RESOURCE_MEMORY_PREFETCHABLE)
+                {
+                    if (Prefetch == NULL)
+                        Prefetch = Partial;
+                }
+                else if (Memory == NULL)
+                {
+                    Memory = Partial;
+                }
+            }
+            else if (Partial->Type == CmResourceTypePort && (Partial->Flags & CM_RESOURCE_PORT_WINDOW_DECODE) && Io == NULL)
+            {
+                Io = Partial;
+            }
         }
-        FullDescriptor = (PCM_FULL_RESOURCE_DESCRIPTOR)(FullDescriptor->PartialResourceList.PartialDescriptors +
-                                                         FullDescriptor->PartialResourceList.Count);
+        FullDescriptor = CmiGetNextResourceDescriptor(FullDescriptor);
     }
+
+    Prefetch64 = (PciConfig->u.type1.PrefetchBase & PCI_PREF_RANGE_TYPE_MASK) == PCI_PREF_RANGE_TYPE_64;
+    Io32 = (PciConfig->u.type1.IOBase & PCI_IO_RANGE_TYPE_MASK) == PCI_IO_RANGE_TYPE_32;
+
+    if ((Memory != NULL && !PciPdoWindowBounds(Memory, 0x100000, 0xFFFFFFFFULL, &MemStart, &MemEnd)) ||
+        (Prefetch != NULL && !PciPdoWindowBounds(Prefetch, 0x100000, Prefetch64 ? MAXULONGLONG : 0xFFFFFFFFULL, &PrefStart, &PrefEnd)) ||
+        (Io != NULL && !PciPdoWindowBounds(Io, 0x1000, Io32 ? 0xFFFFFFFFULL : 0xFFFFULL, &IoStart, &IoEnd)))
+    {
+        DPRINT1("PCI: bridge %02lx:%02x.%u was given a window its registers cannot hold\n",
+                DeviceExtension->PciDevice->BusNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber,
+                DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    if (Memory != NULL)
+    {
+        CurrentStart = ((ULONG)PciConfig->u.type1.MemoryBase << 16) & 0xFFF00000;
+        CurrentEnd = ((ULONG)PciConfig->u.type1.MemoryLimit << 16) | 0x000FFFFF;
+        WriteMem = (CurrentStart != MemStart || CurrentEnd != MemEnd);
+    }
+    if (Prefetch != NULL)
+    {
+        CurrentStart = ((ULONGLONG)PciConfig->u.type1.PrefetchBase << 16) & 0xFFF00000ULL;
+        CurrentEnd = ((ULONGLONG)PciConfig->u.type1.PrefetchLimit << 16) | 0x000FFFFFULL;
+        if (Prefetch64)
+        {
+            CurrentStart |= (ULONGLONG)PciConfig->u.type1.PrefetchBaseUpper32 << 32;
+            CurrentEnd |= (ULONGLONG)PciConfig->u.type1.PrefetchLimitUpper32 << 32;
+        }
+        WritePref = (CurrentStart != PrefStart || CurrentEnd != PrefEnd);
+    }
+    if (Io != NULL)
+    {
+        CurrentStart = ((ULONG)PciConfig->u.type1.IOBase & 0xF0) << 8;
+        CurrentEnd = (((ULONG)PciConfig->u.type1.IOLimit & 0xF0) << 8) | 0xFFF;
+        if (Io32)
+        {
+            CurrentStart |= (ULONG)PciConfig->u.type1.IOBaseUpper16 << 16;
+            CurrentEnd |= (ULONG)PciConfig->u.type1.IOLimitUpper16 << 16;
+        }
+        WriteIo = (CurrentStart != IoStart || CurrentEnd != IoEnd);
+    }
+
+    if (!WriteMem && !WritePref && !WriteIo)
+        return STATUS_SUCCESS;
+
+    OriginalCommand = PciConfig->Command;
+    DisabledCommand = OriginalCommand & ~(PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_IO_SPACE);
+    if (DisabledCommand != OriginalCommand &&
+        PciPdoSetBusDataByOffset(DeviceExtension, &DisabledCommand, FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(DisabledCommand)) != sizeof(DisabledCommand))
+    {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    if (WriteMem)
+    {
+        USHORT Base = (USHORT)((MemStart >> 16) & 0xFFF0);
+        USHORT Limit = (USHORT)((MemEnd >> 16) & 0xFFF0);
+
+        PciPdoSetBusDataByOffset(DeviceExtension, &Base, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.MemoryBase), sizeof(Base));
+        PciPdoSetBusDataByOffset(DeviceExtension, &Limit, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.MemoryLimit), sizeof(Limit));
+        PciConfig->u.type1.MemoryBase = Base;
+        PciConfig->u.type1.MemoryLimit = Limit;
+        DPRINT1("PCI: bridge %02lx:%02x.%u memory window [0x%I64x-0x%I64x] for bus %u\n",
+                DeviceExtension->PciDevice->BusNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber,
+                DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber, MemStart, MemEnd, PciConfig->u.type1.SecondaryBus);
+    }
+
+    if (WritePref)
+    {
+        USHORT Base = (USHORT)(((PrefStart >> 16) & 0xFFF0) | (PciConfig->u.type1.PrefetchBase & PCI_PREF_RANGE_TYPE_MASK));
+        USHORT Limit = (USHORT)(((PrefEnd >> 16) & 0xFFF0) | (PciConfig->u.type1.PrefetchLimit & PCI_PREF_RANGE_TYPE_MASK));
+        ULONG BaseUpper = (ULONG)(PrefStart >> 32);
+        ULONG LimitUpper = (ULONG)(PrefEnd >> 32);
+        ULONG Zero = 0;
+
+        if (Prefetch64)
+            PciPdoSetBusDataByOffset(DeviceExtension, &Zero, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.PrefetchLimitUpper32), sizeof(Zero));
+        PciPdoSetBusDataByOffset(DeviceExtension, &Base, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.PrefetchBase), sizeof(Base));
+        PciPdoSetBusDataByOffset(DeviceExtension, &Limit, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.PrefetchLimit), sizeof(Limit));
+        if (Prefetch64)
+        {
+            PciPdoSetBusDataByOffset(DeviceExtension, &BaseUpper, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.PrefetchBaseUpper32), sizeof(BaseUpper));
+            PciPdoSetBusDataByOffset(DeviceExtension, &LimitUpper, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.PrefetchLimitUpper32), sizeof(LimitUpper));
+            PciConfig->u.type1.PrefetchBaseUpper32 = BaseUpper;
+            PciConfig->u.type1.PrefetchLimitUpper32 = LimitUpper;
+        }
+        PciConfig->u.type1.PrefetchBase = Base;
+        PciConfig->u.type1.PrefetchLimit = Limit;
+        DPRINT1("PCI: bridge %02lx:%02x.%u prefetchable window [0x%I64x-0x%I64x] for bus %u\n",
+                DeviceExtension->PciDevice->BusNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber,
+                DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber, PrefStart, PrefEnd, PciConfig->u.type1.SecondaryBus);
+    }
+
+    if (WriteIo)
+    {
+        UCHAR Base = (UCHAR)(((IoStart >> 8) & 0xF0) | (PciConfig->u.type1.IOBase & PCI_IO_RANGE_TYPE_MASK));
+        UCHAR Limit = (UCHAR)(((IoEnd >> 8) & 0xF0) | (PciConfig->u.type1.IOLimit & PCI_IO_RANGE_TYPE_MASK));
+        USHORT BaseUpper = (USHORT)(IoStart >> 16);
+        USHORT LimitUpper = (USHORT)(IoEnd >> 16);
+        ULONG Closed = 0x0000FFFF;
+
+        if (Io32)
+            PciPdoSetBusDataByOffset(DeviceExtension, &Closed, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.IOBaseUpper16), sizeof(Closed));
+        PciPdoSetBusDataByOffset(DeviceExtension, &Base, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.IOBase), sizeof(Base));
+        PciPdoSetBusDataByOffset(DeviceExtension, &Limit, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.IOLimit), sizeof(Limit));
+        if (Io32)
+        {
+            PciPdoSetBusDataByOffset(DeviceExtension, &BaseUpper, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.IOBaseUpper16), sizeof(BaseUpper));
+            PciPdoSetBusDataByOffset(DeviceExtension, &LimitUpper, FIELD_OFFSET(PCI_COMMON_CONFIG, u.type1.IOLimitUpper16), sizeof(LimitUpper));
+            PciConfig->u.type1.IOBaseUpper16 = BaseUpper;
+            PciConfig->u.type1.IOLimitUpper16 = LimitUpper;
+        }
+        PciConfig->u.type1.IOBase = Base;
+        PciConfig->u.type1.IOLimit = Limit;
+        DPRINT1("PCI: bridge %02lx:%02x.%u I/O window [0x%I64x-0x%I64x] for bus %u\n",
+                DeviceExtension->PciDevice->BusNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber,
+                DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber, IoStart, IoEnd, PciConfig->u.type1.SecondaryBus);
+    }
+
+    if (DisabledCommand != OriginalCommand &&
+        PciPdoSetBusDataByOffset(DeviceExtension, &OriginalCommand, FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(OriginalCommand)) != sizeof(OriginalCommand))
+    {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -5190,7 +5651,9 @@ PdoStartDevice(
     Status = PciPdoProgramType0Bars(DeviceExtension, RawResList);
     if (!NT_SUCCESS(Status))
         return Status;
-    PciPdoProgramBridgeMemoryWindow(DeviceExtension, RawResList);
+    Status = PciPdoProgramBridgeWindows(DeviceExtension, RawResList);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     PciPdoCacheMsiInfo(DeviceExtension);
     PciPdoPublishDeviceProperties(DeviceExtension);
@@ -5407,6 +5870,8 @@ PdoStartDevice(
     }
 
     /* A function left signalling messages from a previous start would never raise the line interrupt it now has */
+    if (!UsingMsix)
+        PciPdoFreeMsixConfig(DeviceExtension->PciDevice);
     if (!UsingMsix && DeviceExtension->PciDevice->MsixCapability != 0)
         PciPdoClearConfigBit(DeviceExtension, DeviceExtension->PciDevice->MsixCapability + PCI_MSIX_FLAGS, PCI_MSIX_FLAGS_ENABLE);
     if (!UsingMsi && DeviceExtension->PciDevice->MsiCapability != 0)
@@ -5700,6 +6165,7 @@ PdoDelete(
         IoFreeWorkItem(DeviceExtension->D3ColdWorkItem);
     if (Device->SavedMsixTable != NULL)
         ExFreePoolWithTag(Device->SavedMsixTable, TAG_PCI);
+    PciPdoFreeMsixConfig(Device);
     ExFreePoolWithTag(Device, TAG_PCI);
     IoDeleteDevice(DeviceExtension->Common.DeviceObject);
 }
@@ -5824,6 +6290,7 @@ PdoPnpControl(
         case IRP_MN_SURPRISE_REMOVAL:
             DeviceExtension->Started = FALSE;
             PciPdoDisableDecodes(DeviceExtension);
+            PciPdoFreeMsixConfig(DeviceExtension->PciDevice);
             PciPdoReleaseMessageRoutes(DeviceExtension);
             Status = STATUS_SUCCESS;
             break;
@@ -5832,6 +6299,7 @@ PdoPnpControl(
             DeviceExtension->Started = FALSE;
             PdoCompleteWaitWake(DeviceExtension, STATUS_NO_SUCH_DEVICE);
             PciPdoDisableDecodes(DeviceExtension);
+            PciPdoFreeMsixConfig(DeviceExtension->PciDevice);
             PciPdoReleaseMessageRoutes(DeviceExtension);
             IoReleaseRemoveLockAndWait(&DeviceExtension->RemoveLock, Irp);
             PdoPowerDownForRemove(DeviceObject, DeviceExtension);

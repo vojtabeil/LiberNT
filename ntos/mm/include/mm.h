@@ -14,12 +14,35 @@
 #include <mm/include/mivad.h>
 #include <mm/include/miasync.h>
 
+/* Session space is SessionTopLevelEntries entries of the level SessionLevelDepth below the top. */
+FORCEINLINE
+LONG
+MiSessionLevel(
+    _In_ const MI_ARCH_DESCRIPTOR *Arch)
+{
+    MI_ASSERT(Arch->SessionLevelDepth <= 1 && Arch->SessionLevelDepth < Arch->PagingLevels);
+    return (LONG)Arch->PagingLevels - 1 - (LONG)Arch->SessionLevelDepth;
+}
+
+FORCEINLINE
+ULONG64
+MiSessionSpan(
+    _In_ const MI_ARCH_DESCRIPTOR *Arch)
+{
+    return 1ULL << Arch->Level[MiSessionLevel(Arch)].Shift;
+}
+
 struct _MI_SYSTEM;
 struct _MI_SECTION_VIEW;
 
 #define MI_TLB_BATCH_SIZE 32
 #define MI_EMPTY_TABLE_CACHE_SIZE 8
 #define MI_VAD_CACHE_SIZE 16
+#define MI_STALE_VIEW_LIMIT 32
+
+#define MI_TLB_INVALIDATE_RANGES 0
+#define MI_TLB_INVALIDATE_NONE   1
+#define MI_TLB_INVALIDATE_ALL    2
 
 typedef struct _MI_EMPTY_TABLE
 {
@@ -42,6 +65,9 @@ typedef struct _MI_TLB_BATCH
 {
     ULONG Count;
     BOOLEAN DeferTables;
+    UCHAR Invalidate;
+    ULONG64 CoverStart;
+    ULONG64 CoverEnd;
     MI_TLB_BATCH_ENTRY Entry[MI_TLB_BATCH_SIZE];
 } MI_TLB_BATCH, *PMI_TLB_BATCH;
 
@@ -57,8 +83,10 @@ typedef struct _MI_ADDRESS_SPACE
     ULONG RootFrame;
     BOOLEAN IsSystem;
     BOOLEAN IsSession;
-    MI_RWLOCK Lock;
-    MI_VAD_ROOT VadRoot;
+    MI_CACHE_ALIGNED MI_RWLOCK Lock;
+    MI_CACHE_ALIGNED MI_VAD_ROOT VadRoot;
+    struct _MI_VAD *CfgBitmap;
+    BOOLEAN CfgExportSuppression;
     MI_VAD_ROOT AweRoot;
     MI_VAD_ROOT CloneRoot;
     struct _MI_CLONE_RANGE *volatile CloneHint;
@@ -73,7 +101,7 @@ typedef struct _MI_ADDRESS_SPACE
     BOOLEAN HasWriteWatch;
     BOOLEAN ExecuteData;
 
-    volatile LONG64 CommittedPages;
+    MI_CACHE_ALIGNED volatile LONG64 CommittedPages;
     volatile LONG64 ResidentPages;
     volatile LONG64 PageTablePages;
     volatile LONG64 Faults;
@@ -117,6 +145,8 @@ typedef struct _MI_SYSTEM
     struct _MI_PAGEFILE *PageFile;
     struct _MI_SYSTEM_PTES *SystemPtes;
     MI_SPINLOCK SegmentListLock;
+    MI_MUTEX CfgPageLock;
+    LIST_ENTRY CfgPages;
     LIST_ENTRY SegmentList;
     LIST_ENTRY UnusedSegmentList;
     LIST_ENTRY SegmentChunkHash[1024];
@@ -129,6 +159,9 @@ typedef struct _MI_SYSTEM
     ULONG64 (*OwnerProcessors)(_In_ PVOID Owner);
     PMI_EXPAND_COMMIT ExpandCommit;
     VOID (*UnusedSegmentsExceeded)(_Inout_ struct _MI_SYSTEM *System);
+    struct _MI_VAD *StaleViews[MI_STALE_VIEW_LIMIT];
+    ULONG StaleViewCount;
+    struct _MI_VAD *StaleVadSpares;
 } MI_SYSTEM, *PMI_SYSTEM;
 
 FORCEINLINE
@@ -173,9 +206,12 @@ NTSTATUS MiPtSplitBootBlock(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Virtua
                             _Inout_ PMI_PTE AliasSlot, _In_ ULONG ParentFrame);
 VOID MiPtPruneEmpty(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress);
 VOID MiPtFlushEmpty(_Inout_ PMI_ADDRESS_SPACE Space);
+VOID MiPtReleaseEmptyRange(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULONG64 End);
 VOID MiPtCacheEmpty(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG TableFrame, _In_ ULONG64 VirtualAddress);
 VOID MiPtWrite(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _Inout_ PMI_PTE Slot,
                _In_ ULONG TableFrame, _In_ MI_PTE Value);
+MI_PTE MiPtInvalidate(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _Inout_ PMI_PTE Slot,
+                      _In_ ULONG TableFrame, _In_ MI_PTE Value);
 ULONG64 MiPtSlotAddress(_In_ PMI_PTE Slot, _In_ ULONG TableFrame, _In_ ULONG64 VirtualAddress);
 ULONG64 MiPtNextTableBoundary(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress);
 BOOLEAN MiPtVirtualAddressFromSlot(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 SlotAddress,
@@ -210,6 +246,11 @@ VOID MiPtUnpinRange(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress
 #define MI_MEM_RESERVE_PLACEHOLDER  0x00080000
 #define MI_MEM_REPLACE_PLACEHOLDER  0x02000000
 #define MI_MEM_WRITE_WATCH          0x04000000
+#define MI_MEM_NO_EXECUTE_IMAGE     0x08000000
+#define MI_MEM_CFG_SCP              0x10000000
+#define MI_PROT_CFG_NO_UPDATE       0x80000000UL
+#define MI_CFG_FID_SUPPRESSED       0x01
+#define MI_CFG_EXPORT_SUPPRESSED    0x02
 #define MI_MEM_COALESCE_PLACEHOLDERS 0x00000001
 #define MI_MEM_PRESERVE_PLACEHOLDER 0x00000002
 
@@ -222,7 +263,8 @@ typedef enum _MI_VAD_KIND
     MiVadPhysical,
     MiVadLarge,
     MiVadAwe,
-    MiVadRotate
+    MiVadRotate,
+    MiVadCfgBitmap
 } MI_VAD_KIND;
 
 struct _MI_SEGMENT;
@@ -242,14 +284,33 @@ typedef struct _MI_VAD
     BOOLEAN EcCode;
     BOOLEAN Placeholder;
     BOOLEAN FromPlaceholder;
+    BOOLEAN StaleView;
+    BOOLEAN NoExecuteImage;
+    BOOLEAN CfgScp;
+    BOOLEAN CfgNeutral;
+    BOOLEAN NoChange;
     volatile LONG PteTouched;
     struct _MI_SEGMENT *Segment;
+    struct _MI_SEGMENT *CfgPage;
     ULONG64 SegmentPageOffset;
     volatile LONG64 CommitCharge;
     PMI_FRAME_NUMBER RotateFrames;
     PUCHAR WriteWatchBits;
     ULONG64 WriteWatchBase;
 } MI_VAD, *PMI_VAD;
+
+FORCEINLINE struct _MI_SEGMENT *
+MiViewBackingPage(PMI_VAD Vad, ULONG64 Address, PULONG64 Page)
+{
+    ULONG64 Vpn = Address >> PAGE_SHIFT;
+    if (Vad->CfgPage != NULL && Vpn == Vad->Node.EndingVpn)
+    {
+        *Page = 0;
+        return Vad->CfgPage;
+    }
+    *Page = Vad->SegmentPageOffset + (Vpn - Vad->Node.StartingVpn);
+    return Vad->Segment;
+}
 
 FORCEINLINE
 VOID
@@ -264,7 +325,8 @@ MiAssertPlaceholderVad(_In_ PMI_VAD Vad)
 }
 
 #define MI_VAD_IS_DIRECT(v)   ((v)->Type == MiVadSystem || (v)->Type == MiVadPhysical || \
-                              (v)->Type == MiVadLarge || (v)->Type == MiVadAwe || (v)->Type == MiVadRotate)
+                              (v)->Type == MiVadLarge || (v)->Type == MiVadAwe || (v)->Type == MiVadRotate || \
+                              (v)->Type == MiVadCfgBitmap)
 
 typedef struct _MI_CLONE_PAGE
 {
@@ -309,6 +371,7 @@ typedef struct _MI_MEMORY_INFORMATION
     ULONG State;
     ULONG Protect;
     ULONG Type;
+    BOOLEAN NoExecuteImage;
 } MI_MEMORY_INFORMATION, *PMI_MEMORY_INFORMATION;
 
 typedef struct _MI_WORKING_SET_EX_INFORMATION
@@ -405,6 +468,19 @@ NTSTATUS MiRotateQuery(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddr
 NTSTATUS MiRotateApply(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _In_ ULONG64 Size,
                        _In_opt_ const MI_FRAME_NUMBER *Frames, _In_ ULONG LeafFlags);
 VOID MiCleanAddressSpace(_Inout_ PMI_ADDRESS_SPACE Space);
+NTSTATUS MiCfgCreateBitmapLocked(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Base, _In_ ULONG64 Size);
+NTSTATUS MiCfgGetBitmapPageLocked(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Offset, _In_ BOOLEAN Create,
+                                  _Out_ PULONG Frame);
+VOID MiCfgDeleteBitmapLocked(_Inout_ PMI_ADDRESS_SPACE Space);
+NTSTATUS MiCfgPrepareRangeLocked(PMI_ADDRESS_SPACE Space, ULONG64 Start, ULONG64 End);
+VOID MiCfgFillRangeLocked(PMI_ADDRESS_SPACE Space, ULONG64 Start, ULONG64 End, UCHAR Value);
+NTSTATUS MiCfgSetTargetLocked(PMI_ADDRESS_SPACE Space, ULONG64 Address, UCHAR Value);
+NTSTATUS MiCfgInitializeImageLocked(PMI_ADDRESS_SPACE Space, PMI_VAD Vad);
+BOOLEAN MiCfgIsSuppressedExport(PMI_VAD Vad, ULONG64 Address);
+VOID MiPageStatus(PMI_ADDRESS_SPACE Space, PMI_VAD Vad, ULONG64 VirtualAddress, BOOLEAN Shared,
+                  PBOOLEAN Committed, PULONG Protection);
+NTSTATUS MiCfgCloneBitmapLocked(_Inout_ PMI_ADDRESS_SPACE Source, _Inout_ PMI_ADDRESS_SPACE Target);
+ULONG64 MiCfgBitmapRegionEndLocked(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Address, _In_ BOOLEAN Committed);
 NTSTATUS MiMapFramesUser(_Inout_ PMI_ADDRESS_SPACE Space, _In_ const MI_FRAME_NUMBER *Frames, _In_ ULONG PageCount,
                          _In_ ULONG Protection, _In_ ULONG LeafFlags, _In_ BOOLEAN LockedPages,
                          _Inout_ PULONG64 BaseAddress);
@@ -432,6 +508,8 @@ NTSTATUS MiCopyOnWrite(_Inout_ PMI_ADDRESS_SPACE Space, _In_ PMI_VAD Vad, _In_ U
 NTSTATUS MiResolvePrototypeFault(_Inout_ PMI_ADDRESS_SPACE Space, _In_ PMI_VAD Vad, _In_ ULONG64 VirtualAddress,
                                  _Inout_ PMI_PTE Slot, _In_ ULONG TableFrame, _In_ MI_FAULT_ACCESS Access,
                                  _In_ BOOLEAN ConsumeGuard);
+VOID MiPrefaultCacheView(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _In_ ULONG64 Length,
+                         _In_ MI_FAULT_ACCESS Access);
 NTSTATUS MiMakePageValid(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _Inout_ PMI_PTE Slot,
                          _In_ ULONG TableFrame, _In_ ULONG Frame, _In_ ULONG Protection, _In_ BOOLEAN Dirty);
 VOID MiReleasePageBacking(_Inout_ struct _MI_SYSTEM *System, _In_ ULONG Frame);
@@ -473,6 +551,8 @@ VOID MiDeletePte(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _
 VOID MiDeleteUnclonedPte(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _Inout_ PMI_PTE Slot,
                          _In_ ULONG TableFrame, _In_ MI_PTE NewValue);
 PMI_VAD MiVadLocate(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress);
+VOID MiSetVadNoChange(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Base, _In_ BOOLEAN NoChange);
+BOOLEAN MiClearVadNoChangeIfPresent(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Base);
 PMI_VAD MiVadAllocateAndLock(_Inout_ PMI_ADDRESS_SPACE Space);
 PMI_VAD MiVadPopFree(_Inout_ PMI_ADDRESS_SPACE Space);
 BOOLEAN MiVadCacheFree(_Inout_ PMI_ADDRESS_SPACE Space, _Inout_ PMI_VAD Vad);
@@ -498,9 +578,9 @@ typedef struct _MI_FILE_OPS
                           _In_ PVOID Buffer, _In_ MI_READ_COMPLETION Completion,
                           _In_opt_ PVOID CompletionContext);
     BOOLEAN WholePageReads;
-    /* Optional synchronous clustered read. Success requires every frame to be filled. */
+    /* Optional synchronous clustered read. Bytes past Transferred lie beyond the end of the file. */
     NTSTATUS (*ReadPages)(_In_opt_ PVOID Context, _In_ ULONG64 Offset,
-                          _In_ const ULONG *Frames, _In_ ULONG PageCount);
+                          _In_ const ULONG *Frames, _In_ ULONG PageCount, _Out_ PULONG Transferred);
     /* Optional. Writers that do not come from the file system claim the file
      * before taking segment locks: file system locks order before them, and a
      * truncating writer can hold those while it waits on a segment. The
@@ -514,6 +594,8 @@ typedef struct _MI_FILE_OPS
 
 #define MI_MAX_FILE_IO_PAGES 16
 #define MI_MAX_FILE_WRITE_PAGES 64
+#define MI_MAX_FILE_FLUSH_PAGES 256
+#define MI_MAX_FILE_PREFETCH_PAGES 256
 
 typedef struct _MI_SEGMENT_LAYOUT
 {
@@ -563,6 +645,16 @@ typedef struct _MI_SEGMENT
     ULONG ActiveWriters;
     UCHAR Kind;
     BOOLEAN Reserved;
+    BOOLEAN CloseWhenUnused;
+    /* Unused without frames: the segment thread deletes it, so no caller's transient reference closes its file */
+    BOOLEAN DeleteWhenIdle;
+    VOID (*BuildCfgPage)(PVOID Page, ULONG64 Bitmap, BOOLEAN ExportSuppression);
+    BOOLEAN CfgInstrumented;
+    BOOLEAN CfgSystemDll;
+    BOOLEAN CfgExportSuppression;
+    UCHAR CfgEntrySize;
+    ULONG CfgEntryCount;
+    PUCHAR CfgEntries;
     ULONG Protection;
     volatile LONG64 SizeInBytes;
     volatile LONG64 PageCount;
@@ -632,24 +724,28 @@ VOID MiSegmentReleaseAdoptedFrame(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Page
 VOID MiSegmentReference(_Inout_ PMI_SEGMENT Segment);
 BOOLEAN MiSegmentTryReference(_Inout_ PMI_SEGMENT Segment);
 BOOLEAN MiTlbBatchBegin(_Inout_ PMI_ADDRESS_SPACE Space, _Out_ PMI_TLB_BATCH Batch);
+VOID MiTlbBatchCover(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULONG64 End);
 VOID MiTlbBatchEnd(_Inout_ PMI_ADDRESS_SPACE Space, _In_ BOOLEAN Owner);
 VOID MiTlbBatchAdd(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _In_ ULONG Frame,
                    _In_opt_ PMI_SEGMENT Segment, _In_opt_ PMI_PTE Proto, _In_ BOOLEAN Private);
 VOID MiTlbBatchAddClone(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _In_ ULONG Frame,
                         _Inout_ struct _MI_CLONE_PAGE *Page);
 BOOLEAN MiSegmentDereferenceAndClose(_Inout_ PMI_SEGMENT Segment);
+VOID MiSegmentCloseWhenUnused(_Inout_ PMI_SEGMENT Segment);
 ULONG MiSegmentPurgeUnused(_Inout_ PMI_SYSTEM System, _In_ ULONG MaximumCount);
 ULONG MiSegmentTrimUnused(_Inout_ PMI_SYSTEM System);
 VOID MiSegmentDereference(_Inout_ PMI_SEGMENT Segment);
 NTSTATUS MiSegmentExtend(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 NewSizeInBytes);
 NTSTATUS MiSegmentFlush(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length);
 BOOLEAN MiSegmentPurge(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length);
+BOOLEAN MiSegmentHoldsFrames(_Inout_ PMI_SEGMENT Segment);
 BOOLEAN MiSegmentIsResident(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length);
 NTSTATUS MiSegmentMakeResident(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length);
 NTSTATUS MiSegmentFaultIn(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Page, _In_ ULONG ReadAhead);
 NTSTATUS MiSegmentMakeResidentBeyond(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length,
                                      _In_ ULONG64 ValidDataLength);
 NTSTATUS MiSegmentPrefetch(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length);
+NTSTATUS MiPrefetchVirtualRange(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Base, _In_ ULONG64 Size);
 VOID MiSegmentDrainReads(_Inout_ PMI_SEGMENT Segment, _Inout_ PMI_ASYNC_DRAIN Drain);
 NTSTATUS MiSegmentMarkDirty(_Inout_ PMI_SEGMENT Segment, _In_ ULONG64 Offset, _In_ ULONG64 Length);
 BOOLEAN MiSegmentCopyResident(_Inout_ PMI_SEGMENT Segment, _Inout_ PVOID Buffer,
@@ -668,6 +764,8 @@ NTSTATUS MiMapViewEx(_Inout_ PMI_ADDRESS_SPACE Space, _Inout_ PMI_SEGMENT Segmen
                      _In_ ULONG AllocationType, _In_ ULONG64 HighestAddress, _In_ ULONG MaximumProtection,
                      _In_ BOOLEAN Inherit);
 NTSTATUS MiUnmapView(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 BaseAddress);
+VOID MiFlushStaleViewsLocked(_Inout_ PMI_ADDRESS_SPACE Space);
+VOID MiFlushStaleViews(_Inout_ PMI_ADDRESS_SPACE Space);
 NTSTATUS MiUnmapViewEx(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 BaseAddress, _In_ BOOLEAN PreservePlaceholder);
 NTSTATUS MiMapCacheView(_Inout_ PMI_SEGMENT Segment, _Inout_ PULONG64 BaseAddress,
                         _In_ ULONG64 SectionOffset, _Inout_ PULONG64 ViewSize);
@@ -697,7 +795,7 @@ ULONG MiTrimRange(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULON
 BOOLEAN MiLockRangeLocked(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 VirtualAddress, _Out_ PULONG64 Next);
 ULONG64 MiLockRangePages(_In_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULONG64 End);
 NTSTATUS MiLockRangeAdd(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULONG64 End);
-VOID MiLockRangeRemove(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULONG64 End);
+NTSTATUS MiLockRangeRemove(_Inout_ PMI_ADDRESS_SPACE Space, _In_ ULONG64 Start, _In_ ULONG64 End);
 VOID MiLockRangeReset(_Inout_ PMI_ADDRESS_SPACE Space);
 ULONG MiWriteModifiedPages(_Inout_ PMI_SYSTEM System, _In_ ULONG MaximumPages);
 

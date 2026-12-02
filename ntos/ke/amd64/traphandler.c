@@ -1,26 +1,23 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         GPL - See COPYING in the top level directory
- * PURPOSE:         x64 trap handlers
- * PROGRAMMERS:     Timo Kreuzer (timo.kreuzer@reactos.org)
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     amd64 DPC, IPI and NMI interrupt handlers and the system call dispatcher
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
-/* INCLUDES ******************************************************************/
-
 #include <ntoskrnl.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 
-#define NDEBUG
-#include <debug.h>
+#define MAX_SYSCALL_PARAMS 16
+#define KI_REGISTER_PARAMS 4
 
 VOID
 KiRetireDpcListInDpcStack(
-    PKPRCB Prcb,
-    PVOID DpcStack);
+    _In_ PKPRCB Prcb,
+    _In_ PVOID DpcStack);
 
 NTSTATUS
-KiConvertToGuiThread(
-    VOID);
+KiConvertToGuiThread(VOID);
 
 _Requires_lock_not_held_(Prcb->PrcbLock)
 VOID
@@ -28,90 +25,19 @@ NTAPI
 KiDpcInterruptHandler(VOID)
 {
     PKPRCB Prcb = KeGetCurrentPrcb();
-    PKTHREAD NewThread, OldThread;
     KIRQL OldIrql;
 
     if (SmpDbgEnabled)
         SmpDbgDispatchInterrupt(Prcb->Number);
 
-    /* Raise to DISPATCH_LEVEL */
     OldIrql = KfRaiseIrql(DISPATCH_LEVEL);
-
-    /* Send an EOI */
     KiSendEOI();
 
-    /* Check for pending timers, pending DPCs, or pending ready threads */
-    if ((Prcb->DpcData[0].DpcQueueDepth) ||
-        (Prcb->TimerRequest) ||
-        (Prcb->DeferredReadyListHead.Next))
-    {
-        /* Retire DPCs while under the DPC stack */
+    if (KiDpcWorkPending(Prcb))
         KiRetireDpcListInDpcStack(Prcb, Prcb->DpcStack);
-    }
 
-    /* Enable interrupts */
     _enable();
-
-    /* Check for quantum end */
-    if (Prcb->QuantumEnd)
-    {
-        /* Handle quantum end */
-        Prcb->QuantumEnd = FALSE;
-        KiQuantumEnd();
-    }
-    else if (Prcb->NextThread ||
-             ((Prcb->CurrentThread == Prcb->IdleThread) && Prcb->ReadySummary))
-    {
-        /* Acquire the PRCB lock */
-        KiAcquirePrcbLock(Prcb);
-
-        /* Capture current thread data */
-        OldThread = Prcb->CurrentThread;
-
-        /* Convert a ready-queued idle placement into standby state. */
-        if ((Prcb->NextThread == NULL) &&
-            (OldThread == Prcb->IdleThread) &&
-            (Prcb->ReadySummary != 0))
-        {
-            NewThread = KiSelectReadyThread(0, Prcb);
-            if (NewThread != NULL)
-            {
-                NewThread->State = Standby;
-                Prcb->NextThread = NewThread;
-            }
-        }
-
-        if ((Prcb->NextThread == NULL) ||
-            KiConsumeSelfNextThread(Prcb, OldThread))
-        {
-            KiReleasePrcbLock(Prcb);
-        }
-        else
-        {
-#ifdef CONFIG_SMP
-            KfRaiseIrql(SYNCH_LEVEL);
-#endif
-
-            NewThread = Prcb->NextThread;
-            Prcb->NextThread = NULL;
-#ifdef CONFIG_SMP
-            InterlockedBitTestAndResetAffinity(&KiIdleSummary, Prcb->Number);
-#endif
-            Prcb->CurrentThread = NewThread;
-
-            NewThread->State = Running;
-            OldThread->WaitReason = WrDispatchInt;
-
-            KxQueueReadyThread(OldThread, Prcb);
-
-            /* A thread placed here by another processor may still be leaving it */
-            KiWaitForThreadSwapOut(NewThread);
-
-            KiSwapContext(APC_LEVEL, OldThread);
-        }
-    }
-
-    /* Disable interrupts and go back to old irql */
+    KiFinishDispatchInterrupt(Prcb);
     _disable();
     KeLowerIrql(OldIrql);
 }
@@ -121,13 +47,12 @@ VOID
 NTAPI
 KiIpiInterruptHandler(VOID)
 {
-    KIRQL OldIrql;
+    KIRQL OldIrql = KfRaiseIrql(IPI_LEVEL);
 
-    OldIrql = KfRaiseIrql(IPI_LEVEL);
     KiSendEOI();
 
     if (SmpDbgEnabled)
-        SmpDbgIpi(KeGetCurrentProcessorNumber());
+        SmpDbgIpi(KeGetCurrentPrcb()->Number);
     KiIpiProcessRequests();
 
     KeLowerIrql(OldIrql);
@@ -138,47 +63,22 @@ KiNmiInterruptHandler(
     _In_ PKTRAP_FRAME TrapFrame,
     _In_ PKEXCEPTION_FRAME ExceptionFrame)
 {
-    BOOLEAN ManualSwapGs = FALSE;
+    /* An NMI can land between a user-mode entry and its swapgs, with the user GS base still loaded */
+    BOOLEAN SwapGs = (BOOLEAN)(((TrapFrame->SegCs & MODE_MASK) == 0) && ((LONG64)__readmsr(MSR_GS_BASE) >= 0));
 
-    /* Check if the NMI came from kernel mode */
-    if ((TrapFrame->SegCs & MODE_MASK) == 0)
-    {
-        /* Check if GS base is already kernel mode. This is needed, because
-           we might be interrupted during an interrupt/exception from user-mode
-           before the swapgs instruction. */
-        if ((LONG64)__readmsr(MSR_GS_BASE) >= 0)
-        {
-            /* Swap GS to kernel */
-            __swapgs();
-            ManualSwapGs = TRUE;
-        }
-    }
-
-    /* Check if this is a freeze */
-    if (KiProcessorFreezeHandler(TrapFrame, ExceptionFrame))
-    {
-        /* NMI was handled */
-        goto Exit;
-    }
-
-    /* Handle the NMI */
-    KiHandleNmi();
-
-Exit:
-    /* Check if we need to swap GS back */
-    if (ManualSwapGs)
-    {
-        /* Swap GS back to user */
+    if (SwapGs)
         __swapgs();
-    }
-}
 
-#define MAX_SYSCALL_PARAMS 16
+    if (!KiProcessorFreezeHandler(TrapFrame, ExceptionFrame))
+        KiHandleNmi();
+
+    if (SwapGs)
+        __swapgs();
+}
 
 ULONG64
 NtSyscallFailure(void)
 {
-    /* This is the failure function */
     return (ULONG)KeGetCurrentThread()->TrapFrame->Rax;
 }
 
@@ -200,9 +100,28 @@ KiInstrumentTrapFrame(
     if (Callback == NULL)
         return;
 
+    /* The callback finds the interrupted RIP in R10 */
     TrapFrame->R10 = TrapFrame->Rip;
     TrapFrame->Rip = (ULONG64)Callback;
     InterlockedAnd8((PCHAR)&Thread->Header.DebugActive, (CHAR)~DEBUG_ACTIVE_INSTRUMENTED);
+}
+
+static
+PKTHREAD
+KiEnterSystemService(
+    _Inout_ PKTRAP_FRAME TrapFrame)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+
+    __addgsdword(FIELD_OFFSET(KIPCR, Prcb.KeSystemCalls), 1);
+
+    Thread->PreviousMode = TrapFrame->PreviousMode = UserMode;
+
+    /* NtContinue and NtRaiseException leave through KiExceptionExit, which reads this */
+    TrapFrame->PreviousIrql = PASSIVE_LEVEL;
+    TrapFrame->ExceptionFrame = 0;
+    TrapFrame->ExceptionActive = KEXCEPTION_ACTIVE_SERVICE_FRAME;
+    return Thread;
 }
 
 VOID
@@ -210,15 +129,11 @@ KiPicoSystemCallHandler(
     _Inout_ PKTRAP_FRAME TrapFrame,
     _Inout_ PKEXCEPTION_FRAME ExceptionFrame)
 {
-    PKTHREAD Thread = KeGetCurrentThread();
+    PKTHREAD Thread = KiEnterSystemService(TrapFrame);
 
-    __addgsdword(FIELD_OFFSET(KIPCR, Prcb.KeSystemCalls), 1);
-    Thread->PreviousMode = TrapFrame->PreviousMode = UserMode;
-    TrapFrame->PreviousIrql = PASSIVE_LEVEL;
-    TrapFrame->ExceptionFrame = 0;
-    TrapFrame->ExceptionActive = KEXCEPTION_ACTIVE_SERVICE_FRAME;
     _enable();
     PspPicoSystemCallDispatch(TrapFrame, ExceptionFrame);
+
     if (Thread->ApcState.UserApcPending)
     {
         KIRQL OldIrql;
@@ -227,102 +142,88 @@ KiPicoSystemCallHandler(
         KiDeliverApc(UserMode, ExceptionFrame, TrapFrame);
         KeLowerIrql(OldIrql);
     }
+
     _disable();
+}
+
+static
+VOID
+KiTrackInstrumentation(
+    _Inout_ PKTHREAD Thread)
+{
+    BOOLEAN Wanted = (BOOLEAN)(Thread->ApcState.Process->InstrumentationCallback != NULL);
+    BOOLEAN Marked = (BOOLEAN)((Thread->Header.DebugActive & DEBUG_ACTIVE_INSTRUMENTED) != 0);
+
+    if (Wanted && !Marked)
+        Thread->Header.DebugActive |= DEBUG_ACTIVE_INSTRUMENTED;
+    else if (!Wanted && Marked)
+        Thread->Header.DebugActive &= ~DEBUG_ACTIVE_INSTRUMENTED;
+}
+
+static
+VOID
+KiFlushGdiBatch(VOID)
+{
+    ULONG Pending = 0;
+
+    _SEH2_TRY
+    {
+        Pending = NtCurrentTeb()->GdiBatchCount;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Pending = 0;
+    }
+    _SEH2_END;
+
+    if (Pending != 0)
+        KeGdiFlushUserBatch();
+}
+
+static
+PKSERVICE_TABLE_DESCRIPTOR
+KiServiceTableOf(
+    _In_ PKTHREAD Thread,
+    _In_ ULONG TableIndex)
+{
+    /* TODO: the table follows GuiThread; not yet checked against Windows 11 */
+    PKSERVICE_TABLE_DESCRIPTOR Tables = Thread->GuiThread ? KeServiceDescriptorTableShadow : KeServiceDescriptorTable;
+
+    return &Tables[TableIndex];
 }
 
 PVOID
 KiSystemCallHandler(
-    PKTRAP_FRAME TrapFrame)
+    _Inout_ PKTRAP_FRAME TrapFrame)
 {
-    PKSERVICE_TABLE_DESCRIPTOR DescriptorTable;
-    PKTHREAD Thread;
+    PKTHREAD Thread = KiEnterSystemService(TrapFrame);
+    PKSERVICE_TABLE_DESCRIPTOR Table;
     PULONG64 KernelParams, UserParams;
-    ULONG ServiceNumber, TableIndex, Count;
+    ULONG ServiceNumber, TableIndex, Count, Index;
     ULONG64 UserRsp;
 
-    /* Increase system call count */
-    __addgsdword(FIELD_OFFSET(KIPCR, Prcb.KeSystemCalls), 1);
+    KiTrackInstrumentation(Thread);
 
-    /* Get the current thread */
-    Thread = KeGetCurrentThread();
-
-    /* Set previous mode */
-    Thread->PreviousMode = TrapFrame->PreviousMode = UserMode;
-
-    /* NtContinue and NtRaiseException leave through KiExceptionExit,
-     * which checks this field instead of taking the SYSRET path. */
-    TrapFrame->PreviousIrql = PASSIVE_LEVEL;
-
-    /* We don't have an exception frame yet */
-    TrapFrame->ExceptionFrame = 0;
-    TrapFrame->ExceptionActive = KEXCEPTION_ACTIVE_SERVICE_FRAME;
-
-    if (Thread->ApcState.Process->InstrumentationCallback != NULL)
-    {
-        if (!(Thread->Header.DebugActive & DEBUG_ACTIVE_INSTRUMENTED))
-            Thread->Header.DebugActive |= DEBUG_ACTIVE_INSTRUMENTED;
-    }
-    else if (Thread->Header.DebugActive & DEBUG_ACTIVE_INSTRUMENTED)
-    {
-        Thread->Header.DebugActive &= ~DEBUG_ACTIVE_INSTRUMENTED;
-    }
-
-    /* Get the user Stack pointer */
     UserRsp = TrapFrame->Rsp;
-
-    /* Enable interrupts */
     _enable();
 
-    /* If the usermode rsp was not a usermode address, prepare an exception */
-    if (UserRsp > MmUserProbeAddress) UserRsp = MmUserProbeAddress;
+    /* A kernel-range stack pointer is clamped so the copy below faults instead */
+    if (UserRsp > MmUserProbeAddress)
+        UserRsp = MmUserProbeAddress;
 
-    /* Get the address of the usermode and kernelmode parameters */
     UserParams = (PULONG64)UserRsp + 1;
     KernelParams = (PULONG64)TrapFrame - MAX_SYSCALL_PARAMS;
 
-    /* Get the system call number from the trap frame and decode it */
     ServiceNumber = (ULONG)TrapFrame->Rax;
+    Thread->SystemCallNumber = ServiceNumber;
+    Thread->FirstArgument = (PVOID)TrapFrame->Rcx;
     TableIndex = (ServiceNumber >> TABLE_OFFSET_BITS) & ((1 << TABLE_NUMBER_BITS) - 1);
     ServiceNumber &= SERVICE_NUMBER_MASK;
 
-    /* Check for win32k system calls */
     if (TableIndex == WIN32K_SERVICE_INDEX)
-    {
-        ULONG GdiBatchCount = 0;
+        KiFlushGdiBatch();
 
-        /* Read the GDI batch count from the TEB */
-        _SEH2_TRY
-        {
-            GdiBatchCount = NtCurrentTeb()->GdiBatchCount;
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            GdiBatchCount = 0;
-        }
-        _SEH2_END;
-
-        /* Flush batch, if there are entries */
-        if (GdiBatchCount != 0)
-        {
-            KeGdiFlushUserBatch();
-        }
-    }
-
-    /* Get descriptor table */
-#if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_LONGHORN)
-    /* TODO(NT6.1): KTHREAD->ServiceTable does not exist on amd64 from Vista onwards
-     * (see ndk/ketypes.h). This branch derives the descriptor table from the global
-     * KeServiceDescriptorTable[Shadow] using the GuiThread flag. The lookup compiles
-     * but has not been validated against real NT6.x semantics — revisit when wiring
-     * up the full Win7 syscall path. */
-    {
-        PVOID _ServiceTable = (Thread->GuiThread) ?
-            (PVOID)KeServiceDescriptorTableShadow : (PVOID)KeServiceDescriptorTable;
-        DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)_ServiceTable)[TableIndex];
-    }
-#else
-    DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)Thread->ServiceTable)[TableIndex];
-#endif
+    Table = KiServiceTableOf(Thread, TableIndex);
 
     if ((TableIndex == WIN32K_SERVICE_INDEX) &&
         PsGetCurrentProcess()->MitigationFlagsValues.DisallowWin32kSystemCalls)
@@ -331,63 +232,26 @@ KiSystemCallHandler(
         return (PVOID)NtSyscallFailure;
     }
 
-    /* Validate the system call number */
-    if (ServiceNumber >= DescriptorTable->Limit)
+    if (ServiceNumber >= Table->Limit)
     {
-        /* Check if this is a GUI call and this is not a GUI thread yet */
-        if ((TableIndex == WIN32K_SERVICE_INDEX) &&
-#if defined(_WIN64) && (NTDDI_VERSION >= NTDDI_LONGHORN)
-            /* TODO(NT6.1): see above — uses GuiThread instead of ServiceTable compare */
-            (!Thread->GuiThread))
-#else
-            (Thread->ServiceTable == KeServiceDescriptorTable))
-#endif
-        {
-            /* Convert this thread to a GUI thread.
-               It is invalid to change the stack in the middle of a C function,
-               therefore we return KiConvertToGuiThread to the system call entry
-               point, which then calls the asm function KiConvertToGuiThread,
-               which allocates a new stack, switches to it, calls
-               PsConvertToGuiThread and resumes in the middle of
-               KiSystemCallEntry64 to restart the system call handling.
-               If converting fails, the system call returns a failure code. */
+        /* A first win32k call converts the thread; the stack switch has to happen in the entry stub */
+        if ((TableIndex == WIN32K_SERVICE_INDEX) && !Thread->GuiThread)
             return (PVOID)KiConvertToGuiThread;
-        }
 
-        /* Fail the call */
         TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
         return (PVOID)NtSyscallFailure;
     }
 
-    /* Get stack bytes and calculate argument count */
-    Count = DescriptorTable->Number[ServiceNumber] / 8;
+    /* The first four parameters arrive in registers; only the rest are copied from the user stack */
+    Count = Table->Number[ServiceNumber] / sizeof(ULONG64);
+    ASSERT(Count <= MAX_SYSCALL_PARAMS);
 
     _SEH2_TRY
     {
-        switch (Count)
+        if (Count <= MAX_SYSCALL_PARAMS)
         {
-            case 16: KernelParams[15] = UserParams[15];
-            case 15: KernelParams[14] = UserParams[14];
-            case 14: KernelParams[13] = UserParams[13];
-            case 13: KernelParams[12] = UserParams[12];
-            case 12: KernelParams[11] = UserParams[11];
-            case 11: KernelParams[10] = UserParams[10];
-            case 10: KernelParams[9] = UserParams[9];
-            case 9: KernelParams[8] = UserParams[8];
-            case 8: KernelParams[7] = UserParams[7];
-            case 7: KernelParams[6] = UserParams[6];
-            case 6: KernelParams[5] = UserParams[5];
-            case 5: KernelParams[4] = UserParams[4];
-            case 4:
-            case 3:
-            case 2:
-            case 1:
-            case 0:
-                break;
-
-            default:
-                ASSERT(FALSE);
-                break;
+            for (Index = KI_REGISTER_PARAMS; Index < Count; Index++)
+                KernelParams[Index] = UserParams[Index];
         }
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
@@ -397,5 +261,5 @@ KiSystemCallHandler(
     }
     _SEH2_END;
 
-    return (PVOID)DescriptorTable->Base[ServiceNumber];
+    return (PVOID)Table->Base[ServiceNumber];
 }

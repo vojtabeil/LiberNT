@@ -35,7 +35,7 @@ typedef struct
 {
     HANDLE hWlx;
     LPWSTR station;
-    PWLX_DISPATCH_VERSION_1_3 pWlxFuncs;
+    PWLX_DISPATCH_VERSION_1_4 pWlxFuncs;
     HANDLE hDllInstance;
     HWND hStatusWindow;
     HANDLE LsaHandle;
@@ -138,10 +138,11 @@ DoLoginTasks(
     IN PWSTR UserName,
     IN PWSTR Domain,
     IN PWSTR Password,
+    IN SECURITY_LOGON_TYPE LogonType,
     OUT PNTSTATUS SubStatus);
 
 BOOL
-CreateProfile(
+GinaCreateProfile(
     IN OUT PGINA_CONTEXT pgContext,
     IN PWSTR UserName,
     IN PWSTR Domain,

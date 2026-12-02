@@ -12,6 +12,7 @@
 #include <ndk/obfuncs.h>
 #include <ndk/setypes.h>
 #include <objbase.h>
+#include <sddl.h>
 
 #define SELFTEST_MEGABYTE       (1024ULL * 1024ULL)
 #define SELFTEST_GIGABYTE       (1024ULL * SELFTEST_MEGABYTE)
@@ -599,6 +600,221 @@ SelfTestLayoutDisk(
     SelfTestVolumeIdle(Context, Probe, SystemDevice);
 
     return TRUE;
+}
+
+static NTSTATUS
+SelfTestCreateItem(
+    _In_ PCWSTR Root,
+    _In_ PCWSTR Path,
+    _In_ BOOLEAN Directory)
+{
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    IO_STATUS_BLOCK IoStatusBlock;
+    UNICODE_STRING NameU;
+    WCHAR Name[MAX_PATH];
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    StringCchPrintfW(Name, ARRAYSIZE(Name), L"%s\\%s", Root, Path);
+    RtlInitUnicodeString(&NameU, Name);
+    InitializeObjectAttributes(&ObjectAttributes, &NameU, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateFile(&Handle, FILE_GENERIC_WRITE | SYNCHRONIZE, &ObjectAttributes, &IoStatusBlock,
+                          NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          Directory ? FILE_OPEN_IF : FILE_OVERWRITE_IF,
+                          (Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) |
+                          FILE_SYNCHRONOUS_IO_NONALERT,
+                          NULL, 0);
+    if (NT_SUCCESS(Status))
+        NtClose(Handle);
+    return Status;
+}
+
+static PWSTR
+SelfTestReadSddl(
+    _In_ PCWSTR Root,
+    _In_ PCWSTR Path)
+{
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    IO_STATUS_BLOCK IoStatusBlock;
+    UNICODE_STRING NameU;
+    WCHAR Name[MAX_PATH];
+    UCHAR Buffer[1024];
+    PWSTR Sddl = NULL;
+    HANDLE Handle;
+    ULONG Length;
+    NTSTATUS Status;
+
+    StringCchPrintfW(Name, ARRAYSIZE(Name), *Path ? L"%s\\%s" : L"%s\\", Root, Path);
+    RtlInitUnicodeString(&NameU, Name);
+    InitializeObjectAttributes(&ObjectAttributes, &NameU, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&Handle, READ_CONTROL | SYNCHRONIZE, &ObjectAttributes, &IoStatusBlock,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status))
+        return NULL;
+
+    Status = NtQuerySecurityObject(Handle,
+                                   OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                   DACL_SECURITY_INFORMATION,
+                                   Buffer, sizeof(Buffer), &Length);
+    NtClose(Handle);
+    if (NT_SUCCESS(Status))
+    {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            Buffer, SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &Sddl, NULL);
+    }
+    return Sddl;
+}
+
+/* Setup gives what it installs the security the preinstalled image gets from image/data/filesecurity.txt */
+static VOID
+SelfTestSecurityMatches(
+    _In_ PSELFTEST_CONTEXT Context,
+    _In_ PFILESEC_POLICY Policy,
+    _In_ PCWSTR Root,
+    _In_ PCWSTR Path,
+    _In_ BOOLEAN Directory,
+    _In_ PCWSTR Tag)
+{
+    PSECURITY_DESCRIPTOR Expected;
+    WCHAR RulePath[MAX_PATH];
+    PWSTR Actual, Wanted = NULL;
+    PWSTR Cursor;
+
+    StringCchCopyW(RulePath, ARRAYSIZE(RulePath), Path);
+    for (Cursor = RulePath; *Cursor; Cursor++)
+        *Cursor = (*Cursor == L'\\') ? L'/' : towlower(*Cursor);
+
+    Expected = FileSecurityFindDescriptor(Policy, RulePath, Directory);
+    if (Expected)
+    {
+        SetSecurityDescriptorControl(Expected, SE_DACL_AUTO_INHERIT_REQ, 0);
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            Expected, SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &Wanted, NULL);
+    }
+    Actual = SelfTestReadSddl(Root, Path);
+    SelfTestCheck(Context,
+                  Wanted && Actual && wcscmp(Wanted, Actual) == 0,
+                  Tag, L"'%s' is %s", *Path ? Path : L"\\",
+                  Actual ? Actual : L"(unreadable)");
+    if (Wanted && (!Actual || wcscmp(Wanted, Actual) != 0))
+        SelfTestLog(Context, L"SETUPTEST INFO security expected %s", Wanted);
+    LocalFree(Wanted);
+    LocalFree(Actual);
+}
+
+static VOID
+SelfTestFileSecurity(
+    _In_ PSELFTEST_CONTEXT Context,
+    _In_ PCWSTR InstallDevice)
+{
+    static const struct
+    {
+        PCWSTR Path;
+        BOOLEAN Directory;
+    } Items[] =
+    {
+        { L"", TRUE },
+        { L"Windows", TRUE },
+        { L"Windows\\system32", TRUE },
+        { L"Windows\\system32\\config", TRUE },
+        { L"Windows\\system32\\config\\SELFTEST", FALSE },
+        { L"Windows\\system32\\selftest.dll", FALSE },
+        { L"Windows\\system32\\d3dcompiler_43.dll", FALSE },
+        { L"Program Files", TRUE },
+        { L"Program Files\\SelfTest", TRUE },
+        { L"Program Files\\SelfTest\\app.exe", FALSE },
+        { L"Users", TRUE },
+        { L"Users\\Default", TRUE },
+        { L"Users\\Default\\NTUSER.DAT", FALSE },
+    };
+    PFILESEC_POLICY Policy = NULL;
+    WCHAR Root[MAX_PATH];
+    PWSTR Before;
+    NTSTATUS Status;
+    DWORD Error;
+    ULONG Index;
+
+    StringCchCopyW(Root, ARRAYSIZE(Root), InstallDevice);
+    for (Index = 1; Index < ARRAYSIZE(Items); Index++)
+    {
+        Status = SelfTestCreateItem(Root, Items[Index].Path, Items[Index].Directory);
+        if (!SelfTestCheck(Context, NT_SUCCESS(Status), L"security.create", L"%s status 0x%08lx",
+                           Items[Index].Path, Status))
+            return;
+    }
+
+    Error = FileSecurityLoadPolicy(&Policy);
+    if (!SelfTestCheck(Context, Error == ERROR_SUCCESS, L"security.policy", L"load error %lu", Error))
+        return;
+
+    Before = SelfTestReadSddl(Root, L"Windows\\system32\\selftest.dll");
+    SelfTestLog(Context, L"SETUPTEST INFO security before %s", Before ? Before : L"(none)");
+    LocalFree(Before);
+
+    StringCchCatW(Root, ARRAYSIZE(Root), L"\\");
+    Status = InstallApplyFileSecurity(Root, L"\\Windows", TRUE);
+    Root[wcslen(Root) - 1] = UNICODE_NULL;
+    SelfTestCheck(Context, NT_SUCCESS(Status), L"security.apply", L"status 0x%08lx", Status);
+
+    for (Index = 0; Index < ARRAYSIZE(Items); Index++)
+        SelfTestSecurityMatches(Context, Policy, Root, Items[Index].Path, Items[Index].Directory, L"security.match");
+
+    FileSecurityFreePolicy(Policy);
+}
+
+static VOID
+SelfTestUpgradeFileSecurity(
+    _In_ PSELFTEST_CONTEXT Context,
+    _In_ PCWSTR InstallDevice)
+{
+    static const FILESEC_ITEM Listed[] =
+    {
+        { L"Windows", TRUE },
+        { L"Windows\\system32", TRUE },
+        { L"Windows\\system32\\upgraded.dll", FALSE },
+        { L"Windows\\system32\\notshipped.dll", FALSE },
+    };
+    PFILESEC_POLICY Policy = NULL;
+    WCHAR Root[MAX_PATH];
+    PWSTR Before, After;
+    NTSTATUS Status;
+    DWORD Error;
+    ULONG Index;
+
+    StringCchCopyW(Root, ARRAYSIZE(Root), InstallDevice);
+    Status = SelfTestCreateItem(Root, L"Windows\\system32\\upgraded.dll", FALSE);
+    if (!SelfTestCheck(Context, NT_SUCCESS(Status), L"security.upgrade.create", L"upgraded.dll status 0x%08lx", Status))
+        return;
+    Status = SelfTestCreateItem(Root, L"Windows\\system32\\appadded.dll", FALSE);
+    if (!SelfTestCheck(Context, NT_SUCCESS(Status), L"security.upgrade.create", L"appadded.dll status 0x%08lx", Status))
+        return;
+
+    Error = FileSecurityLoadPolicy(&Policy);
+    if (!SelfTestCheck(Context, Error == ERROR_SUCCESS, L"security.upgrade.policy", L"load error %lu", Error))
+        return;
+
+    Before = SelfTestReadSddl(Root, L"Windows\\system32\\appadded.dll");
+
+    StringCchCatW(Root, ARRAYSIZE(Root), L"\\");
+    Status = InstallApplyFileSecurityToItems(Root, L"\\Windows", ARRAYSIZE(Listed), Listed);
+    Root[wcslen(Root) - 1] = UNICODE_NULL;
+    SelfTestCheck(Context, NT_SUCCESS(Status), L"security.upgrade.apply", L"status 0x%08lx", Status);
+
+    for (Index = 0; Index < 3; Index++)
+        SelfTestSecurityMatches(Context, Policy, Root, Listed[Index].Path, Listed[Index].Directory, L"security.upgrade.match");
+
+    After = SelfTestReadSddl(Root, L"Windows\\system32\\appadded.dll");
+    SelfTestCheck(Context, Before && After && wcscmp(Before, After) == 0, L"security.upgrade.keep",
+                  L"'Windows\\system32\\appadded.dll' was %s, is %s",
+                  Before ? Before : L"(unreadable)", After ? After : L"(unreadable)");
+    LocalFree(Before);
+    LocalFree(After);
+    FileSecurityFreePolicy(Policy);
 }
 
 static VOID
@@ -1202,6 +1418,8 @@ RunSetupSelfTest(
                            InstallDevice, ARRAYSIZE(InstallDevice),
                            SystemDevice, ARRAYSIZE(SystemDevice)))
     {
+        SelfTestFileSecurity(&Context, InstallDevice);
+        SelfTestUpgradeFileSecurity(&Context, InstallDevice);
         SelfTestResize(&Context, InstallDevice);
         SelfTestVolumeIdle(&Context, L"A.resize", InstallDevice);
         SelfTestBoot(&Context, SystemDevice);

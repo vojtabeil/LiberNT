@@ -1,6 +1,6 @@
 
 include_directories(
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers)
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/drivers)
 
 list(APPEND SOURCE
     arb.c
@@ -9,6 +9,7 @@ list(APPEND SOURCE
     hookhal.c
     intrconn.c
     pci.c
+    pciids.c
     pdo.c
     pci.h)
 

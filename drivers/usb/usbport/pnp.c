@@ -15,19 +15,6 @@
 
 IO_COMPLETION_ROUTINE USBPORT_FdoStartCompletion;
 
-#if (NTDDI_VERSION < NTDDI_VISTA)
-NTKERNELAPI
-NTSTATUS
-NTAPI
-IoConnectInterruptEx(
-    _Inout_ PIO_CONNECT_INTERRUPT_PARAMETERS Parameters);
-
-NTKERNELAPI
-VOID
-NTAPI
-IoDisconnectInterruptEx(
-    _In_ PIO_DISCONNECT_INTERRUPT_PARAMETERS Parameters);
-#endif
 
 typedef NTSTATUS (NTAPI *PFN_IO_CONNECT_INTERRUPT_EX)(PIO_CONNECT_INTERRUPT_PARAMETERS Parameters);
 typedef VOID (NTAPI *PFN_IO_DISCONNECT_INTERRUPT_EX)(PIO_DISCONNECT_INTERRUPT_PARAMETERS Parameters);
@@ -1232,7 +1219,7 @@ USBPORT_StartDevice(IN PDEVICE_OBJECT FdoDevice,
          * mastering and the HAL provides the DMA window, so tolerate this and
          * continue with zeroed identity fields instead of failing the start.
          * Modelled on the null-guard in USBPORT_GetSetConfigSpaceData. */
-        DPRINT1("USBPORT_StartDevice: no PCI config space (ACPI-enumerated controller), continuing\n");
+        DPRINT("USBPORT_StartDevice: no PCI config space (ACPI-enumerated controller), continuing\n");
         FdoExtension->VendorID = 0;
         FdoExtension->DeviceID = 0;
         FdoExtension->RevisionID = 0;

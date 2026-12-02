@@ -1,135 +1,87 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         BSD - See COPYING.ARM in the top level directory
- * FILE:            ntoskrnl/kd/arm/kdbg.c
- * PURPOSE:         Serial Port Kernel Debugging Transport Library
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     KD serial provider over the ARMv7 PL011 console
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
-/* INCLUDES *******************************************************************/
-
 #include <ntoskrnl.h>
-#include <arm/peripherals/pl011.h>
-#include <cportlib/uartinfo.h>
 #define NDEBUG
 #include <debug.h>
-
-/* GLOBALS ********************************************************************/
-
-CPPORT DefaultPort = {0, 0, 0};
-
-//
-// We need to build this in the configuration root and use KeFindConfigurationEntry
-// to recover it later.
-//
-#define HACK 24000000
-
-/* REACTOS FUNCTIONS **********************************************************/
+#include <cportlib/uartinfo.h>
 
 BOOLEAN
 NTAPI
 KdPortIsComPortNumberValid(
     _In_ ULONG ComPortNumber)
 {
-    return ComPortNumber > 0 && ComPortNumber <= MAX_COM_PORTS;
+    return ComPortNumber > 0;
 }
 
 BOOLEAN
 NTAPI
-KdPortInitializeEx(IN PCPPORT PortInformation,
-                   IN ULONG ComPortNumber)
+KdPortInitializeEx(
+    _Inout_ PCPPORT PortInformation,
+    _In_ ULONG ComPortNumber)
 {
-    ULONG Divider, Remainder, Fraction;
-    ULONG Baudrate = PortInformation->BaudRate;
+    UCHAR Byte;
+    ULONG Drained;
 
-    //
-    // Calculate baudrate clock divider and remainder
-    //
-    Divider   = HACK / (16 * Baudrate);
-    Remainder = HACK % (16 * Baudrate);
+    /* The firmware-described console is authoritative; the COM number is ignored. */
+    UNREFERENCED_PARAMETER(ComPortNumber);
 
-    //
-    // Calculate the fractional part
-    //
-    Fraction  = (8 * Remainder / Baudrate) >> 1;
-    Fraction += (8 * Remainder / Baudrate) & 1;
+    PortInformation->Address = KiArmConsoleReady() ?
+                               (PUCHAR)(ULONG_PTR)KeLoaderBlock->u.Arm.EarlyUartAddress : NULL;
+    if (PortInformation->BaudRate == 0)
+        PortInformation->BaudRate = DEFAULT_DEBUG_BAUD_RATE;
+    PortInformation->Flags |= CPPORT_FLAG_KEEP_BAUD;
+    if (PortInformation->Address == NULL)
+        return FALSE;
 
-    //
-    // Disable interrupts
-    //
-    WRITE_REGISTER_ULONG((PULONG)UART_PL011_CR, 0);
-
-    //
-    // Set the baud rate
-    //
-    WRITE_REGISTER_ULONG((PULONG)UART_PL011_IBRD, Divider);
-    WRITE_REGISTER_ULONG((PULONG)UART_PL011_FBRD, Fraction);
-
-    //
-    // Set 8 bits for data, 1 stop bit, no parity, FIFO enabled
-    //
-    WRITE_REGISTER_ULONG((PULONG)UART_PL011_LCRH,
-                         UART_PL011_LCRH_WLEN_8 | UART_PL011_LCRH_FEN);
-
-    //
-    // Clear and enable FIFO
-    //
-    WRITE_REGISTER_ULONG((PULONG)UART_PL011_CR,
-                         UART_PL011_CR_UARTEN |
-                         UART_PL011_CR_TXE |
-                         UART_PL011_CR_RXE);
-
-    //
-    // Done
-    //
+    for (Drained = 0; Drained < 64; Drained++)
+    {
+        if (!KiArmConsoleGetByte(&Byte))
+            break;
+    }
     return TRUE;
 }
 
 BOOLEAN
 NTAPI
-KdPortGetByteEx(IN PCPPORT PortInformation,
-                OUT PUCHAR ByteReceived)
+KdPortGetByteEx(
+    _Inout_ PCPPORT PortInformation,
+    _Out_ PUCHAR ByteReceived)
 {
-    UNIMPLEMENTED;
-    while (TRUE);
-    return FALSE;
+    UNREFERENCED_PARAMETER(PortInformation);
+    return KiArmConsoleGetByte(ByteReceived);
 }
 
 VOID
 NTAPI
-KdPortPutByteEx(IN PCPPORT PortInformation,
-                IN UCHAR ByteToSend)
+KdPortPutByteEx(
+    _Inout_ PCPPORT PortInformation,
+    _In_ UCHAR ByteToSend)
 {
-    //
-    // Wait for ready
-    //
-    while ((READ_REGISTER_ULONG((PULONG)UART_PL01x_FR) & UART_PL01x_FR_TXFF) != 0);
-
-    //
-    // Send the character
-    //
-    WRITE_REGISTER_ULONG((PULONG)UART_PL01x_DR, ByteToSend);
+    UNREFERENCED_PARAMETER(PortInformation);
+    KiArmConsolePutByte(ByteToSend);
 }
 
 VOID
 NTAPI
-KdPortPutBufferEx(IN PCPPORT PortInformation,
-                  IN PCCH Buffer,
-                  IN ULONG Length)
+KdPortPutBufferEx(
+    _Inout_ PCPPORT PortInformation,
+    _In_reads_bytes_(Length) PCCH Buffer,
+    _In_ ULONG Length)
 {
     ULONG Index;
 
+    UNREFERENCED_PARAMETER(PortInformation);
     for (Index = 0; Index < Length; Index++)
-    {
-        KdPortPutByteEx(PortInformation, (UCHAR)Buffer[Index]);
-    }
+        KiArmConsolePutByte((UCHAR)Buffer[Index]);
 }
-
 
 BOOLEAN
 KdpArchKeyboardControllerPresent(VOID)
 {
     return FALSE;
 }
-
-/* EOF */

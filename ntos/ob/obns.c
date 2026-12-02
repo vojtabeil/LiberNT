@@ -185,9 +185,6 @@ ObpCheckBoundaryAccess(
         Offset += Entry->EntrySize;
     }
 
-    if (NT_SUCCESS(Status) && (Descriptor->Flags & BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID) && !Token->LowBoxInfo)
-        Status = STATUS_ACCESS_DENIED;
-
     SeReleaseSubjectContext(&SubjectContext);
     return Status;
 }
@@ -232,6 +229,66 @@ ObpRemovePrivateNamespace(
         ExFreePoolWithTag(Namespace, TAG_OB_NAMESPACE);
 }
 
+/*
+ * BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID: when the caller runs in an AppContainer, its package
+ * SID becomes part of the boundary, so each AppContainer gets its own namespace. For any other
+ * caller the flag has no effect - the .NET Framework sets it for its per-process IPC block on
+ * every start. The flag is resolved here and cleared, so the boundary that is stored and
+ * compared is the same for creating and opening the namespace.
+ */
+static
+NTSTATUS
+ObpApplyAppContainerSid(
+    _Inout_ POBJECT_BOUNDARY_DESCRIPTOR *Descriptor)
+{
+    SECURITY_SUBJECT_CONTEXT SubjectContext;
+    PTOKEN Token;
+    POBJECT_BOUNDARY_DESCRIPTOR Old = *Descriptor, New;
+    POBJECT_BOUNDARY_ENTRY Entry;
+    PSID PackageSid = NULL;
+    ULONG SidLength, EntrySize;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (!(Old->Flags & BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID))
+        return STATUS_SUCCESS;
+    Old->Flags &= ~BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID;
+
+    SeCaptureSubjectContext(&SubjectContext);
+    Token = SeQuerySubjectContextToken(&SubjectContext);
+    if (Token && Token->LowBoxInfo)
+        PackageSid = ((PSEP_LOWBOX_INFO)Token->LowBoxInfo)->PackageSid;
+
+    if (PackageSid)
+    {
+        SidLength = RtlLengthSid(PackageSid);
+        EntrySize = ALIGN_UP_BY(sizeof(OBJECT_BOUNDARY_ENTRY) + SidLength, sizeof(ULONG));
+        if (Old->Items >= OBP_MAX_BOUNDARY_ITEMS || Old->TotalSize + EntrySize > OBP_MAX_BOUNDARY_SIZE)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        else if (!(New = ExAllocatePoolWithTag(PagedPool, Old->TotalSize + EntrySize, TAG_OB_NAMESPACE)))
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        else
+        {
+            RtlCopyMemory(New, Old, Old->TotalSize);
+            Entry = (POBJECT_BOUNDARY_ENTRY)((PUCHAR)New + Old->TotalSize);
+            RtlZeroMemory(Entry, EntrySize);
+            Entry->EntryType = OBNS_SID;
+            Entry->EntrySize = EntrySize;
+            RtlCopySid(SidLength, (PSID)(Entry + 1), PackageSid);
+            New->Items++;
+            New->TotalSize += EntrySize;
+            ExFreePoolWithTag(Old, TAG_OB_NAMESPACE);
+            *Descriptor = New;
+        }
+    }
+
+    SeReleaseSubjectContext(&SubjectContext);
+    return Status;
+}
+
 NTSTATUS
 NTAPI
 NtCreatePrivateNamespace(
@@ -266,6 +323,8 @@ NtCreatePrivateNamespace(
     if (!NT_SUCCESS(Status)) return Status;
 
     Status = ObpCheckBoundaryAccess(Boundary);
+    if (NT_SUCCESS(Status))
+        Status = ObpApplyAppContainerSid(&Boundary);
     if (!NT_SUCCESS(Status)) goto Quit;
 
     Namespace = ExAllocatePoolWithTag(PagedPool,
@@ -377,6 +436,8 @@ NtOpenPrivateNamespace(
     if (!NT_SUCCESS(Status)) return Status;
 
     Status = ObpCheckBoundaryAccess(Boundary);
+    if (NT_SUCCESS(Status))
+        Status = ObpApplyAppContainerSid(&Boundary);
     if (!NT_SUCCESS(Status)) goto Quit;
 
     ObpLockPrivateNamespaces();

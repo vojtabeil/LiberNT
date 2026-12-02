@@ -18,12 +18,13 @@ typedef struct _ALPC_CONTEXT_ATTR32
 
 C_ASSERT(sizeof(ALPC_CONTEXT_ATTR32) == 0x14);
 
-static
 NTSTATUS
-AlpcpCaptureHeader(
+NTAPI
+AlpcpCaptureValidHeader(
     _In_ PPORT_MESSAGE UserMessage,
     _In_ KPROCESSOR_MODE PreviousMode,
-    _Out_ PPORT_MESSAGE Header)
+    _Out_ PPORT_MESSAGE Header,
+    _In_ BOOLEAN ExactLength)
 {
     ULONG DataLength;
     ULONG TotalLength;
@@ -49,7 +50,8 @@ AlpcpCaptureHeader(
     DataLength = (USHORT)Header->u1.s1.DataLength;
     TotalLength = (USHORT)Header->u1.s1.TotalLength;
     if ((DataLength > MAXUSHORT - sizeof(PORT_MESSAGE)) ||
-        (DataLength + sizeof(PORT_MESSAGE) != TotalLength))
+        (DataLength + sizeof(PORT_MESSAGE) > TotalLength) ||
+        (ExactLength && (DataLength + sizeof(PORT_MESSAGE) != TotalLength)))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -174,7 +176,11 @@ AlpcpReplyToMessage(
             (Message->PortMessage.ClientId.UniqueProcess == Header->ClientId.UniqueProcess) &&
             (Message->PortMessage.ClientId.UniqueThread == Header->ClientId.UniqueThread))
         {
-            if (!Message->WaitingThread && !Message->SenderProcess && AlpcpReclaimCanceledMessage(Message))
+            if (AlpcpReclaimCanceledMessage(Message) &&
+                !Message->WaitingThread &&
+                !(Message->State & (ALPC_MSG_STATE_IMPERSONATING |
+                                    ALPC_MSG_STATE_ACCEPT_IN_PROGRESS |
+                                    ALPC_MSG_STATE_REPLY_IN_PROGRESS)))
             {
                 AlpcpFreeMessage(Message);
             }
@@ -266,12 +272,13 @@ AlpcpReplyToMessage(
     return STATUS_SUCCESS;
 }
 
-static
 NTSTATUS
+NTAPI
 AlpcpDeliverCallbackMessage(
     _In_ PALPC_PORT Port,
     _In_ PKALPC_MESSAGE Callback,
-    _In_ PPORT_MESSAGE Header)
+    _In_ PPORT_MESSAGE Header,
+    _In_ NTSTATUS MismatchStatus)
 {
     PKALPC_MESSAGE Parent;
     PALPC_PORT TargetPort;
@@ -287,7 +294,7 @@ AlpcpDeliverCallbackMessage(
         !Parent->WaitingThread)
     {
         AlpcpReleasePortLock(Port);
-        return STATUS_INVALID_MESSAGE;
+        return MismatchStatus;
     }
 
     TargetPort = Parent->SenderPort;
@@ -421,7 +428,7 @@ AlpcpQueueNewMessage(
 
     if (CallbackRequest)
     {
-        Status = AlpcpDeliverCallbackMessage(Port, Message, Header);
+        Status = AlpcpDeliverCallbackMessage(Port, Message, Header, STATUS_INVALID_MESSAGE);
         if (!NT_SUCCESS(Status))
         {
             AlpcpFreeMessage(Message);
@@ -512,13 +519,23 @@ AlpcpReturnMessageToQueue(
         AlpcpReleasePortLock(Port);
         return STATUS_PORT_DISCONNECTED;
     }
-    Message->QueuePort = Port;
-    Message->State |= ALPC_MSG_STATE_QUEUED;
-    InsertHeadList(&Port->MainQueue, &Message->Entry);
-    Port->MainQueueLength++;
-    if (Port->Flags & ALPC_PORT_FLAG_WAITABLE) KeSetEvent(&Port->WaitEvent, IO_NO_INCREMENT, FALSE);
-    AlpcpWakeWaiter(Port);
-    AlpcpReleasePortLock(Port);
+    if (AlpcpReclaimCanceledMessage(Message))
+    {
+        ASSERT(!Message->WaitingThread);
+        AlpcpReleasePortLock(Port);
+        AlpcpFreeMessage(Message);
+    }
+    else
+    {
+        ASSERT(!(Message->State & ALPC_MSG_STATE_CANCELED));
+        Message->QueuePort = Port;
+        Message->State |= ALPC_MSG_STATE_QUEUED;
+        InsertHeadList(&Port->MainQueue, &Message->Entry);
+        Port->MainQueueLength++;
+        if (Port->Flags & ALPC_PORT_FLAG_WAITABLE) KeSetEvent(&Port->WaitEvent, IO_NO_INCREMENT, FALSE);
+        AlpcpWakeWaiter(Port);
+        AlpcpReleasePortLock(Port);
+    }
 
     Status = BufferLength ? AlpcpCopyOut(BufferLength, &RequiredLength, sizeof(RequiredLength), PreviousMode) : STATUS_SUCCESS;
     return NT_SUCCESS(Status) ? STATUS_BUFFER_TOO_SMALL : Status;
@@ -543,6 +560,8 @@ AlpcpReceiveToUser(
     PKALPC_MESSAGE Message = NULL;
     PALPC_PORT ReceivePort;
     BOOLEAN Pending = FALSE;
+    BOOLEAN Canceled = FALSE;
+    BOOLEAN Kept = FALSE;
     BOOLEAN ThreadCallback = FALSE;
 
     AlpcpAcquirePortLock(Port);
@@ -571,7 +590,8 @@ AlpcpReceiveToUser(
     else
     {
         AlpcpAcquirePortLock(Port);
-        if (!AlpcpReclaimCanceledMessage(Message) &&
+        Canceled = AlpcpReclaimCanceledMessage(Message);
+        if (!Canceled &&
             (Message->State & (ALPC_MSG_STATE_CONNECTION | ALPC_MSG_STATE_SYNC)) &&
             !(Message->State & ALPC_MSG_STATE_REPLIED))
         {
@@ -584,9 +604,20 @@ AlpcpReceiveToUser(
 
     Status = AlpcpDeliverToUser(Port, Message, ReceiveMessage, BufferLength, AvailableLength, ReceiveAttributes, UserReceiveAttributes, PreviousMode);
 
+    if (Canceled && NT_SUCCESS(Status) &&
+        ((Message->State & (ALPC_MSG_STATE_CONNECTION | ALPC_MSG_STATE_SYNC)) == ALPC_MSG_STATE_SYNC))
+    {
+        ASSERT(!Pending);
+        ASSERT(!Message->WaitingThread);
+        ASSERT(Message->State & ALPC_MSG_STATE_CANCELED);
+        AlpcpAcquirePortLock(Port);
+        Kept = AlpcpRequeueCanceledMessage(Message);
+        AlpcpReleasePortLock(Port);
+    }
+
     if (!Pending)
     {
-        AlpcpFreeMessage(Message);
+        if (!Kept) AlpcpFreeMessage(Message);
     }
     else if (!NT_SUCCESS(Status))
     {
@@ -698,7 +729,7 @@ AlpcpSendWaitReceivePort(
 
     if (SendMessage)
     {
-        Status = AlpcpCaptureHeader(SendMessage, PreviousMode, &Header);
+        Status = AlpcpCaptureValidHeader(SendMessage, PreviousMode, &Header, TRUE);
         if (!NT_SUCCESS(Status)) goto Exit;
 
         if ((Flags & ALPC_MSGFLG_REPLY_MESSAGE) && Header.MessageId)

@@ -321,6 +321,10 @@ add_cd_file(TARGET wow64_i386 FILE ${_wow64_gdiplus_file} DESTINATION reactos/wi
 add_cd_file(TARGET wow64_i386 FILE ${_wow64_gdiplus_file} DESTINATION reactos/winsxs/x86_microsoft.windows.gdiplus_6595b64144ccf1df_1.0.14393.0_none_deadbeef FOR all)
 add_cd_file(TARGET wow64_i386 FILE ${_wow64_msvcr80_file} ${_wow64_msvcp80_file} ${_wow64_msvcm80_file} DESTINATION reactos/winsxs/x86_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.9680_none_deadbeef FOR all)
 add_cd_file(TARGET wow64_i386 FILE ${_wow64_msvcr90_file} ${_wow64_msvcp90_file} ${_wow64_msvcm90_file} DESTINATION reactos/winsxs/x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_none_deadbeef FOR all)
+# The shim DLLs of 32-bit processes: AppPatch, as on Windows (the native ones are in AppPatch64)
+_wow64_get_target_file(acgenral _wow64_acgenral_file)
+_wow64_get_target_file(aclayers _wow64_aclayers_file)
+add_cd_file(TARGET wow64_i386 FILE ${_wow64_acgenral_file} ${_wow64_aclayers_file} DESTINATION reactos/AppPatch FOR all)
 _wow64_get_target_file(fusion _wow64_fusion_file)
 _wow64_get_target_file(fusion_1_1 _wow64_fusion_1_1_file)
 _wow64_get_target_file(fusion_2_0 _wow64_fusion_2_0_file)
@@ -328,10 +332,6 @@ add_cd_file(TARGET wow64_i386 FILE ${_wow64_fusion_file} DESTINATION reactos/Mic
 add_cd_file(TARGET wow64_i386 FILE ${_wow64_fusion_1_1_file} DESTINATION reactos/Microsoft.NET/Framework/v1.1.4322 FOR all)
 add_cd_file(TARGET wow64_i386 FILE ${_wow64_fusion_file} DESTINATION reactos/Microsoft.NET/Framework/v4.0.30319 FOR all)
 add_cd_file(TARGET wow64_i386 FILE ${_wow64_fusion_2_0_file} DESTINATION reactos/Microsoft.NET/Framework/v2.0.50727 FOR all)
-_wow64_get_target_file(iexplore _wow64_iexplore_file)
-add_cd_file(TARGET wow64_i386 FILE ${_wow64_iexplore_file} DESTINATION "Program Files (x86)/Internet Explorer" FOR all)
-_wow64_get_target_file(npmshtml _wow64_npmshtml_file)
-add_cd_file(TARGET wow64_i386 FILE ${_wow64_npmshtml_file} DESTINATION reactos/SysWOW64/gecko/plugin FOR all)
 add_cd_file(FILE
     ${REACTOS_SOURCE_DIR}/dll/win32/comctl32/x86_microsoft.windows.common-controls_6595b64144ccf1df_5.82.2600.2982_none_deadbeef.manifest
     ${REACTOS_SOURCE_DIR}/dll/win32/comctl32/x86_microsoft.windows.common-controls_6595b64144ccf1df_6.0.2600.2982_none_deadbeef.manifest

@@ -12,6 +12,9 @@ parser.add_argument('--root', required=True)
 parser.add_argument('--cc', required=True)
 args = parser.parse_args()
 source = (pathlib.Path(args.root) / 'ntos/ke/amd64/kiinit.c').read_text()
+header = (pathlib.Path(args.root) / 'ntos/include/internal/ke.h').read_text()
+boot_marks = header[header.index('typedef enum _KI_BOOT_MARK'):]
+boot_marks = boot_marks[:boot_marks.index(';') + 1]
 
 
 def body(name):
@@ -54,6 +57,8 @@ typedef struct { ULONG Eax, Ebx, Ecx, Edx; } CPU_INFO;
 #define CONTAINING_RECORD(a, t, f) ((t *)((char *)(a) - offsetof(t, f)))
 #define ALIGN_DOWN_BY(v, a) ((ULONG64)(v) & ~((ULONG64)(a) - 1))
 #define KeMemoryBarrier() __sync_synchronize()
+#define X2APIC_BASE_MSR 0x1B
+#define X2APIC_EXTENDED 0x400ULL
 #define CHECK(x) do { if (!(x)) { printf("%s:%d: %s failed\n", Scenario, __LINE__, #x); exit(1); } } while (0)
 static const char *Scenario;
 static KIPCR P0, P1;
@@ -61,20 +66,32 @@ static KTHREAD Thread0, Thread1;
 static LOADER_PARAMETER_BLOCK Loader;
 static PLOADER_PARAMETER_BLOCK KeLoaderBlock;
 static PKPRCB KiProcessorBlock[MAXIMUM_PROCESSORS];
-static CCHAR KeNumberProcessors;
-static KAFFINITY KeActiveProcessors;
+static ULONG KeProcessorCount;
+static KAFFINITY ActiveProcessors;
 static KSPIN_LOCK KiFreezeExecutionLock;
 static ULONG64 BootCycles, KeFeatureBits, Cr4;
 static ULONG KeXStateLength = 64;
 static void *FrLdrDbgPrint;
 static jmp_buf Started;
-/* Whatever runs while the processor is being set up may walk [0, KeNumberProcessors) */
+static BOOLEAN KiX2ApicMsrs;
+static ULONG64 ApicBase = X2APIC_EXTENDED;
+@BOOT_MARKS@
+/* Whatever runs while the processor is being set up may walk [0, KeProcessorCount) */
 static void CheckPublished(void) {
-    CCHAR i;
-    for (i = 0; i < KeNumberProcessors; i++)
-        CHECK(KiProcessorBlock[(int)i] != NULL);
+    ULONG i;
+    for (i = 0; i < KeProcessorCount; i++)
+        CHECK(KiProcessorBlock[i] != NULL);
+}
+static void KiSetProcessorCount(ULONG Count) { CHECK(KiProcessorBlock[Count - 1] != NULL); KeProcessorCount = Count; }
+/* A processor becomes active only once it is published and counted */
+static void KiActivateProcessor(PKPRCB Prcb) {
+    CHECK(Prcb->Number < KeProcessorCount && KiProcessorBlock[Prcb->Number] == Prcb);
+    ActiveProcessors |= 1ULL << Prcb->Number;
 }
 static ULONG64 __rdtsc(void) { return 1; }
+static ULONG64 __readmsr(ULONG Msr) { CHECK(Msr == X2APIC_BASE_MSR); return ApicBase; }
+static void KiAmd64BootMarkStart(PLOADER_PARAMETER_BLOCK LoaderBlock) { CHECK(LoaderBlock == KeLoaderBlock); }
+static void KiAmd64BootMark(ULONG Mark) { CHECK(Mark < BootMarkMaximum); CheckPublished(); }
 static ULONG64 __readcr4(void) { return Cr4; }
 static void __writecr4(ULONG64 Value) { Cr4 = Value; }
 static void KiInitializeP0BootStructures(PLOADER_PARAMETER_BLOCK LoaderBlock) {
@@ -104,7 +121,9 @@ int main(void) {
     Loader.KernelStack = 0x10000;
     if (setjmp(Started) == 0)
         KiSystemStartup(&Loader);
-    CHECK(KeNumberProcessors == 1 && KiProcessorBlock[0] == &P0.Prcb && KeLoaderBlock == &Loader);
+    CHECK(KeProcessorCount == 1 && KiProcessorBlock[0] == &P0.Prcb && KeLoaderBlock == &Loader);
+    CHECK(ActiveProcessors == 1);
+    CHECK(KiX2ApicMsrs);
 
     Scenario = "application processor";
     P1.Prcb.Number = 1;
@@ -113,10 +132,11 @@ int main(void) {
     Loader.Thread = (ULONG_PTR)&Thread1;
     if (setjmp(Started) == 0)
         KiSystemStartup(&Loader);
-    CHECK(KeNumberProcessors == 2 && KiProcessorBlock[1] == &P1.Prcb && KiProcessorBlock[0] == &P0.Prcb);
+    CHECK(KeProcessorCount == 2 && KiProcessorBlock[1] == &P1.Prcb && KiProcessorBlock[0] == &P0.Prcb);
+    CHECK(ActiveProcessors == 1);
     return 0;
 }
-'''.replace('@STARTUP@', body('KiSystemStartup'))
+'''.replace('@BOOT_MARKS@', boot_marks).replace('@STARTUP@', body('KiSystemStartup'))
 
 with tempfile.TemporaryDirectory(prefix='ke-processor-number-') as tmp:
     path = pathlib.Path(tmp)

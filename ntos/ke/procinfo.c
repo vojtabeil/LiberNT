@@ -12,8 +12,6 @@
 
 #define TAG_KTOPO 'opTK'
 
-#if defined(_M_AMD64) || defined(_M_IX86)
-
 /* ------------------------------------------------------------------ */
 /*  x86 / amd64: CPUID-based discovery                                 */
 /* ------------------------------------------------------------------ */
@@ -225,8 +223,17 @@ KipSampleCurrentProcessor(
             KipCpuId(4, 0, Regs);
             Cores = ((Regs[0] >> 26) & 0x3F) + 1;
         }
+        else if (IsAmd && (MaxExtLeaf >= 0x8000001E))
+        {
+            KipCpuId(0x80000001, 0, Regs);
+            if (Regs[2] & (1UL << 22))   /* TopologyExtensions */
+            {
+                KipCpuId(0x8000001E, 0, Regs);
+                Cores = max(Logical / (((Regs[1] >> 8) & 0xFF) + 1), 1UL);
+            }
+        }
 
-        /* TODO: AMD parts without leaf 0x0B give their threads per core in leaf 0x8000001E */
+        ASSERT(Cores != 0);
         Sample->PackageShift = KipCeilLog2(Logical);
         Sample->CoreShift = KipCeilLog2(max(Logical / Cores, 1UL));
     }
@@ -334,16 +341,17 @@ KipSampleActiveProcessors(
     _Out_writes_all_(ProcessorCount) PKIP_CPU_SAMPLE Samples,
     _In_ ULONG ProcessorCount)
 {
+    GROUP_AFFINITY Previous;
     ULONG i;
 
     RtlZeroMemory(Samples, ProcessorCount * sizeof(*Samples));
 
     for (i = 0; i < ProcessorCount; i++)
     {
-        if (!(KeActiveProcessors & AFFINITY_MASK(i)))
+        if (!KiIsProcessorInSet(KeActiveProcessors.Bitmap, i))
             continue;
 
-        KeSetSystemAffinityThread(AFFINITY_MASK(i));
+        KiSetSystemProcessorAffinityThread(i, &Previous);
         KipSampleCurrentProcessor(&Samples[i]);
     }
     KeRevertToUserAffinityThread();
@@ -362,7 +370,8 @@ KiQueryProcessorTopology(
     PKIP_CPU_SAMPLE Samples;
     PKIP_CACHE_KEY Keys;
     ULONG PackageIds[MAXIMUM_PROCESSORS];
-    ULONG ProcessorCount = (ULONG)KeNumberProcessors;
+    /* TODO: the cache and package records describe only the first word of processors */
+    ULONG ProcessorCount = min(KeProcessorCount, MAXIMUM_PROCESSORS);
     ULONG Records_ = 0, Sets_ = 0;
     ULONG i, c, r, p;
 
@@ -460,7 +469,8 @@ KiQueryProcessorDomains(
 {
     PKIP_CPU_SAMPLE Samples;
     PKIP_CACHE_KEY Keys;
-    ULONG ProcessorCount = (ULONG)KeNumberProcessors;
+    /* TODO: the domain records describe only the first word of processors */
+    ULONG ProcessorCount = min(KeProcessorCount, MAXIMUM_PROCESSORS);
     ULONG Shifts[KiTopologyLevels];
     ULONG Level, i, d;
 
@@ -513,5 +523,3 @@ KiQueryProcessorDomains(
 
     ExFreePoolWithTag(Samples, TAG_KTOPO);
 }
-
-#endif

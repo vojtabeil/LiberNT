@@ -247,7 +247,7 @@ HRESULT to_longlong( VARIANT *, LONGLONG *, CIMTYPE * );
 SAFEARRAY *to_safearray( const struct array *, CIMTYPE );
 VARTYPE to_vartype( CIMTYPE );
 void destroy_array( struct array *, CIMTYPE );
-BOOL is_result_prop( const struct view *, const WCHAR * );
+BOOL is_result_prop( const struct view *, const struct table *, const WCHAR * );
 HRESULT get_properties( const struct view *, UINT, LONG, SAFEARRAY ** );
 HRESULT get_object( enum wbm_namespace, const WCHAR *, IWbemClassObject ** );
 BSTR get_method_name( enum wbm_namespace, const WCHAR *, UINT );
@@ -257,6 +257,9 @@ HRESULT create_signature( enum wbm_namespace ns, const WCHAR *, const WCHAR *, e
                           IWbemClassObject ** );
 
 HRESULT WbemLocator_create(LPVOID *, REFIID);
+#ifdef __REACTOS__
+HRESULT wmi_query_marshal(IUnknown *, void **);
+#endif
 HRESULT WbemServices_create(const WCHAR *, IWbemContext *, LPVOID *);
 HRESULT WbemContext_create(void **, REFIID);
 HRESULT create_class_object(enum wbm_namespace ns, const WCHAR *, IEnumWbemClassObject *, UINT,

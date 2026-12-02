@@ -15,6 +15,121 @@
 
 /* FUNCTIONS ******************************************************************/
 
+static
+NTSTATUS
+PortAcquireLuEntry(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
+    _In_ ULONG Bus,
+    _In_ ULONG Target,
+    _In_ ULONG Lun,
+    _Out_ PPORT_LU_ENTRY *LuEntry)
+{
+    ULONG Size = FdoExtension->Miniport.PortConfig.SpecificLuExtensionSize;
+    PPORT_LU_ENTRY Entry;
+    LONG Previous;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    *LuEntry = NULL;
+
+    for (Entry = ReadPointerAcquire((PVOID volatile *)&FdoExtension->LuEntries);
+         Entry != NULL;
+         Entry = Entry->Next)
+    {
+        if (Entry->Bus == Bus && Entry->Target == Target && Entry->Lun == Lun)
+        {
+            ASSERT(ReadAcquire(&Entry->Present) == 0);
+            ASSERT(Entry->ExtensionSize == Size);
+            ASSERT((Entry->Extension != NULL) == (Size != 0));
+            if (Entry->Extension != NULL)
+                RtlZeroMemory(Entry->Extension, Entry->ExtensionSize);
+            InterlockedExchange64(&Entry->PausedUntil, 0);
+            Previous = InterlockedExchange(&Entry->Present, 1);
+            ASSERT(Previous == 0);
+            *LuEntry = Entry;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    Entry = ExAllocatePoolZero(NonPagedPoolNx, sizeof(*Entry), TAG_LU_EXTENSION);
+    if (Entry == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (Size != 0)
+    {
+        Entry->Extension = ExAllocatePoolZero(NonPagedPoolNx, Size, TAG_LU_EXTENSION);
+        if (Entry->Extension == NULL)
+        {
+            ExFreePoolWithTag(Entry, TAG_LU_EXTENSION);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    Entry->Bus = Bus;
+    Entry->Target = Target;
+    Entry->Lun = Lun;
+    Entry->ExtensionSize = Size;
+    Entry->Present = 1;
+    Entry->Next = FdoExtension->LuEntries;
+    InterlockedExchangePointer((PVOID volatile *)&FdoExtension->LuEntries, Entry);
+    *LuEntry = Entry;
+    return STATUS_SUCCESS;
+}
+
+
+PPORT_LU_ENTRY
+PortFindLuEntry(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
+    _In_ ULONG Bus,
+    _In_ ULONG Target,
+    _In_ ULONG Lun)
+{
+    PPORT_LU_ENTRY Entry;
+
+    for (Entry = ReadPointerAcquire((PVOID volatile *)&FdoExtension->LuEntries);
+         Entry != NULL;
+         Entry = Entry->Next)
+    {
+        if (Entry->Bus == Bus && Entry->Target == Target && Entry->Lun == Lun)
+            return ReadAcquire(&Entry->Present) != 0 ? Entry : NULL;
+    }
+    return NULL;
+}
+
+
+PVOID
+PortFindLuExtension(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
+    _In_ ULONG Bus,
+    _In_ ULONG Target,
+    _In_ ULONG Lun)
+{
+    PPORT_LU_ENTRY Entry = PortFindLuEntry(FdoExtension, Bus, Target, Lun);
+
+    return (Entry != NULL) ? Entry->Extension : NULL;
+}
+
+
+VOID
+PortFreeLuEntries(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension)
+{
+    PPORT_LU_ENTRY Entry, Next;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(FdoExtension->PdoCount == 0);
+
+    Entry = InterlockedExchangePointer((PVOID volatile *)&FdoExtension->LuEntries, NULL);
+    while (Entry != NULL)
+    {
+        Next = Entry->Next;
+        ASSERT(ReadAcquire(&Entry->Present) == 0);
+        if (Entry->Extension != NULL)
+            ExFreePoolWithTag(Entry->Extension, TAG_LU_EXTENSION);
+        ExFreePoolWithTag(Entry, TAG_LU_EXTENSION);
+        Entry = Next;
+    }
+}
+
+
 NTSTATUS
 PortCreatePdo(
     _In_ PFDO_DEVICE_EXTENSION FdoDeviceExtension,
@@ -64,6 +179,13 @@ PortCreatePdo(
     DeviceExtension->Lun = Lun;
     DeviceExtension->QueueDepth = 1;
 
+    Status = PortAcquireLuEntry(FdoDeviceExtension, Bus, Target, Lun, &DeviceExtension->LuEntry);
+    if (!NT_SUCCESS(Status))
+    {
+        IoDeleteDevice(Pdo);
+        return Status;
+    }
+
     /* Add the PDO to the PDO list*/
     KeAcquireInStackQueuedSpinLock(&FdoDeviceExtension->PdoListLock,
                                    &LockHandle);
@@ -107,6 +229,15 @@ PortDeletePdo(
 
     PortFreeDumpContext(PdoExtension->DumpContext);
     PdoExtension->DumpContext = NULL;
+
+    if (PdoExtension->LuEntry != NULL)
+    {
+        LONG Previous = InterlockedExchange(&PdoExtension->LuEntry->Present, 0);
+
+        ASSERT(Previous == 1);
+        UNREFERENCED_PARAMETER(Previous);
+        PdoExtension->LuEntry = NULL;
+    }
 
     // FIXME: More uninitialization
 
@@ -734,7 +865,7 @@ PortMapDataBuffer(
         return STATUS_INSUFFICIENT_RESOURCES;
 
     SrbContext->OriginalDataBuffer = Srb->DataBuffer;
-    Srb->DataBuffer = SystemVa + ((PUCHAR)Srb->DataBuffer - (PUCHAR)MmGetMdlVirtualAddress(Mdl));
+    Srb->DataBuffer = SystemVa + ((ULONG_PTR)Srb->DataBuffer - (ULONG_PTR)MmGetMdlVirtualAddress(Mdl));
     return STATUS_SUCCESS;
 }
 

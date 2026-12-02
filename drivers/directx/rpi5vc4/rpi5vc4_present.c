@@ -13,7 +13,7 @@
 #include "rpi5vc4_crtc.h"
 
 #define NDEBUG
-#include <reactos/debug.h>
+#include <libernt/debug.h>
 
 /*
  * Kernel VA of the surface the HVS is currently scanning: the firmware
@@ -727,9 +727,8 @@ Rpi5Vc4DdiSystemDisplayEnable(
     Rpi5Vc4PointerRestore(DeviceExtension->SoftwarePointer);
     if (!Rpi5Vc4IsFixedFirmwareScanout(DeviceExtension))
     {
-        Rpi5HvsFlipScanout(DeviceExtension,
-                           DeviceExtension->FirmwareFrameBufferPhysical);
-        Rpi5HvsInstallScanout(DeviceExtension);
+        Rpi5HvsSystemDisplayScanout(DeviceExtension,
+                                    DeviceExtension->FirmwareFrameBufferPhysical);
     }
 
     *Width = DeviceExtension->ScreenWidth;

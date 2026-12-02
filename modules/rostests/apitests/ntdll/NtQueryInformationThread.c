@@ -140,6 +140,8 @@ Test_ThreadHideFromDebuggerClass(void)
     HANDLE hWaitEvent = NULL, hThread = NULL;
     BOOLEAN IsThreadHidden;
     ULONG UlongData;
+    ULONG MisalignedStorage[2];
+    PBOOLEAN Misaligned = (PBOOLEAN)MisalignedStorage + 1;
     BOOL IsWow64 = FALSE;
 
     if (GetNTVersion() < _WIN32_WINNT_VISTA)
@@ -193,11 +195,11 @@ Test_ThreadHideFromDebuggerClass(void)
     ok_bool_false(IsThreadHidden, "IsThreadHidden is");
 
     /* Make the thread hidden from the debugger -- The wrong way (1) */
-    IsThreadHidden = TRUE;
+    *Misaligned = TRUE;
     Status = NtSetInformationThread(hThread,
                                     ThreadHideFromDebugger,
-                                    &IsThreadHidden,
-                                    sizeof(IsThreadHidden));
+                                    Misaligned,
+                                    sizeof(*Misaligned));
     ok_ntstatus(Status, STATUS_DATATYPE_MISALIGNMENT);
 
     /* The thread is still debuggable */
@@ -656,6 +658,85 @@ Test_ThreadCycleTimeShortRun(void)
     }
 }
 
+static volatile LONG CycleSpinState;
+
+static
+DWORD
+WINAPI
+CycleSpinThread(PVOID Parameter)
+{
+    UNREFERENCED_PARAMETER(Parameter);
+    InterlockedExchange(&CycleSpinState, 1);
+    while (CycleSpinState == 1)
+        ;
+    return 0;
+}
+
+static
+void
+Test_ThreadCycleTimeRunning(void)
+{
+    THREAD_CYCLE_TIME_INFORMATION Before, After;
+    LARGE_INTEGER Frequency, Start, Now;
+    ULONG i, Changed = 0;
+    SYSTEM_INFO SystemInfo;
+    NTSTATUS Status;
+    HANDLE hThread;
+
+    QueryPerformanceFrequency(&Frequency);
+    Status = NtQueryInformationThread(NtCurrentThread(), ThreadCycleTime, &Before, sizeof(Before), NULL);
+    ok_ntstatus(Status, STATUS_SUCCESS);
+    QueryPerformanceCounter(&Start);
+    do
+    {
+        QueryPerformanceCounter(&Now);
+    } while (Now.QuadPart - Start.QuadPart < Frequency.QuadPart / 1000);
+    Status = NtQueryInformationThread(NtCurrentThread(), ThreadCycleTime, &After, sizeof(After), NULL);
+    ok_ntstatus(Status, STATUS_SUCCESS);
+    ok(After.AccumulatedCycles > Before.AccumulatedCycles,
+       "1 ms of running left the calling thread at %I64u cycles\n", After.AccumulatedCycles);
+    ok(After.CurrentCycleCount > Before.CurrentCycleCount, "cycle stamp went from %I64u to %I64u\n",
+       Before.CurrentCycleCount, After.CurrentCycleCount);
+
+    GetSystemInfo(&SystemInfo);
+    if (SystemInfo.dwNumberOfProcessors < 2)
+    {
+        skip("a running thread needs a processor of its own\n");
+        return;
+    }
+
+    CycleSpinState = 0;
+    hThread = CreateThread(NULL, 0, CycleSpinThread, NULL, 0, NULL);
+    ok(hThread != NULL, "CreateThread failed with error %lu\n", GetLastError());
+    if (!hThread)
+        return;
+    while (CycleSpinState == 0)
+        YieldProcessor();
+
+    Status = NtQueryInformationThread(hThread, ThreadCycleTime, &Before, sizeof(Before), NULL);
+    ok_ntstatus(Status, STATUS_SUCCESS);
+    for (i = 0; i < 200; i++)
+    {
+        QueryPerformanceCounter(&Start);
+        do
+        {
+            QueryPerformanceCounter(&Now);
+        } while (Now.QuadPart - Start.QuadPart < Frequency.QuadPart / 10000);
+        Status = NtQueryInformationThread(hThread, ThreadCycleTime, &After, sizeof(After), NULL);
+        if (!NT_SUCCESS(Status))
+            break;
+        if (After.AccumulatedCycles > Before.AccumulatedCycles)
+            Changed++;
+        Before = After;
+    }
+    ok_ntstatus(Status, STATUS_SUCCESS);
+    ok(Changed >= 180, "the cycles of a running thread grew in %lu of 200 queries 100 us apart\n", Changed);
+
+    InterlockedExchange(&CycleSpinState, 2);
+    ok_long(WaitForSingleObject(hThread, 10000), WAIT_OBJECT_0);
+    CloseHandle(hThread);
+}
+
 START_TEST(NtQueryInformationThread)
 {
     Test_ThreadBasicInformationClass();
@@ -663,4 +744,5 @@ START_TEST(NtQueryInformationThread)
     Test_ThreadQueryAlignmentProbe();
     Test_ThreadNameInformation();
     Test_ThreadCycleTimeShortRun();
+    Test_ThreadCycleTimeRunning();
 }

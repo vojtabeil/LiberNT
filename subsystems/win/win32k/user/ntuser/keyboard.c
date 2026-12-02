@@ -112,6 +112,16 @@ IntKeyboardGetIndicatorTrans(HANDLE hKeyboardDevice,
         return Status;
     }
 
+    /* The table is the driver's answer: its count must fit in what the driver returned */
+    if (Block.Information < FIELD_OFFSET(KEYBOARD_INDICATOR_TRANSLATION, IndicatorList) ||
+        Block.Information > dwSize ||
+        pRet->NumberOfIndicatorKeys >
+            (Block.Information - FIELD_OFFSET(KEYBOARD_INDICATOR_TRANSLATION, IndicatorList)) / sizeof(INDICATOR_LIST))
+    {
+        ExFreePoolWithTag(pRet, USERTAG_KBDTABLE);
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
     *ppIndicatorTrans = pRet;
     return Status;
 }
@@ -518,7 +528,7 @@ IntToUnicodeEx(UINT wVirtKey,
                 if (wchDead && cchBuff > iRet)
                     pwszBuff[iRet++] = wchDead;
                 wchDead = 0;
-                for (i = 0; i < pKbdTbl->nLgMaxd && cchBuff > iRet; i++)
+                for (i = 0; i < pKbdTbl->nLgMax && cchBuff > iRet; i++)
                 {
                     if (pLigature->wch[i] == WCH_NONE || !pLigature->wch[i])
                         break;
@@ -934,7 +944,6 @@ IntLanguageToggle(
     PWND pWnd;
     PTHREADINFO pti;
     PKL pkl;
-    WPARAM wParam = 0;
 
     if (!pFocusQueue)
     {
@@ -955,10 +964,7 @@ IntLanguageToggle(
     else if (nKeyState == INPUTLANGCHANGE_BACKWARD)
         pkl = IntGetNextKL(pkl, FALSE, bSameLang);
 
-    if (gSystemFS & pkl->dwFontSigs)
-        wParam |= INPUTLANGCHANGE_SYSCHARSET;
-
-    UserPostMessage(UserHMGetHandle(pWnd), WM_INPUTLANGCHANGEREQUEST, wParam, (LPARAM)pkl->hkl);
+    IntSetForegroundKeyboardLayout(pkl->hkl);
 }
 
 /* Check Language Toggle by [Left Alt]+Shift or Ctrl+Shift */
@@ -1348,6 +1354,15 @@ ProcessKeyEvent(WORD wVk, WORD wScanCode, DWORD dwFlags, BOOL bInjected, DWORD d
        TRACE("Alt-Tab/Esc Pressed wParam %x\n",wVk);
     }
 
+    /* Another key pressed while the toggle combination is held makes it a different shortcut */
+    if (bIsDown && wSimpleVk != VK_SHIFT)
+    {
+        if (wSimpleVk != (gdwLanguageToggleKey == 1 ? VK_MENU : VK_CONTROL))
+            gLanguageToggleKeyState = 0;
+        if (wSimpleVk != (gdwLayoutToggleKey == 1 ? VK_MENU : VK_CONTROL))
+            gLayoutToggleKeyState = 0;
+    }
+
     /*
      * Check Language/Layout Toggle by [Left Alt]+Shift or Ctrl+Shift.
      * @see https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-2000-server/cc976564%28v=technet.10%29
@@ -1467,6 +1482,8 @@ ProcessKeyEvent(WORD wVk, WORD wScanCode, DWORD dwFlags, BOOL bInjected, DWORD d
         {
             INPUT_MESSAGE_SOURCE KbdSource = { IMDT_KEYBOARD, bInjected ? IMO_INJECTED : IMO_HARDWARE };
             MsqPostMessageEx(pti, &Msg, TRUE, QS_KEY, 0, dwExtraInfo, &KbdSource);
+            if (bIsDown)
+                gppiLastInput = pti->ppi;
         }
     }
     return TRUE;

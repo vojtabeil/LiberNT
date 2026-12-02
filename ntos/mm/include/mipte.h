@@ -179,6 +179,7 @@ MI_PTE MiArchPteRevokeUserExecute(_In_ MI_PTE Pte);
 MI_PTE MiArchPteSetDirty(_In_ MI_PTE Pte, _In_ BOOLEAN Dirty);
 MI_PTE MiArchPteSetAccessed(_In_ MI_PTE Pte, _In_ BOOLEAN Accessed);
 BOOLEAN MiArchPteNeedsBreak(_In_ MI_PTE Old, _In_ MI_PTE New);
+BOOLEAN MiArchPteMayBeCached(_In_ MI_PTE Pte);
 VOID MiArchInitializeProcessRoot(_In_ ULONG64 SystemRootFrame, _In_ ULONG64 ProcessRootFrame);
 
 ULONG64 MiArchBootRootFrame(VOID);
@@ -194,6 +195,7 @@ ULONG64 MiArchBootFrameAlias(_In_ ULONG Frame);
 VOID MiArchWriteBootPte(_Inout_ PMI_PTE Slot, _In_ MI_PTE Value);
 MI_PTE MiArchPteRead(_In_ PMI_PTE Slot);
 VOID MiArchPteWrite(_Inout_ PMI_PTE Slot, _In_ MI_PTE Value);
+VOID MiArchPteReplaceTable(_Inout_ PMI_PTE Slot, _In_ MI_PTE Value);
 BOOLEAN MiArchPteCompareExchange(_Inout_ PMI_PTE Slot, _In_ MI_PTE Expected, _In_ MI_PTE Value);
 VOID MiArchTlbInvalidate(_In_ ULONG64 VirtualAddress, _In_ ULONG64 PageCount, _In_ BOOLEAN AllProcessors);
 VOID MiArchTlbInvalidateProcessors(_In_ ULONG64 VirtualAddress, _In_ ULONG64 PageCount, _In_ ULONG64 Processors);

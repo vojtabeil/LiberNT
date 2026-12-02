@@ -110,6 +110,39 @@ MiScanMemoryDescriptors(
 
 static
 VOID
+MiClipMemoryDescriptors(
+    _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    ULONG64 Limit = 1ULL << (MiArchDescribe()->PhysicalAddressBits - PAGE_SHIFT);
+    ULONG64 Clipped = 0;
+    PLIST_ENTRY Entry;
+
+    for (Entry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         Entry != &LoaderBlock->MemoryDescriptorListHead;
+         Entry = Entry->Flink)
+    {
+        PMEMORY_ALLOCATION_DESCRIPTOR Descriptor = CONTAINING_RECORD(Entry, MEMORY_ALLOCATION_DESCRIPTOR,
+                                                                     ListEntry);
+        ULONG64 Kept;
+
+        if ((ULONG64)Descriptor->BasePage >= Limit)
+            Kept = 0;
+        else if ((ULONG64)Descriptor->PageCount > Limit - Descriptor->BasePage)
+            Kept = Limit - Descriptor->BasePage;
+        else
+            continue;
+
+        if (!MiMemoryTypeIsInvisible(Descriptor->MemoryType))
+            Clipped += Descriptor->PageCount - Kept;
+        Descriptor->PageCount = (PFN_NUMBER)Kept;
+    }
+
+    if (Clipped != 0)
+        DbgPrint("Physical memory: %I64u MB above the addressable limit ignored\n", Clipped >> (20 - PAGE_SHIFT));
+}
+
+static
+VOID
 MiBuildPhysicalMemoryBlock(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
@@ -187,7 +220,7 @@ MiReportBootImages(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
     PLIST_ENTRY Head = &LoaderBlock->LoadOrderListHead;
-    PLDR_DATA_TABLE_ENTRY First, Second;
+    PKLDR_DATA_TABLE_ENTRY First, Second;
     PLIST_ENTRY Entry;
     ULONG Count = 0;
 
@@ -197,8 +230,8 @@ MiReportBootImages(
     if (Count < 2)
         return;
 
-    First = CONTAINING_RECORD(Head->Flink, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-    Second = CONTAINING_RECORD(Head->Flink->Flink, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    First = CONTAINING_RECORD(Head->Flink, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    Second = CONTAINING_RECORD(Head->Flink->Flink, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
     DbgPrint("Boot images: %wZ at %p-%p, %wZ at %p-%p, %lu loaded\n", &First->BaseDllName, First->DllBase,
              (PUCHAR)First->DllBase + First->SizeOfImage - 1, &Second->BaseDllName, Second->DllBase,
              (PUCHAR)Second->DllBase + Second->SizeOfImage - 1, Count);
@@ -380,7 +413,7 @@ MiProcessTlbProcessors(
     PEPROCESS Process = Owner;
 
     KeMemoryBarrier();
-    return (ULONG64)*(volatile KAFFINITY *)&Process->Pcb.ActiveProcessors;
+    return (ULONG64)KiProcessActiveProcessors(&Process->Pcb)[0];
 }
 
 static
@@ -407,6 +440,7 @@ MiInitializePhase0(
     MiPageFileCreationInitialize();
 
     DbgPrint("Memory manager: starting\n");
+    MiClipMemoryDescriptors(LoaderBlock);
     Largest = MiScanMemoryDescriptors(LoaderBlock, &LargestEnd);
     if (Largest == NULL || MmNumberOfPhysicalPages < MI_MINIMUM_PHYSICAL_PAGES)
         KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages, MmLowestPhysicalPage, MmHighestPhysicalPage, 0);
@@ -482,7 +516,8 @@ MiInitializePhase0(
         SystemPteBytes = MI_SYSPTE_64BIT_PAGES << PAGE_SHIFT;
         if (SystemPteBytes > SystemBytes / 8)
             SystemPteBytes = SystemBytes / 8;
-        NonPagedBytes = MiClampBytes(PhysicalBytes / 2, 64 * _1MB, 4ULL * _1GB);
+        /* TODO: INFO_NEEDED: cap allocations like the MaximumNonPagedPoolThreshold derived from physical memory; this window only reserves address space */
+        NonPagedBytes = MiClampBytes(PhysicalBytes * 2, 64 * _1MB, 128ULL * _1GB);
         PagedBytes = MiClampBytes(PhysicalBytes, 128 * _1MB, 4ULL * _1GB);
     }
     else
@@ -493,6 +528,9 @@ MiInitializePhase0(
         NonPagedBytes = MiClampBytes(PhysicalBytes / 8, 64 * _1MB, 128 * _1MB);
         PagedBytes = MiClampBytes(PhysicalBytes / 8, 64 * _1MB, 128 * _1MB);
     }
+
+    if (MiSystem.Arch->SystemPteBytes != 0)
+        SystemPteBytes = MiSystem.Arch->SystemPteBytes;
 
     Status = MiSystemPtesInitialize(&MiSystem, SystemPteBytes >> PAGE_SHIFT, MI_SYSPTE_CPU_CACHES);
     if (!NT_SUCCESS(Status))

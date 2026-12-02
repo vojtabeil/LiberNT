@@ -211,7 +211,14 @@ static HRESULT SH32_GetStorageClassObject(REFCLSID clsid, REFIID riid, void **ob
     typedef HRESULT (WINAPI *get_class_object_func)(REFCLSID, REFIID, void **);
     get_class_object_func get_class_object;
     HMODULE module = GetModuleHandleW(L"windows.storage.dll");
+    WCHAR path[MAX_PATH];
+    UINT length;
 
+    if (!module && (length = GetSystemDirectoryW(path, ARRAY_SIZE(path))) && length < ARRAY_SIZE(path) - 20)
+    {
+        lstrcpyW(path + length, L"\\windows.storage.dll");
+        module = LoadLibraryW(path);
+    }
     if (!module || !(get_class_object = (get_class_object_func)GetProcAddress(module, "DllGetClassObject")))
         return CLASS_E_CLASSNOTAVAILABLE;
     return get_class_object(clsid, riid, obj);
@@ -1499,7 +1506,7 @@ static const IShellImageDataFactoryVtbl ShellImageDataFactoryVtbl =
     ShellImageDataFactory_GetDataFormatFromPath,
 };
 
-static IShellImageDataFactory ShellImageDataFactory = { &ShellImageDataFactoryVtbl };
+static IShellImageDataFactory ShellImageDataFactoryObject = { &ShellImageDataFactoryVtbl };
 
 HRESULT WINAPI ShellImageDataFactory_Constructor(IUnknown *outer, REFIID riid, void **obj)
 {
@@ -1508,7 +1515,7 @@ HRESULT WINAPI ShellImageDataFactory_Constructor(IUnknown *outer, REFIID riid, v
     if (outer)
         return CLASS_E_NOAGGREGATION;
 
-    return IShellImageDataFactory_QueryInterface(&ShellImageDataFactory, riid, obj);
+    return IShellImageDataFactory_QueryInterface(&ShellImageDataFactoryObject, riid, obj);
 }
 
 #ifdef __REACTOS__

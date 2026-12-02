@@ -35,9 +35,11 @@ AddKeyToBothDirInfo(_In_     PBTreeKey Key,
     Info.EndOfFile.QuadPart = FileNameData->DataSize;
     Info.AllocationSize.QuadPart = FileNameData->AllocatedSize;
     Info.FileAttributes = FileNameData->Flags & ~(ULONG)(FN_DIRECTORY | FN_INDEX_VIEW);
+    if (!(FileNameData->Flags & FILE_PERM_REPARSE_PT))
+        Info.FileAttributes &= ~(ULONG)FILE_PERM_EA;
     Info.EaSize = (FileNameData->Flags & FILE_PERM_REPARSE_PT)
         ? FileNameData->Extended.ReparseTag
-        : FileNameData->Extended.EAInfo.PackedEASize;
+        : NtfsFileNameEaSize(FileNameData);
     if ((FileNameData->Flags & FILE_PERM_REPARSE_PT) &&
         FileNameData->Extended.ReparseTag == NTFS_IO_REPARSE_TAG_WOF)
     {
@@ -326,23 +328,23 @@ Directory::LoadDirectNode(_In_ ULONG Depth,
 
         IndexRecordNumber = AllocationOffset / IndexRecordSize;
 
-        if (!DiskVolume->IndexWorkBuffer ||
-            DiskVolume->IndexWorkBufferSize < IndexRecordSize)
+        if (!EnumerationBuffer ||
+            EnumerationBufferSize < IndexRecordSize)
         {
-            delete[] DiskVolume->IndexWorkBuffer;
-            DiskVolume->IndexWorkBuffer =
-                new(PagedPool, TAG_NTFS) UCHAR[IndexRecordSize];
-            DiskVolume->IndexWorkBufferSize =
-                DiskVolume->IndexWorkBuffer ? IndexRecordSize : 0;
-            DiskVolume->IndexWorkBufferValid = FALSE;
+            delete[] EnumerationBuffer;
+            EnumerationBuffer =
+                new(PagedPool, TAG_BTREE) UCHAR[IndexRecordSize];
+            EnumerationBufferSize =
+                EnumerationBuffer ? IndexRecordSize : 0;
+            EnumerationLoadedDepth = -1;
+            EnumerationLoadedVCN = ~(ULONGLONG)0;
         }
-        if (!DiskVolume->IndexWorkBuffer)
+        if (!EnumerationBuffer)
             return STATUS_INSUFFICIENT_RESOURCES;
 
         if (EnumerationLoadedDepth != (LONG)Depth ||
             EnumerationLoadedVCN != Frame->VCN)
         {
-            DiskVolume->IndexWorkBufferValid = FALSE;
             BitmapLength =
                 GetAttributeDataSize(EnumerationBitmap);
             if ((IndexRecordNumber >> 3) >= BitmapLength)
@@ -367,7 +369,7 @@ Directory::LoadDirectNode(_In_ ULONG Depth,
             BytesRemaining = IndexRecordSize;
             Status = EnumerationFile->CopyData(
                 EnumerationAllocation,
-                DiskVolume->IndexWorkBuffer,
+                EnumerationBuffer,
                 &BytesRemaining,
                 AllocationOffset);
             if (!NT_SUCCESS(Status) || BytesRemaining != 0)
@@ -378,7 +380,7 @@ Directory::LoadDirectNode(_In_ ULONG Depth,
             }
 
             NodeBuffer =
-                (PIndexBuffer)DiskVolume->IndexWorkBuffer;
+                (PIndexBuffer)EnumerationBuffer;
             Status = NtfsApplyFixup(
                 &NodeBuffer->RecordHeader,
                 IndexRecordSize,
@@ -397,7 +399,7 @@ Directory::LoadDirectNode(_In_ ULONG Depth,
             EnumerationLoadedVCN = Frame->VCN;
         }
 
-        NodeBuffer = (PIndexBuffer)DiskVolume->IndexWorkBuffer;
+        NodeBuffer = (PIndexBuffer)EnumerationBuffer;
         *Header = &NodeBuffer->IndexHeader;
         *HeaderBytes =
             IndexRecordSize -
@@ -406,6 +408,7 @@ Directory::LoadDirectNode(_In_ ULONG Depth,
 
     if (*HeaderBytes < sizeof(IndexNodeHeader) ||
         (*Header)->IndexOffset < sizeof(IndexNodeHeader) ||
+        ((*Header)->IndexOffset & 7) != 0 ||
         (*Header)->IndexOffset > (*Header)->TotalIndexSize ||
         (*Header)->TotalIndexSize > *HeaderBytes)
     {
@@ -829,9 +832,9 @@ Directory::GetFileBothDirInfoDirect(
     }
 
     /*
-     * The volume scratch may have served another lookup since the previous
-     * query IRP. Force the first child node to be reloaded, then retain it
-     * while this call walks adjacent entries.
+     * The directory may have been edited since the previous query IRP.
+     * Force the first child node to be reloaded, then retain it while this
+     * call walks adjacent entries.
      */
     EnumerationLoadedDepth = -1;
     EnumerationLoadedVCN = ~(ULONGLONG)0;
@@ -939,6 +942,23 @@ Directory::GetFileBothDirInfoDirect(
 }
 
 NTSTATUS
+Directory::VisitNames(PFileRecord File, PNtfsDirectoryNameCallback Callback, void* Context)
+{
+    NTSTATUS Status = LoadDirectoryForEnumeration(File);
+
+    while (NT_SUCCESS(Status))
+    {
+        PIndexEntry Entry;
+        Status = GetNextDirectEntry(&Entry);
+        if (!NT_SUCCESS(Status))
+            return Status == STATUS_NO_MORE_FILES ? STATUS_SUCCESS : Status;
+        if (IsEligibleForFileDir(Entry, NULL))
+            Status = Callback(Context, Entry->Data.Directory.IndexedFile, (const FileNameEx*)Entry->IndexStream);
+    }
+    return Status;
+}
+
+NTSTATUS
 Directory::GetNextEntry(_In_ BOOLEAN RestartScan,
                         _Out_ PNtfsDirectoryEntry Entry)
 {
@@ -985,8 +1005,8 @@ Directory::GetNextEntry(_In_ BOOLEAN RestartScan,
     }
     else
     {
-        Entry->EaSize =
-            FileNameData->Extended.EAInfo.PackedEASize;
+        Entry->FileAttributes &= ~(ULONG)FILE_PERM_EA;
+        Entry->EaSize = NtfsFileNameEaSize(FileNameData);
         Entry->ReparseTag = 0;
     }
     Entry->NameLength = FileNameData->NameLength;

@@ -1,28 +1,60 @@
 
 list(APPEND SOURCE
+    AcpiDeviceCapabilities.c
+    ClassAddProperty.c
+    CfgMgr32EnumSubkeys.c
     ClassInstallParams.c
     devclass.c
+    DeviceClassName.c
     DeviceDescription.c
+    DeviceExtension.c
+    DeviceInterfaceAlias.c
+    DisabledService.c
+    KmdfServiceSection.c
+    PackageRootDevice.c
+    DriverFeatureScore.c
+    DriverFilesNeedReboot.c
+    DriverPackageSignerScore.c
+    HalDeviceIds.c
     DevicePdoName.c
+    DisableableParents.c
+    DeviceDisablePersist.c
     DevicePowerOnDisable.c
     DeviceRemoveVeto.c
+    GenericButtonStart.c
+    HostBridgeStart.c
     InboxClasses.c
     InterruptAffinityPolicy.c
     InvalidDeviceInfoSet.c
     LegacyDeviceParent.c
+    NetInterfaceNames.c
     NewDeviceInstall.c
+    ParentIdPrefix.c
+    PciBridgeInterrupt.c
+    PciBridgeWindows.c
+    PciDebuggerDevice.c
+    PciDeviceIds.c
+    ProcessorDeviceIds.c
+    SoftwareBusRestart.c
     SetupCommitFileQueue.c
     SetupDiInstallClassExA.c
+    SetupDiInterfaceSubkeys.c
     SetupDiOpenDeviceInterface.c
     SetupDiGetActualModelsSection.c
     SetupInstallFile.c
     SetupInstallRegisterDlls.c
+    AddRegRegistryView.c
     SetupInstallServicesFromInfSectionEx.c
+    ReenumerateFlags.c
+    ServiceFilterNoLegacyNode.c
+    SoftwareComponent.c
     SysButtonDevices.c
+    UsbHubInformation.c
+    SwDevice.c
     UsbInterfaceIds.c
     testlist.c)
 
 add_executable(setupapi_apitest ${SOURCE})
 set_module_type(setupapi_apitest win32cui)
-add_importlibs(setupapi_apitest advapi32 cfgmgr32 setupapi user32 ole32 msvcrt kernel32)
+add_importlibs(setupapi_apitest advapi32 cfgmgr32 newdev setupapi user32 ole32 msvcrt kernel32)
 add_rostests_file(TARGET setupapi_apitest)

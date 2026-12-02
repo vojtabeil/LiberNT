@@ -57,6 +57,7 @@
 #include "handles.h"
 #include "vidmm.h"
 #include "gpuva_core.h"
+#include "context_create_core.h"
 #include "vidpn.h"
 #include "vidsch.h"
 #include <ndk/psfuncs.h>
@@ -262,7 +263,20 @@ DxgkDeviceWorkWaitForQueued(
         return Status;
     KeQuerySystemTime(&Deadline);
     Deadline.QuadPart += (LONGLONG)TimeoutMs * 10000LL;
-    return DxgkDeviceWorkCoreWaitForSnapshotUntil(&Device->WorkLedger, &Snapshot, &Deadline);
+    Status = DxgkDeviceWorkCoreWaitForSnapshotUntil(
+        &Device->WorkLedger, &Snapshot, &Deadline);
+
+    if (Status == STATUS_TIMEOUT)
+    {
+        DbgPrint(
+            "DXGK_WORK_DIAG: device=%p target=%I64u timeout=%lu\n",
+            Device, Snapshot.TargetSequence, TimeoutMs);
+
+        DxgkDeviceWorkCoreDumpTimeout(
+            &Device->WorkLedger, Snapshot.TargetSequence);
+    }
+
+    return Status;
 }
 
 /*
@@ -353,6 +367,22 @@ DxgkProcessWaitForQueuedWork(
         if (NT_SUCCESS(WaitStatus))
             WaitStatus = DxgkDeviceWorkCoreWaitForSnapshotUntil(
                 &Devices[Index].Device->WorkLedger, &Devices[Index].Work, &Deadline);
+
+        if (WaitStatus == STATUS_TIMEOUT)
+        {
+            DbgPrint(
+                "DXGK_WORK_DIAG: process=%p device=%p "
+                "index=%lu target=%I64u timeout=%lu\n",
+                ProcessRecord,
+                Devices[Index].Device,
+                Index,
+                Devices[Index].Work.TargetSequence,
+                TimeoutMs);
+
+            DxgkDeviceWorkCoreDumpTimeout(
+                &Devices[Index].Device->WorkLedger,
+                Devices[Index].Work.TargetSequence);
+        }
 
         /* STATUS_TIMEOUT has success severity. A later terminal device
          * must not overwrite it and authorize teardown of a live mapping. */
@@ -718,11 +748,13 @@ DxgkpWaitForContextReferences(
 static PDXGKRNL_PROCESS
 DxgkpFindProcessRecordLocked(
     _In_ PDXGKRNL_ADAPTER Adapter,
-    _In_ PEPROCESS Process)
+    _In_ PEPROCESS Process,
+    _In_ BOOLEAN PagingProcess)
 {
     PLIST_ENTRY Entry;
 
     ASSERT(KeGetCurrentIrql() == APC_LEVEL);
+    ASSERT(!PagingProcess || Process == PsInitialSystemProcess);
 
     for (Entry = DxgkProcessListHead.Flink;
          Entry != &DxgkProcessListHead;
@@ -734,7 +766,8 @@ DxgkpFindProcessRecordLocked(
                               GlobalProcessListEntry);
 
         if (ProcessRecord->Process == Process &&
-            ProcessRecord->Adapter == Adapter)
+            ProcessRecord->Adapter == Adapter &&
+            ProcessRecord->PagingProcess == PagingProcess)
         {
             return ProcessRecord;
         }
@@ -811,10 +844,11 @@ DxgkpFreeProcessRecordStorage(
     ExFreePoolWithTag(ProcessRecord, TAG_DXGK_PROCESS);
 }
 
-NTSTATUS
-DxgkAcquireProcessRecord(
+static NTSTATUS
+DxgkpAcquireProcessRecordKind(
     _In_ PDXGKRNL_ADAPTER Adapter,
     _In_ PEPROCESS Process,
+    _In_ BOOLEAN PagingProcess,
     _Out_ PDXGKRNL_PROCESS *OutProcessRecord)
 {
     PDXGKRNL_PROCESS Candidate;
@@ -838,7 +872,7 @@ DxgkAcquireProcessRecord(
             return STATUS_PROCESS_IS_TERMINATING;
 
         ExAcquireFastMutex(&DxgkProcessListLock);
-        Existing = DxgkpFindProcessRecordLocked(Adapter, Process);
+        Existing = DxgkpFindProcessRecordLocked(Adapter, Process, PagingProcess);
         if (Existing != NULL)
         {
             AcquireResult =
@@ -913,6 +947,7 @@ DxgkAcquireProcessRecord(
         RtlZeroMemory(Candidate, sizeof(*Candidate));
         Candidate->Process = Process;
         Candidate->Adapter = Adapter;
+        Candidate->PagingProcess = PagingProcess;
         DxgkProcessLifetimeInitialize(&Candidate->Lifetime,
                                       CurrentThread);
         KeInitializeEvent(&Candidate->LifetimeEvent,
@@ -937,7 +972,7 @@ DxgkAcquireProcessRecord(
             ExFreePoolWithTag(Candidate, TAG_DXGK_PROCESS);
             return STATUS_PROCESS_IS_TERMINATING;
         }
-        Existing = DxgkpFindProcessRecordLocked(Adapter, Process);
+        Existing = DxgkpFindProcessRecordLocked(Adapter, Process, PagingProcess);
         if (Existing != NULL)
         {
             ExReleaseFastMutex(&DxgkProcessListLock);
@@ -995,6 +1030,23 @@ DxgkAcquireProcessRecord(
 }
 
 NTSTATUS
+DxgkAcquireProcessRecord(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_ PEPROCESS Process,
+    _Out_ PDXGKRNL_PROCESS *OutProcessRecord)
+{
+    return DxgkpAcquireProcessRecordKind(Adapter, Process, FALSE, OutProcessRecord);
+}
+
+NTSTATUS
+DxgkAcquirePagingProcessRecord(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _Out_ PDXGKRNL_PROCESS *OutProcessRecord)
+{
+    return DxgkpAcquireProcessRecordKind(Adapter, PsInitialSystemProcess, TRUE, OutProcessRecord);
+}
+
+NTSTATUS
 DxgkReferenceProcessRecordByAdapter(
     _In_ PDXGKRNL_ADAPTER Adapter,
     _In_ PEPROCESS Process,
@@ -1008,7 +1060,7 @@ DxgkReferenceProcessRecordByAdapter(
 
     *OutProcessRecord = NULL;
     ExAcquireFastMutex(&DxgkProcessListLock);
-    ProcessRecord = DxgkpFindProcessRecordLocked(Adapter, Process);
+    ProcessRecord = DxgkpFindProcessRecordLocked(Adapter, Process, FALSE);
     if (ProcessRecord != NULL &&
         ProcessRecord->Lifetime.State == DxgkProcessLifetimeReady)
     {
@@ -1508,11 +1560,10 @@ DxgkCreatePagingSystemContext(
         return Status;
     }
 
-    Status = DxgkAcquireProcessRecord(Adapter,
-                                      PsInitialSystemProcess,
-                                      &ProcessRecord);
+    Status = DxgkAcquirePagingProcessRecord(Adapter, &ProcessRecord);
     if (!NT_SUCCESS(Status))
         return Status;
+    ASSERT(ProcessRecord->PagingProcess);
 
     Device = ExAllocatePoolWithTag(NonPagedPool,
                                    sizeof(*Device),
@@ -3025,7 +3076,7 @@ DxgkCreateContextVirtual(
         CreateContextArg.Flags.HwQueueSupported = 1;
     }
     Status = DXGK_CB_FULL(Adapter, DxgkDdiCreateContext)(Device->hMiniportDevice, &CreateContextArg);
-    if (!NT_SUCCESS(Status))
+    if (!DxgkContextCreateCoreRollbackDestroysMiniport(Status))
     {
         DXGKRNL_ERR("DxgkCreateContextVirtual: DxgkDdiCreateContext=%p failed 0x%08lX device=%p context=%p node=%lu engine=0x%X flags=0x%X private=%p bytes=%u arg-size=%Iu\n",
                     DXGK_CB_FULL(Adapter, DxgkDdiCreateContext),
@@ -3038,14 +3089,7 @@ DxgkCreateContextVirtual(
                     CreateContextArg.pPrivateDriverData,
                     CreateContextArg.PrivateDriverDataSize,
                     sizeof(CreateContextArg));
-        if (CreateContextArg.hContext != NULL && CreateContextArg.hContext != (HANDLE)Context)
-        {
-            Context->hMiniportContext = CreateContextArg.hContext;
-            DxgkpRollbackCreatedContext(Context);
-            DxgkEndKmdTransaction(Adapter);
-            DxgkDereferenceAdapter(Adapter);
-            return Status;
-        }
+        ASSERT(Context->hMiniportContext == NULL);
         DxgkEndKmdTransaction(Adapter);
         DxgkDereferenceAdapter(Adapter);
         ExFreePoolWithTag(Context, TAG_DXGK_CONTEXT);
@@ -3181,8 +3225,9 @@ DxgkProcessCleanup(
      * Tear down any lingering user-mode GPU mappings before the process VAD
      * tree is destroyed. User-mode runtimes do not always unlock everything
      * before exit, and MmMapLockedPagesSpecifyCache(UserMode) uses dedicated
-     * VADs that ARM3 expects to be gone by this point.
+     * VADs for those mappings.
      */
+    DxgkDisplayWin32kProcessCleanup(Process);
     DxgkAdapterProcessCleanup(Process);
     DxgkVidMmProcessCleanup(Process);
     DxgkD3dkmtProcessCleanup(Process);

@@ -952,6 +952,9 @@ USBPORT_ClosePipe(IN PUSBPORT_DEVICE_HANDLE DeviceHandle,
         }
     }
 
+    USBPORT_DetachDumpEndpoint(FdoExtension->Aux.DumpContext, Endpoint);
+    USBPORT_DetachDumpEndpoint(FdoExtension->Aux.KeyboardContext, Endpoint);
+
     KeReleaseSpinLock(&FdoExtension->EndpointListSpinLock, OldIrql);
 
     while (TRUE)
@@ -1257,7 +1260,7 @@ USBPORT_OpenPipe(IN PDEVICE_OBJECT FdoDevice,
 
     if (PipeHandle->EndpointDescriptor.wMaxPacketSize == 0)
     {
-        DPRINT1("USBPORT_OpenPipe: wMaxPacketSize==0 (null pipe) IRQL=%lu\n",
+        DPRINT("USBPORT_OpenPipe: wMaxPacketSize==0 (null pipe) IRQL=%lu\n",
                 KeGetCurrentIrql());
         USBPORT_AddPipeHandle(DeviceHandle, PipeHandle);
 
@@ -1542,7 +1545,7 @@ USBPORT_OpenPipe(IN PDEVICE_OBJECT FdoDevice,
         {
             HeaderBuffer = USBPORT_AllocateCommonBuffer(FdoDevice,
                                                         EndpointRequirements.HeaderBufferSize);
-            DPRINT1("USBPORT_OpenPipe: AllocateCommonBuffer done=%p IRQL=%lu\n",
+            DPRINT("USBPORT_OpenPipe: AllocateCommonBuffer done=%p IRQL=%lu\n",
                     HeaderBuffer, KeGetCurrentIrql());
         }
         else
@@ -2145,7 +2148,7 @@ USBPORT_DmaEndpointPaused(IN PDEVICE_OBJECT FdoDevice,
                 Transfer->CompletedTransferLen = CompletedLen;
             }
 
-            DPRINT1("USBPORT_DmaEndpointPaused: moving ABORTED transfer %p to CancelList (Flags=0x%lx NUKE=%u)\n",
+            DPRINT("USBPORT_DmaEndpointPaused: moving ABORTED transfer %p to CancelList (Flags=0x%lx NUKE=%u)\n",
                     Transfer, Transfer->Flags, !!(Endpoint->Flags & ENDPOINT_FLAG_NUKE));
 
             RemoveEntryList(&Transfer->TransferLink);

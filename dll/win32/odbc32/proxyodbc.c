@@ -2500,7 +2500,7 @@ static void cleanup_object( struct object *obj )
         struct connection *con = (struct connection *)obj;
         UINT32 i;
 
-        for (i = 0; i < con->driver_attr_count; i++) free( con->driver_attr[i].value );
+        for (i = 0; i < con->driver_attr_count; i++) if (!con->driver_attr[i].by_value) free( con->driver_attr[i].value );
         free( con->driver_attr );
         con->driver_attr = NULL;
         con->driver_attr_count = 0;
@@ -3907,17 +3907,34 @@ static SQLRETURN set_connect_attr_win32_a( struct connection *con, SQLINTEGER at
 #define SQL_CONNECT_OPT_DRVR_START  1000
 #endif
 
-static SQLRETURN store_driver_attribute( struct connection *con, SQLINTEGER id, SQLPOINTER value, SQLINTEGER len )
+/* Attributes set before the driver is loaded are kept and replayed in create_con(), as the
+ * Windows driver manager does. String attributes and driver attributes that come with a
+ * length are copied; everything else (packet size, autocommit, ...) is an integer passed by
+ * value. sqlcmd sets SQL_ATTR_PACKET_SIZE before connecting and gave up on the SQL_ERROR. */
+static SQLRETURN store_driver_attribute( struct connection *con, SQLINTEGER id, SQLPOINTER value, SQLINTEGER len,
+                                         BOOL wide )
 {
     struct driver_attribute *tmp, *attr;
+    BOOL is_string = (id == SQL_ATTR_CURRENT_CATALOG || id == SQL_ATTR_TRACEFILE || id == SQL_ATTR_TRANSLATE_LIB);
 
     if (!(tmp = realloc( con->driver_attr, (con->driver_attr_count + 1) * sizeof(*attr) ))) return SQL_ERROR;
     con->driver_attr = tmp;
 
     attr = &con->driver_attr[con->driver_attr_count];
     attr->id = id;
-    if (!(attr->value = malloc( len ))) return SQL_ERROR;
-    memcpy( attr->value, value, len );
+    if (is_string && len == SQL_NTS && value)
+        len = wide ? (lstrlenW( value ) + 1) * sizeof(WCHAR) : strlen( value ) + 1;
+    if ((is_string || id >= SQL_CONNECT_OPT_DRVR_START) && len > 0 && value)
+    {
+        if (!(attr->value = malloc( len ))) return SQL_ERROR;
+        memcpy( attr->value, value, len );
+        attr->by_value = FALSE;
+    }
+    else
+    {
+        attr->value = value;
+        attr->by_value = TRUE;
+    }
     attr->len = len;
 
     con->driver_attr_count++;
@@ -3961,13 +3978,7 @@ SQLRETURN WINAPI SQLSetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGER Attribut
             break;
 
         default:
-            if (Attribute >= SQL_CONNECT_OPT_DRVR_START)
-                ret = store_driver_attribute( con, Attribute, Value, StringLength );
-            else
-            {
-                FIXME( "unhandled attribute %d\n", Attribute );
-                ret = SQL_ERROR;
-            }
+            ret = store_driver_attribute( con, Attribute, Value, StringLength, FALSE );
             break;
         }
     }
@@ -7324,13 +7335,7 @@ SQLRETURN WINAPI SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEGER Attribu
             break;
 
         default:
-            if (Attribute >= SQL_CONNECT_OPT_DRVR_START)
-                ret = store_driver_attribute( con, Attribute, Value, StringLength );
-            else
-            {
-                FIXME( "unhandled attribute %d\n", Attribute );
-                ret = SQL_ERROR;
-            }
+            ret = store_driver_attribute( con, Attribute, Value, StringLength, TRUE );
             break;
         }
     }

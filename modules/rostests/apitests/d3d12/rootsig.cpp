@@ -87,7 +87,7 @@ static void TestSerialization(void)
     {
         ok(blob->GetBufferSize() == sizeof(reference_v12)
                 && !memcmp(blob->GetBufferPointer(), reference_v12, sizeof(reference_v12)),
-                "version 1.2 blob differs from Windows (size %Iu)\n", blob->GetBufferSize());
+                "version 1.2 blob differs from Windows (size %Iu)\n", (size_t)(blob->GetBufferSize()));
         blob->Release();
     }
 
@@ -98,7 +98,7 @@ static void TestSerialization(void)
     hr = Serialize12(samplers, 2, NULL, 0, &blob, NULL);
     ok(hr == S_OK, "two samplers: %#lx\n", hr);
     if (!blob) return;
-    ok(blob->GetBufferSize() == 180, "two samplers: size %Iu\n", blob->GetBufferSize());
+    ok(blob->GetBufferSize() == 180, "two samplers: size %Iu\n", (size_t)(blob->GetBufferSize()));
 
     hr = D3D12CreateVersionedRootSignatureDeserializer(blob->GetBufferPointer(), blob->GetBufferSize(),
             __uuidof(ID3D12VersionedRootSignatureDeserializer), reinterpret_cast<void **>(&deserializer));
@@ -181,6 +181,18 @@ static void TestSerialization(void)
         hr = D3D12SerializeVersionedRootSignature(&versioned, &blob, NULL);
         ok(hr == E_INVALIDARG && !blob, "unknown version: %#lx\n", hr);
     }
+}
+
+static void TestNullDescription(void)
+{
+    ID3DBlob *blob = (ID3DBlob *)(ULONG_PTR)1;
+    ID3DBlob *errors = (ID3DBlob *)(ULONG_PTR)1;
+    HRESULT hr;
+
+    hr = D3D12SerializeRootSignature(NULL, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    ok(hr == E_INVALIDARG, "null description: %#lx\n", hr);
+    ok(blob == (ID3DBlob *)(ULONG_PTR)1, "null description: blob %p\n", blob);
+    ok(errors == (ID3DBlob *)(ULONG_PTR)1, "null description: errors %p\n", errors);
 }
 
 static void TestValidation(void)
@@ -484,6 +496,7 @@ static void RunRootSignature(void *)
     ID3D12Device *device;
 
     TestSerialization();
+    TestNullDescription();
     TestValidation();
     TestSamplerValidation();
     if (!(device = d3d12_test_create_device())) return;

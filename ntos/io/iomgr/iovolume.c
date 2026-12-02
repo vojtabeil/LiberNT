@@ -450,6 +450,7 @@ IopMountVolume(
     while (TRUE)
     {
         PDEVICE_OBJECT NeedsDriver = NULL;
+        NTSTATUS FailedStatus = STATUS_SUCCESS;
 
         ExAcquireResourceSharedLite(&IopDatabaseResource, TRUE);
 
@@ -469,8 +470,8 @@ IopMountVolume(
                 continue;
             }
 
-            if (DeviceObject->Vpb != NULL &&
-                (DeviceObject->Vpb->Flags & VPB_RAW_MOUNT) &&
+            if ((!NT_SUCCESS(FailedStatus) ||
+                 (DeviceObject->Vpb != NULL && (DeviceObject->Vpb->Flags & VPB_RAW_MOUNT))) &&
                 !RawFsIsRawFileSystemDeviceObject(FileSystemDeviceObject))
             {
                 continue;
@@ -508,8 +509,15 @@ IopMountVolume(
                 break;
             }
 
-            if (Status != STATUS_UNRECOGNIZED_VOLUME) break;
+            if (Status != STATUS_UNRECOGNIZED_VOLUME)
+            {
+                if (!AllowRawMount || RawFsIsRawFileSystemDeviceObject(FileSystemDeviceObject)) break;
+                ASSERT(NT_SUCCESS(FailedStatus));
+                FailedStatus = Status;
+            }
         }
+
+        if (!NT_SUCCESS(FailedStatus)) Status = FailedStatus;
 
         ExReleaseResourceLite(&IopDatabaseResource);
 
@@ -816,8 +824,6 @@ IoVerifyVolume(
     StackPtr->MinorFunction = IRP_MN_VERIFY_VOLUME;
     StackPtr->Flags = AllowRawMount ? SL_ALLOW_RAW_MOUNT : 0;
     StackPtr->Parameters.VerifyVolume.Vpb = Vpb;
-    /* The file system is handed its own volume device object, the one the VPB names, not the storage device */
-    ASSERT(FileSystem == Vpb->DeviceObject);
     StackPtr->Parameters.VerifyVolume.DeviceObject = FileSystem;
 
     Status = IoCallDriver(FileSystem, Irp);

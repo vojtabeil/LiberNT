@@ -21,6 +21,15 @@ NTAPI
 EngpUpdateMonitorDevices(
     _In_ PGRAPHICS_DEVICE pGraphicsDevice);
 
+/* Copies monitor iMonitor of a graphics device and references its PDO;
+ * the caller dereferences pMonitor->pdo. */
+BOOLEAN
+NTAPI
+EngpReferenceMonitorDevice(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ ULONG iMonitor,
+    _Out_ PVIDEO_MONITOR_DEVICE pMonitor);
+
 PGRAPHICS_DEVICE
 NTAPI
 EngpFindGraphicsDevice(
@@ -37,6 +46,27 @@ EngpRegisterGraphicsDevice(
 NTSTATUS
 EngpUpdateGraphicsDeviceList(VOID);
 
+BOOL
+NTAPI
+EngpBuildDetachedModeList(
+    _Inout_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ BOOL bRefresh);
+
+NTSTATUS
+NTAPI
+EngpCaptureListedMode(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice,
+    _In_ ULONG iModeNum,
+    _Outptr_ PDEVMODEW *ppdm);
+
+VOID
+NTAPI
+EngpReleaseRemovedGraphicsDevices(VOID);
+
+VOID
+NTAPI
+EngpReleaseAllGraphicsDevices(VOID);
+
 /* Read configuration of a graphics card from registry:
  * - pGraphicsDevice: instance of the graphics card
  * - pdm: on output, contains the values read in registry
@@ -48,6 +78,12 @@ EngpGetDisplayDriverParameters(
     _In_ PGRAPHICS_DEVICE pGraphicsDevice,
     _Out_ PDEVMODEW pdm);
 
+/* Whether a graphics device is part of the desktop: its Attach.ToDesktop setting, or by default
+ * only the primary device */
+BOOL
+EngpIsDisplayAttached(
+    _In_ PGRAPHICS_DEVICE pGraphicsDevice);
+
 /* Read acceleration level of a graphics card from registry
  * - pGraphicsDevice: instance of the graphics card
  * - Return value: acceleration level stored in registry */
@@ -58,5 +94,10 @@ EngpGetDisplayDriverAccelerationLevel(
 CODE_SEG("INIT")
 NTSTATUS
 NTAPI
-InitDeviceImpl(VOID);
+InitDeviceImpl(
+    _In_ PDRIVER_OBJECT DriverObject);
+
+VOID
+NTAPI
+FreeDeviceImpl(VOID);
 

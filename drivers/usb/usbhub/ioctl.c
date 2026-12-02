@@ -44,7 +44,7 @@ static NTSTATUS USBH_ForwardDumpInterfaceRequest(_In_ PUSBHUB_PORT_PDO_EXTENSION
         Status = IoStatus.Status;
     }
     if (!NT_SUCCESS(Status))
-        DPRINT1("USBHUB: USBPORT dump interface request failed (0x%08lx)\n", Status);
+        DPRINT("USBHUB: USBPORT dump interface request failed (0x%08lx)\n", Status);
 
     return Status;
 }
@@ -438,7 +438,7 @@ USBH_PdoIoctlSubmitUrb(IN PUSBHUB_PORT_PDO_EXTENSION PortExtension,
          * an external hub or any ancestor has disappeared, forwarding a
          * child teardown URB can wait forever because no device can complete
          * it. */
-        DPRINT1("USBH_PdoIoctlSubmitUrb: failing URB 0x%02X for removed device or hub chain\n", Urb->UrbHeader.Function);
+        DPRINT_IOCTL("USBH_PdoIoctlSubmitUrb: failing URB 0x%02X for removed device or hub chain\n", Urb->UrbHeader.Function);
         Urb->UrbHeader.Status = USBD_STATUS_DEVICE_GONE;
         USBH_CompleteIrp(Irp, STATUS_DEVICE_NOT_CONNECTED);
         Status = STATUS_DEVICE_NOT_CONNECTED;
@@ -463,7 +463,7 @@ USBH_PdoIoctlGetPortStatus(IN PUSBHUB_PORT_PDO_EXTENSION PortExtension,
     PULONG PortStatus;
     NTSTATUS Status;
 
-    DPRINT1("USBH_PdoIoctlGetPortStatus: Port %u PDO %p\n",
+    DPRINT("USBH_PdoIoctlGetPortStatus: Port %u PDO %p\n",
             PortExtension->PortNumber,
             PortExtension->Common.SelfDevice);
 
@@ -515,7 +515,7 @@ USBH_PdoIoctlGetPortStatus(IN PUSBHUB_PORT_PDO_EXTENSION PortExtension,
                    FALSE);
     }
 
-    DPRINT1("USBH_PdoIoctlGetPortStatus: Status %x RawPortStatus 0x%08lx Flags %s%s\n",
+    DPRINT("USBH_PdoIoctlGetPortStatus: Status %x RawPortStatus 0x%08lx Flags %s%s\n",
             Status,
             *(ULONG *)&PortData->PortStatus.PortStatus,
             (*PortStatus & USBD_PORT_CONNECTED) ? "C" : "-",
@@ -997,6 +997,62 @@ USBH_IoctlGetHubCapabilities(IN PUSBHUB_FDO_EXTENSION HubExtension,
 
     USBH_CompleteIrp(Irp, STATUS_SUCCESS);
 
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+USBH_IoctlGetHubCapabilitiesEx(IN PUSBHUB_FDO_EXTENSION HubExtension,
+                               IN PIRP Irp)
+{
+    PIO_STACK_LOCATION IoStack;
+    PUSB_HUB_CAPABILITIES_EX Capabilities;
+    USB_HUB_CAP_FLAGS Flags;
+    BOOLEAN IsRoot;
+    BOOLEAN IsHighSpeed;
+
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+
+    IoStack = IoGetCurrentIrpStackLocation(Irp);
+    Capabilities = Irp->AssociatedIrp.SystemBuffer;
+
+    if (IoStack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(USB_HUB_CAPABILITIES_EX) ||
+        Capabilities == NULL)
+    {
+        USBH_CompleteIrp(Irp, STATUS_BUFFER_TOO_SMALL);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    IsRoot = (HubExtension->LowerPDO == HubExtension->RootHubPdo);
+    IsHighSpeed = (HubExtension->HubFlags & USBHUB_FDO_FLAG_USB20_HUB) != 0;
+
+    Flags.ul = 0;
+    if (IsRoot)
+    {
+        Flags.HubIsRoot = 1;
+        Flags.HubIsHighSpeed = IsHighSpeed ||
+                               (HubExtension->HubDescriptor != NULL &&
+                                HubExtension->HubDescriptor->bDescriptorType == USB_30_HUB_DESCRIPTOR_TYPE);
+    }
+    else
+    {
+        BOOLEAN IsMultiTt = (HubExtension->HubFlags & USBHUB_FDO_FLAG_MULTIPLE_TTS) != 0;
+
+        ASSERT(!IsMultiTt || IsHighSpeed);
+        Flags.HubIsHighSpeedCapable = IsHighSpeed;
+        Flags.HubIsHighSpeed = IsHighSpeed;
+        Flags.HubIsMultiTtCapable = IsMultiTt;
+        Flags.HubIsMultiTt = IsMultiTt;
+        Flags.HubIsBusPowered = USBH_HubIsBusPowered(HubExtension->Common.SelfDevice,
+                                                     HubExtension->HubConfigDescriptor);
+    }
+    /* TODO: report HubIsArmedWakeOnConnect once the hub arms itself for wake on connect */
+
+    ASSERT(Flags.ReservedMBZ == 0);
+
+    Capabilities->CapabilityFlags = Flags;
+    Irp->IoStatus.Information = sizeof(USB_HUB_CAPABILITIES_EX);
+    USBH_CompleteIrp(Irp, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -1531,6 +1587,12 @@ USBH_IoctlGetNodeConnectionDriverKeyName(IN PUSBHUB_FDO_EXTENSION HubExtension,
     KeyName = Irp->AssociatedIrp.SystemBuffer;
     Status = STATUS_INVALID_PARAMETER;
 
+    if (KeyName->ConnectionIndex == 0 ||
+        KeyName->ConnectionIndex > HubExtension->HubDescriptor->bNumberOfPorts)
+    {
+        goto Exit;
+    }
+
     PortData = &HubExtension->PortData[KeyName->ConnectionIndex - 1];
     PortDevice = PortData->DeviceObject;
 
@@ -1648,7 +1710,7 @@ USBH_IoctlGetDescriptor(IN PUSBHUB_FDO_EXTENSION HubExtension,
                       &PortExtension->ConfigDescriptor,
                       sizeof(USB_CONFIGURATION_DESCRIPTOR));
 
-        Irp->IoStatus.Information = sizeof(USB_DESCRIPTOR_REQUEST) - sizeof(UCHAR) +
+        Irp->IoStatus.Information = FIELD_OFFSET(USB_DESCRIPTOR_REQUEST, Data) +
                                     sizeof(USB_CONFIGURATION_DESCRIPTOR);
         goto Exit;
     }
@@ -1680,7 +1742,7 @@ USBH_IoctlGetDescriptor(IN PUSBHUB_FDO_EXTENSION HubExtension,
     Status = USBH_SyncSubmitUrb(PortExtension->Common.SelfDevice,
                                 (PURB)Urb);
 
-    Irp->IoStatus.Information = (sizeof(USB_DESCRIPTOR_REQUEST) - sizeof(UCHAR)) +
+    Irp->IoStatus.Information = FIELD_OFFSET(USB_DESCRIPTOR_REQUEST, Data) +
                                 Urb->TransferBufferLength;
 
     ExFreePoolWithTag(Urb, USB_HUB_TAG);
@@ -1722,6 +1784,16 @@ USBH_DeviceControl(IN PUSBHUB_FDO_EXTENSION HubExtension,
             if (!(HubExtension->HubFlags & USBHUB_FDO_FLAG_DEVICE_STOPPED))
             {
                 Status = USBH_IoctlGetHubCapabilities(HubExtension, Irp);
+                break;
+            }
+
+            USBH_CompleteIrp(Irp, Status);
+            break;
+
+        case IOCTL_USB_GET_HUB_CAPABILITIES_EX:
+            if (!(HubExtension->HubFlags & USBHUB_FDO_FLAG_DEVICE_STOPPED))
+            {
+                Status = USBH_IoctlGetHubCapabilitiesEx(HubExtension, Irp);
                 break;
             }
 

@@ -1,5 +1,6 @@
 #include <asm.h>
 #include <ksarm64.h>
+#include "trapstate.inc"
 
     .text
     .align 4
@@ -81,21 +82,6 @@ KiTrapReturn:
 
     /* User I-cache maintenance is handled on fault/map paths. */
 
-    /* Ensure x18/TPIDR_EL0 track the current TEB for user-mode ABI */
-    mrs     x16, tpidr_el1
-    cbz     x16, .Lno_teb
-    ldr     x16, [x16, #PcCurrentThread]
-    cbz     x16, .Lno_teb
-    ldrb    w17, [x16, #ThDebugActive]
-    tbnz    w17, #2, .Lno_teb
-
-    ldr     x18, [x16, #ThTeb]
-    msr     tpidr_el0, x18
-    b       .Lteb_done
-.Lno_teb:
-    ldr     x16, [x20, #TfX16]
-    b       3f
-.Lteb_done:
     ldr     x16, [x20, #TfX16]
     b       3f
 1:
@@ -248,48 +234,22 @@ KiTrapReturn:
      * If a context operation replaces floating-point state it clears the
      * partial marker above and takes the complete restore path instead.
      */
-    movi    v0.16b, #0
-    movi    v1.16b, #0
-    movi    v2.16b, #0
-    movi    v3.16b, #0
-    movi    v4.16b, #0
-    movi    v5.16b, #0
-    movi    v6.16b, #0
-    movi    v7.16b, #0
-    movi    v16.16b, #0
-    movi    v17.16b, #0
-    movi    v18.16b, #0
-    movi    v19.16b, #0
-    movi    v20.16b, #0
-    movi    v21.16b, #0
-    movi    v22.16b, #0
-    movi    v23.16b, #0
-    movi    v24.16b, #0
-    movi    v25.16b, #0
-    movi    v26.16b, #0
-    movi    v27.16b, #0
-    movi    v28.16b, #0
-    movi    v29.16b, #0
-    movi    v30.16b, #0
-    movi    v31.16b, #0
+    ARM64_ZERO_VOLATILE_NEON
 .Lvfp_restored:
     /* Reload volatile scratch and the ABI-defined x18 platform value last. */
     ldr     w16, [x18, #TfSpsr]
     ands    w16, w16, #0xF
     b.ne    .Lrestore_kernel_x18
     mrs     x16, tpidr_el1
-    cbz     x16, .Lrestore_teb_x18
+    cbz     x16, .Lrestore_frame_x18
     ldr     x16, [x16, #PcCurrentThread]
-    cbz     x16, .Lrestore_teb_x18
-    ldrb    w16, [x16, #ThDebugActive]
-    tbz     w16, #2, .Lrestore_teb_x18
-    ldp     x16, x17, [x18, #TfX16]
-    ldr     x18, [x18, #TfX18]
-    b       .Lx18_restored
-.Lrestore_teb_x18:
-    ldp     x16, x17, [x18, #TfX16]
-    mrs     x18, tpidr_el0
-    b       .Lx18_restored
+    cbz     x16, .Lrestore_frame_x18
+    ldrb    w17, [x16, #ThDebugActive]
+    tbnz    w17, #2, .Lrestore_frame_x18
+    ldr     x16, [x16, #ThTeb]
+    str     x16, [x18, #TfX18]
+.Lrestore_frame_x18:
+    b       KiArm64ReturnToUserFrameX18
 .Lrestore_kernel_x18:
     ldp     x16, x17, [x18, #TfX16]
     mrs     x18, tpidr_el1

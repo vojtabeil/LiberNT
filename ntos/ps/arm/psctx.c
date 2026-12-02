@@ -1,50 +1,68 @@
 /*
- * PROJECT:         ReactOS Kernel
- * LICENSE:         BSD - See COPYING.ARM in the top level directory
- * FILE:            ntoskrnl/ps/arm/psctx.c
- * PURPOSE:         Process Manager: Set/Get Context for ARM
- * PROGRAMMERS:     ReactOS Portable Systems Group
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     ARMv7 thread context get/set and user thread start context
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *******************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
 
-/* FUNCTIONS ******************************************************************/
+#define PSP_ARM_ACCEPTED_CONTEXT_FLAGS \
+    (CONTEXT_ALL | CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING | \
+     CONTEXT_SERVICE_ACTIVE | CONTEXT_EXCEPTION_ACTIVE)
 
 VOID
 NTAPI
-PspGetContext(IN PKTRAP_FRAME TrapFrame,
-              IN PVOID NonVolatileContext,
-              IN OUT PCONTEXT Context)
+PspGetOrSetContextKernelRoutine(
+    _In_ PKAPC Apc,
+    _Inout_ PKNORMAL_ROUTINE *NormalRoutine,
+    _Inout_ PVOID *NormalContext,
+    _Inout_ PVOID *SystemArgument1,
+    _Inout_ PVOID *SystemArgument2)
 {
+    PGET_SET_CTX_CONTEXT Request = CONTAINING_RECORD(Apc, GET_SET_CTX_CONTEXT, Apc);
+    PKTHREAD Thread = Apc->SystemArgument2;
+    PKTRAP_FRAME Frame = Thread->TrapFrame;
+
     PAGED_CODE();
-}
+    UNREFERENCED_PARAMETER(NormalRoutine);
+    UNREFERENCED_PARAMETER(NormalContext);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    ASSERT(Thread == KeGetCurrentThread());
 
-VOID
-NTAPI
-PspSetContext(OUT PKTRAP_FRAME TrapFrame,
-              OUT PVOID NonVolatileContext,
-              IN PCONTEXT Context,
-              IN KPROCESSOR_MODE Mode)
-{
-    PAGED_CODE();
-}
+    /* A user context lives in the outermost user trap record. */
+    if (Request->Mode == UserMode)
+    {
+        while (Frame && !KiIsUserModeTrap(Frame))
+            Frame = (PKTRAP_FRAME)(ULONG_PTR)Frame->TrapFrame;
+    }
 
-VOID
-NTAPI
-PspGetOrSetContextKernelRoutine(IN PKAPC Apc,
-                                IN OUT PKNORMAL_ROUTINE* NormalRoutine,
-                                IN OUT PVOID* NormalContext,
-                                IN OUT PVOID* SystemArgument1,
-                                IN OUT PVOID* SystemArgument2)
-{
-    UNIMPLEMENTED;
-}
+    if (!Frame || !(Request->Context.ContextFlags & CONTEXT_ARM) ||
+        (Request->Context.ContextFlags & ~PSP_ARM_ACCEPTED_CONTEXT_FLAGS))
+    {
+        Request->Status = Frame ? STATUS_INVALID_PARAMETER : STATUS_INVALID_DEVICE_STATE;
+        KeSetEvent(&Request->Event, IO_NO_INCREMENT, FALSE);
+        return;
+    }
 
-/* EOF */
+    if (Apc->SystemArgument1)
+    {
+        KeContextToTrapFrame(&Request->Context, NULL, Frame, Request->Context.ContextFlags, Request->Mode);
+    }
+    else
+    {
+        KeTrapFrameToContext(Frame, NULL, &Request->Context);
+        Request->Context.ContextFlags &= ~(CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE |
+                                           CONTEXT_EXCEPTION_ACTIVE);
+        if (Request->Context.ContextFlags & CONTEXT_EXCEPTION_REQUEST)
+            Request->Context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE;
+    }
+
+    KeSetEvent(&Request->Event, IO_NO_INCREMENT, FALSE);
+}
 
 VOID
 NTAPI
@@ -57,40 +75,11 @@ PsArchInitializeUserThreadContext(
 {
     RtlZeroMemory(Context, sizeof(*Context));
     Context->ContextFlags = CONTEXT_FULL;
-    Context->Pc = (ULONG)ThreadStart;
-    Context->R0 = (ULONG)StartRoutine;
-    Context->R1 = (ULONG)Argument;
-    Context->Sp = (ULONG)StackBase;
-    Context->Cpsr = 0x10;
-}
-
-NTSTATUS
-NTAPI
-PspArchCaptureXStateContext(
-    _In_ PCONTEXT Context,
-    _In_ ULONG ContextFlags,
-    _In_ KPROCESSOR_MODE PreviousMode,
-    _In_ BOOLEAN SetContext,
-    _Out_ PVOID *XState)
-{
-    UNREFERENCED_PARAMETER(Context);
-    UNREFERENCED_PARAMETER(ContextFlags);
-    UNREFERENCED_PARAMETER(PreviousMode);
-    UNREFERENCED_PARAMETER(SetContext);
-
-    *XState = NULL;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS
-NTAPI
-PspArchCompleteXStateContext(
-    _In_opt_ PVOID XState,
-    _In_ BOOLEAN CopyOut)
-{
-    UNREFERENCED_PARAMETER(XState);
-    UNREFERENCED_PARAMETER(CopyOut);
-    return STATUS_SUCCESS;
+    Context->Pc = (ULONG)(ULONG_PTR)ThreadStart & ~1UL;
+    Context->Cpsr = CPSR_MODE_USER | CPSR_THUMB;
+    Context->R0 = (ULONG)(ULONG_PTR)StartRoutine;
+    Context->R1 = (ULONG)(ULONG_PTR)Argument;
+    Context->Sp = (ULONG)(ULONG_PTR)StackBase & ~7UL;
 }
 
 NTSTATUS
@@ -106,7 +95,8 @@ PspArchSetInstrumentationCallback(
     UNREFERENCED_PARAMETER(Length);
     UNREFERENCED_PARAMETER(PreviousMode);
 
-    return STATUS_INVALID_INFO_CLASS;
+    /* TODO: run the instrumentation callback on the return to user mode */
+    return STATUS_NOT_SUPPORTED;
 }
 
 BOOLEAN
@@ -116,16 +106,17 @@ PspArchManagesExecutableWrites(VOID)
     return FALSE;
 }
 
-VOID
+NTSTATUS
 NTAPI
-PspArchInitializeUserThreadStartup(
-    _In_ PKEXCEPTION_FRAME ExceptionFrame,
-    _Inout_ PKTRAP_FRAME TrapFrame)
+PspArchCopyLiveWow64Context(
+    _In_ PETHREAD Thread,
+    _Inout_ PWOW64_CONTEXT Context,
+    _In_ BOOLEAN SetContext)
 {
-    KiInitializeUserApc(ExceptionFrame,
-                        TrapFrame,
-                        PspSystemDllEntryPoint,
-                        NULL,
-                        PspSystemDllBase,
-                        NULL);
+    UNREFERENCED_PARAMETER(Thread);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(SetContext);
+
+    /* A 32-bit host runs no WoW64 guest. */
+    return STATUS_NOT_FOUND;
 }

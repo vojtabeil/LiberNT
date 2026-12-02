@@ -1,26 +1,9 @@
-message(FATAL_ERROR "The ARM32 HAL does not support an SMP kernel")
+# The ARM HALs live in the kernel: hal.dll only forwards their exports to ntoskrnl.exe.
+spec2def(hal.dll halarm.spec ADD_IMPORTLIB)
 
-spec2def(hal.dll ../hal.spec ADD_IMPORTLIB)
-
-add_definitions(
-    -D_NTHALDLL_
-    -D_NTHAL_)
-
-include_directories(
-    include
-    ${REACTOS_SOURCE_DIR}/ntos/include)
-
-list(APPEND SOURCES
-    omap3/halinit_up.c
-    omap3/halup.rc)
-
-add_library(hal MODULE
-    ${SOURCES})
-
+add_library(hal MODULE ${CMAKE_CURRENT_BINARY_DIR}/hal.def)
+set_target_properties(hal PROPERTIES LINKER_LANGUAGE C)
 set_module_type(hal kerneldll ENTRYPOINT 0)
-
-add_library(halup MODULE
-    ${SOURCES})
-
-set_module_type(halup kerneldll ENTRYPOINT 0)
-add_cd_file(TARGET halup DESTINATION reactos/system32 NO_CAB FOR all)
+add_importlibs(hal ntoskrnl)
+add_dependencies(hal xdk psdk bugcodes)
+add_cd_file(TARGET hal DESTINATION reactos/system32 NO_CAB FOR all)

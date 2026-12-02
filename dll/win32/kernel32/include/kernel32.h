@@ -94,8 +94,7 @@ typedef struct tagLOADPARMS32
 {
     LPSTR lpEnvAddress;
     LPSTR lpCmdLine;
-    WORD  wMagicValue;
-    WORD  wCmdShow;
+    LPSTR lpCmdShow;
     DWORD dwReserved;
 } LOADPARMS32;
 
@@ -110,12 +109,6 @@ typedef enum _BASE_SEARCH_PATH_TYPE
     BaseSearchPathCurrent,
     BaseSearchPathMax
 } BASE_SEARCH_PATH_TYPE, *PBASE_SEARCH_PATH_TYPE;
-
-typedef struct _BASE_DLL_DIRECTORY_ENTRY
-{
-    LIST_ENTRY ListEntry;
-    WCHAR NtPath[ANYSIZE_ARRAY];
-} BASE_DLL_DIRECTORY_ENTRY, *PBASE_DLL_DIRECTORY_ENTRY;
 
 typedef enum _BASE_CURRENT_DIR_PLACEMENT
 {
@@ -167,16 +160,11 @@ extern WaitForInputIdleType UserWaitForInputIdleRoutine;
 extern BOOL bIsFileApiAnsi;
 extern HMODULE hCurrentModule;
 
-extern RTL_CRITICAL_SECTION BaseDllDirectoryLock;
-extern LIST_ENTRY BaseDllDirectoryList;
-
 VOID
 BasepInheritDllDirectory(VOID);
 
-extern UNICODE_STRING BaseDllDirectory;
 extern UNICODE_STRING BaseDefaultPath;
 extern UNICODE_STRING BaseDefaultPathAppend;
-extern DWORD BaseDefaultDllDirectoriesFlags;
 extern PLDR_DATA_TABLE_ENTRY BasepExeLdrEntry;
 
 extern LPTOP_LEVEL_EXCEPTION_FILTER GlobalTopLevelExceptionFilter;
@@ -391,12 +379,6 @@ BaseComputeProcessDllPath(
     IN LPWSTR FullPath,
     IN PVOID Environment
 );
-
-LPWSTR
-WINAPI
-BaseComputeSecureDllPath(
-    IN LPCWSTR FullPath,
-    IN DWORD Flags);
 
 LPWSTR
 WINAPI

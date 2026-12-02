@@ -113,6 +113,14 @@ bool StopsCatalogScan(DWORD error)
     return IsOfflineError(error) || error == ERROR_LNTDRV_CATALOG_THROTTLED;
 }
 
+bool InstallAllStopped(DWORD scanError, size_t failed, int &exitCode)
+{
+    bool stopped = StopsCatalogScan(scanError);
+
+    exitCode = stopped ? (int)scanError : (int)failed;
+    return stopped;
+}
+
 std::wstring SpeedNumber(ULONGLONG bytesPerSecond, bool &megabytes)
 {
     ULONGLONG tenths;
@@ -175,6 +183,8 @@ std::wstring ErrorText(DWORD error)
             return LoadText(IDS_ERROR_OTHER_ARCH);
         case ERROR_LNTDRV_OTHER_WINDOWS:
             return LoadText(IDS_NOTE_OTHER_WINDOWS);
+        case ERROR_LNTDRV_PROTECTED_FILE:
+            return LoadText(IDS_ERROR_PROTECTED);
     }
     if (IsOfflineError(error))
         return LoadText(IDS_ERROR_OFFLINE);

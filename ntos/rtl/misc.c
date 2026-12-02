@@ -1,31 +1,18 @@
 /*
- * COPYRIGHT:       See COPYING in the top level directory
- * PROJECT:         ReactOS kernel
- * FILE:            ntoskrnl/rtl/misc.c
- * PURPOSE:         Various functions
- *
- * PROGRAMMERS:
+ * PROJECT:     LiberNT Kernel
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     System version, product type, console and feature queries
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
-
-/* INCLUDES *****************************************************************/
 
 #include <ntoskrnl.h>
 #define NDEBUG
 #include <debug.h>
 
-/* GLOBALS *******************************************************************/
-
 extern ULONG NtGlobalFlag;
 extern ULONG NtMajorVersion;
 extern ULONG NtMinorVersion;
-extern ULONG NtOSCSDVersion;
-#define PRODUCT_TAG 'iPtR'
 
-/* FUNCTIONS *****************************************************************/
-
-/*
-* @implemented
-*/
 ULONG
 NTAPI
 RtlGetNtGlobalFlags(VOID)
@@ -33,9 +20,6 @@ RtlGetNtGlobalFlags(VOID)
     return NtGlobalFlag;
 }
 
-/*
- * @implemented
- */
 ULONG
 NTAPI
 RtlGetSuiteMask(VOID)
@@ -221,205 +205,108 @@ RtlCheckTokenMembership(
     return STATUS_SUCCESS;
 }
 
-/*
- * @implemented
- */
 NTSTATUS
 NTAPI
-RtlGetVersion(IN OUT PRTL_OSVERSIONINFOW lpVersionInformation)
+RtlGetVersion(
+    _Inout_ PRTL_OSVERSIONINFOW VersionInformation)
 {
-    ULONG ReportedMajor = NtMajorVersion;
-    ULONG ReportedMinor = NtMinorVersion;
-    ULONG ReportedBuild = NtBuildNumber & 0xFFFF;
+    ULONG Major = NtMajorVersion;
+    ULONG Minor = NtMinorVersion;
+    ULONG Build = NtBuildNumber & 0xFFFF;
+    PRTL_OSVERSIONINFOEXW Extended;
 
     PAGED_CODE();
 
-    PspGetLegacyXpdmVersion(_ReturnAddress(), &ReportedMajor, &ReportedMinor, &ReportedBuild);
+    PspGetLegacyXpdmVersion(_ReturnAddress(), &Major, &Minor, &Build);
 
-    /* Return the basics */
-    lpVersionInformation->dwMajorVersion = ReportedMajor;
-    lpVersionInformation->dwMinorVersion = ReportedMinor;
-    lpVersionInformation->dwBuildNumber = ReportedBuild;
-    lpVersionInformation->dwPlatformId = VER_PLATFORM_WIN32_NT;
+    VersionInformation->dwMajorVersion = Major;
+    VersionInformation->dwMinorVersion = Minor;
+    VersionInformation->dwBuildNumber = Build;
+    VersionInformation->dwPlatformId = VER_PLATFORM_WIN32_NT;
 
-    /* Check if this is the extended version */
-    if (lpVersionInformation->dwOSVersionInfoSize == sizeof(RTL_OSVERSIONINFOEXW))
-    {
-        PRTL_OSVERSIONINFOEXW InfoEx = (PRTL_OSVERSIONINFOEXW)lpVersionInformation;
-        InfoEx->wServicePackMajor = (USHORT)(CmNtCSDVersion >> 8) & 0xFF;
-        InfoEx->wServicePackMinor = (USHORT)(CmNtCSDVersion & 0xFF);
-        InfoEx->wSuiteMask = (USHORT)(SharedUserData->SuiteMask & 0xFFFF);
-        InfoEx->wProductType = SharedUserData->NtProductType;
-        InfoEx->wReserved = 0;
-    }
+    if (VersionInformation->dwOSVersionInfoSize != sizeof(RTL_OSVERSIONINFOEXW))
+        return STATUS_SUCCESS;
 
-    /* Always succeed */
+    Extended = (PRTL_OSVERSIONINFOEXW)VersionInformation;
+    Extended->wServicePackMajor = (USHORT)((CmNtCSDVersion >> 8) & 0xFF);
+    Extended->wServicePackMinor = (USHORT)(CmNtCSDVersion & 0xFF);
+    Extended->wSuiteMask = (USHORT)SharedUserData->SuiteMask;
+    Extended->wProductType = SharedUserData->NtProductType;
+    Extended->wReserved = 0;
     return STATUS_SUCCESS;
 }
 
-/**
- * @brief
- * Retrieves the NT type product of the operating system. This is the kernel-mode variant
- * of this function.
- *
- * @param[out]  ProductType
- *      The NT type product enumeration value returned by the call.
- *
- * @return
- *      The function returns TRUE when the call successfully returned the type product of the system.
- *      It'll return FALSE on failure otherwise. In the latter case the function will return WinNT
- *      as the default product type.
- *
- * @remarks
- *      The call expects to be called at PASSIVE_LEVEL. The function firstly checks if the product type is
- *      actually valid by checking the "ProductTypeIsValid" member of _KUSER_SHARED_DATA structure.
- *      Currently we do not implement code that is responsible for the management of this member, yet.
- *
- */
 BOOLEAN
 NTAPI
-RtlGetNtProductType(OUT PNT_PRODUCT_TYPE ProductType)
+RtlGetNtProductType(
+    _Out_ PNT_PRODUCT_TYPE ProductType)
 {
-    HANDLE Key;
-    BOOLEAN Success;
-    ULONG ReturnedLength;
-    OBJECT_ATTRIBUTES ObjectAttributes;
+    static const UNICODE_STRING KeyName =
+        RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions");
+    static const UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"ProductType");
+    static const struct
+    {
+        UNICODE_STRING Name;
+        NT_PRODUCT_TYPE Type;
+    } Products[] =
+    {
+        { RTL_CONSTANT_STRING(L"WinNT"), NtProductWinNt },
+        { RTL_CONSTANT_STRING(L"LanmanNT"), NtProductLanManNt },
+        { RTL_CONSTANT_STRING(L"ServerNT"), NtProductServer },
+    };
+    ULONG Buffer[(FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + 32 * sizeof(WCHAR)) / sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING Product;
+    ULONG Length, Index;
     NTSTATUS Status;
-    PKEY_VALUE_PARTIAL_INFORMATION BufferKey;
-    ULONG BufferKeyLength = sizeof(PKEY_VALUE_PARTIAL_INFORMATION) + (256 * sizeof(WCHAR));
-    UNICODE_STRING NtProductType;
-    static UNICODE_STRING WorkstationProduct = RTL_CONSTANT_STRING(L"WinNT");
-    static UNICODE_STRING LanManProduct = RTL_CONSTANT_STRING(L"LanmanNT");
-    static UNICODE_STRING ServerProduct = RTL_CONSTANT_STRING(L"ServerNT");
-    static UNICODE_STRING KeyProduct = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions");
-    static UNICODE_STRING ValueNtProduct = RTL_CONSTANT_STRING(L"ProductType");
+    HANDLE Key;
 
     PAGED_CODE();
 
-    /* Before doing anything else we must allocate some buffer space in the pool */
-    BufferKey = ExAllocatePoolWithTag(PagedPool, BufferKeyLength, PRODUCT_TAG);
-    if (!BufferKey)
+    *ProductType = NtProductWinNt;
+
+    InitializeObjectAttributes(&Attributes, (PUNICODE_STRING)&KeyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes);
+    if (NT_SUCCESS(Status))
     {
-        /* We failed to allocate pool memory, bail out */
-        DPRINT1("RtlGetNtProductType(): Memory pool allocation has failed!\n");
-        Success = FALSE;
-        goto Exit;
+        Status = ZwQueryValueKey(Key, (PUNICODE_STRING)&ValueName, KeyValuePartialInformation, Info, sizeof(Buffer), &Length);
+        ZwClose(Key);
     }
 
-    /* Initialize the object attributes to open our key */
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &KeyProduct,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL,
-                               NULL);
-
-    /* Open the key */
-    Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &ObjectAttributes);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status) || Info->Type != REG_SZ)
     {
-        DPRINT1("RtlGetNtProductType(): The ZwOpenKey() function has failed! (Status: 0x%lx)\n", Status);
-        Success = FALSE;
-        goto Exit;
+        DPRINT1("The product type could not be read (0x%lx), WinNT is assumed\n", Status);
+        return FALSE;
     }
 
-    /* Now it's time to query the value from the key to check what kind of product the OS is */
-    Status = ZwQueryValueKey(Key,
-                             &ValueNtProduct,
-                             KeyValuePartialInformation,
-                             BufferKey,
-                             BufferKeyLength,
-                             &ReturnedLength);
+    Product.Buffer = (PWCH)Info->Data;
+    Product.Length = (USHORT)Info->DataLength;
+    Product.MaximumLength = Product.Length;
+    while (Product.Length >= sizeof(WCHAR) && Product.Buffer[Product.Length / sizeof(WCHAR) - 1] == UNICODE_NULL)
+        Product.Length -= sizeof(WCHAR);
 
-    /* Free the key from the memory */
-    ZwClose(Key);
-
-    if (!NT_SUCCESS(Status))
+    for (Index = 0; Index < RTL_NUMBER_OF(Products); Index++)
     {
-        DPRINT1("RtlGetNtProductType(): The ZwQueryValueKey() function has failed! (Status: 0x%lx)\n", Status);
-        Success = FALSE;
-        goto Exit;
+        if (RtlEqualUnicodeString(&Product, &Products[Index].Name, TRUE))
+        {
+            *ProductType = Products[Index].Type;
+            return TRUE;
+        }
     }
 
-    /*
-     * Do a sanity check before we get the product type of the operating system
-     * so that we're sure the type of the value we've got is actually correct.
-     */
-    if (BufferKey->Type != REG_SZ)
-    {
-        /* We've got something else, so bail out */
-        DPRINT1("RtlGetNtProductType(): An invalid value type has been found!\n");
-        Success = FALSE;
-        goto Exit;
-    }
-
-    /* Initialise the Unicode string with the data from the registry value */
-    NtProductType.Length = NtProductType.MaximumLength = BufferKey->DataLength;
-    NtProductType.Buffer = (PWCHAR)BufferKey->Data;
-
-    if (NtProductType.Length > sizeof(WCHAR) && NtProductType.Buffer[NtProductType.Length /
-        sizeof(WCHAR) - 1] == UNICODE_NULL)
-    {
-        NtProductType.Length -= sizeof(WCHAR);
-    }
-
-    /* Now it's time to get the product based on the value data */
-    if (RtlCompareUnicodeString(&NtProductType, &WorkstationProduct, TRUE) == 0)
-    {
-        /* The following product is an OS Workstation */
-        *ProductType = NtProductWinNt;
-        Success = TRUE;
-    }
-    else if (RtlCompareUnicodeString(&NtProductType, &LanManProduct, TRUE) == 0)
-    {
-        /* The following product is an OS Advanced Server */
-        *ProductType = NtProductLanManNt;
-        Success = TRUE;
-    }
-    else if (RtlCompareUnicodeString(&NtProductType, &ServerProduct, TRUE) == 0)
-    {
-        /* The following product is an OS Server */
-        *ProductType = NtProductServer;
-        Success = TRUE;
-    }
-    else
-    {
-        /* None of the product types match so bail out */
-        DPRINT1("RtlGetNtProductType(): Couldn't find a valid product type! Defaulting to WinNT...\n");
-        Success = FALSE;
-        goto Exit;
-    }
-
-Exit:
-    if (!Success)
-    {
-        *ProductType = NtProductWinNt;
-    }
-
-    ExFreePoolWithTag(BufferKey, PRODUCT_TAG);
-    return Success;
+    DPRINT1("The product type %wZ is unknown, WinNT is assumed\n", &Product);
+    return FALSE;
 }
 
-#if !defined(_M_IX86)
-//
-// Stub for architectures which don't have this implemented
-//
 VOID
-FASTCALL
-RtlPrefetchMemoryNonTemporal(IN PVOID Source,
-                             IN SIZE_T Length)
+NTAPI
+AVrfInternalHeapFreeNotification(
+    _In_ PVOID AllocationBase,
+    _In_ SIZE_T AllocationSize)
 {
-    //
-    // Do nothing
-    //
-    UNREFERENCED_PARAMETER(Source);
-    UNREFERENCED_PARAMETER(Length);
-}
-#endif
-
-VOID NTAPI
-AVrfInternalHeapFreeNotification(PVOID AllocationBase, SIZE_T AllocationSize)
-{
-    /* Stub for linking against rtl */
+    UNREFERENCED_PARAMETER(AllocationBase);
+    UNREFERENCED_PARAMETER(AllocationSize);
 }
 
 /*
@@ -502,13 +389,18 @@ RtlRecordFeatureUsage(
     return STATUS_SUCCESS;
 }
 
+/* FIXME: the meaning of the first, second and fourth parameters is INFO_NEEDED */
 NTSTATUS
 NTAPI
 RtlRegisterFeatureUsageProvider(
-    _In_ PVOID Registration,
-    _Out_ PHANDLE ProviderHandle)
+    _In_ PVOID Parameter1,
+    _In_opt_ PVOID Parameter2,
+    _Out_ PHANDLE ProviderHandle,
+    _In_ ULONG Parameter4)
 {
-    UNREFERENCED_PARAMETER(Registration);
+    UNREFERENCED_PARAMETER(Parameter1);
+    UNREFERENCED_PARAMETER(Parameter2);
+    UNREFERENCED_PARAMETER(Parameter4);
     if (!ProviderHandle)
         return STATUS_INVALID_PARAMETER;
     *ProviderHandle = (HANDLE)1;

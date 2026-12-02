@@ -417,7 +417,20 @@ SetUserEnvironment(PWSTR* Environment,
 
 static
 BOOL
-SetSystemEnvironment(PWSTR* Environment)
+RefersToUserProfile(PCWSTR lpValue)
+{
+    for (; *lpValue; lpValue++)
+    {
+        if (!_wcsnicmp(lpValue, L"%USERPROFILE%", 13))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* bProfileOnly: only the variables that refer to %USERPROFILE%, expanded again for the user */
+static
+BOOL
+SetSystemEnvironment(PWSTR* Environment, BOOL bProfileOnly)
 {
     LONG Error;
     HKEY hEnvKey;
@@ -502,6 +515,11 @@ SetSystemEnvironment(PWSTR* Environment)
                               &dwValueDataLength);
         if (Error == ERROR_SUCCESS)
         {
+            if (bProfileOnly &&
+                (dwType != REG_EXPAND_SZ || !_wcsicmp(lpValueName, L"USERPROFILE") ||
+                 !RefersToUserProfile(lpValueData)))
+                continue;
+
             /* Set environment variable */
             SetUserEnvironmentVariable(Environment,
                                        lpValueName,
@@ -592,7 +610,7 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
     }
 
     /* Set variables from Session Manager */
-    if (!SetSystemEnvironment(Environment))
+    if (!SetSystemEnvironment(Environment, FALSE))
     {
         RtlDestroyEnvironment(*Environment);
         *Environment = NULL;
@@ -772,6 +790,11 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
         if (lpDomainName != NULL)
             LocalFree(lpDomainName);
     }
+
+    /* The system variables were expanded before the user's profile was known, so one
+       that refers to it (APPDATA=%USERPROFILE%\AppData\Roaming) named the default
+       profile. Expand those again with the user's USERPROFILE. */
+    SetSystemEnvironment(Environment, TRUE);
 
     /* Set user environment variables */
     SetUserEnvironment(Environment,

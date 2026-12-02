@@ -6,7 +6,7 @@
  */
 
 #include <ntoskrnl.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 #include "keprivate.h"
 #define NDEBUG
 #include <debug.h>
@@ -61,18 +61,25 @@ KiRelieveStarvedThread(
     if (RemoveEntryList(&Thread->WaitListEntry))
         Prcb->ReadySummary ^= PRIORITY_MASK(Priority);
 
-    Thread->PriorityDecrement = KI_STARVATION_PRIORITY - Thread->BasePriority;
-    Thread->Priority = (SCHAR)KiApplyPriorityFloor(Thread,
-                                                   KI_STARVATION_PRIORITY);
-    KiSetThreadQuantum(Thread, Thread->QuantumReset * 2);
-    Thread->Preempted = FALSE;
-
     /* Off the queue, so no longer ready, before anyone else can look at it */
     Thread->State = DeferredReady;
     KiReleasePrcbLock(Prcb);
 
+    KiAcquireThreadLock(Thread);
+    if ((Thread->BasePriority < KI_STARVATION_PRIORITY) &&
+        (Thread->Priority < KI_STARVATION_PRIORITY))
+    {
+        Thread->PriorityDecrement = KI_STARVATION_PRIORITY - Thread->BasePriority;
+        Thread->Priority = (SCHAR)KiApplyPriorityFloor(Thread,
+                                                       KI_STARVATION_PRIORITY);
+    }
+    KiSetThreadQuantum(Thread, Thread->QuantumReset * 2);
+    Thread->Preempted = FALSE;
     Thread->AdjustReason = AdjustNone;
+    KiReleaseThreadLock(Thread);
+
     KiDeferredReadyThread(Thread);
+    KiCheckDeferredReadyList(KeGetCurrentPrcb());
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -97,6 +104,7 @@ KiScanReadyQueues(VOID)
     KIRQL OldIrql;
     ULONG TickNow;
     ULONG Processor, Scanned = 0, Step;
+    ULONG Count = KeProcessorCount;
     KPRIORITY Priority;
     ULONG Relieved = 0;
 
@@ -104,12 +112,12 @@ KiScanReadyQueues(VOID)
 
     /* Only processors that exist count towards a scan's share */
     for (Step = 0;
-         (Step < MAXIMUM_PROCESSORS) && (Scanned < KI_SCAN_PROCESSORS);
+         (Step < Count) && (Scanned < KI_SCAN_PROCESSORS);
          Step++)
     {
-        Processor = (KiReadyScanLast + Step) % MAXIMUM_PROCESSORS;
+        Processor = (KiReadyScanLast + Step) % Count;
 
-        if ((KeActiveProcessors & AFFINITY_MASK(Processor)) == 0)
+        if (!KiIsProcessorInSet(KeActiveProcessors.Bitmap, Processor))
             continue;
 
         Prcb = KiProcessorBlock[Processor];
@@ -158,7 +166,7 @@ KiScanReadyQueues(VOID)
             if (Relieved >= KI_STARVATION_LIMIT)
             {
                 KeLowerIrql(OldIrql);
-                KiReadyScanLast = (Processor + 1) % MAXIMUM_PROCESSORS;
+                KiReadyScanLast = (Processor + 1) % Count;
                 return;
             }
         }
@@ -166,7 +174,7 @@ KiScanReadyQueues(VOID)
         KeLowerIrql(OldIrql);
     }
 
-    KiReadyScanLast = (KiReadyScanLast + Step) % MAXIMUM_PROCESSORS;
+    KiReadyScanLast = (KiReadyScanLast + Step) % Count;
 }
 
 /*

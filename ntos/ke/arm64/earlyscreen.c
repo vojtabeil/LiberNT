@@ -6,10 +6,9 @@
  */
 
 #include <ntoskrnl.h>
-#include <reactos/arm64/earlyfont.h>
+#include <libernt/arm64/earlyfont.h>
 
 #define KI_EARLY_SCREEN_CELL_HEIGHT   14
-#define KI_EARLY_SCREEN_CACHE_LINE    64
 #define KI_EARLY_SCREEN_ALIAS_BASE    0xFFFFFC0000000000ULL
 
 static volatile ULONG *KiEarlyScreenBase;
@@ -45,10 +44,12 @@ KiEarlyScreenClean(
     _In_ volatile ULONG *Pixels,
     _In_ ULONG Count)
 {
-    ULONG_PTR Line = (ULONG_PTR)Pixels & ~((ULONG_PTR)KI_EARLY_SCREEN_CACHE_LINE - 1);
+    ULONG DcacheLineSize, IcacheLineSize;
+    ULONG_PTR Line;
     ULONG_PTR End = (ULONG_PTR)(Pixels + Count);
 
-    for (; Line < End; Line += KI_EARLY_SCREEN_CACHE_LINE)
+    KiArm64GetCacheLineSizes(&DcacheLineSize, &IcacheLineSize);
+    for (Line = (ULONG_PTR)Pixels & ~((ULONG_PTR)DcacheLineSize - 1); Line < End; Line += DcacheLineSize)
         ARM64_DC(CIVAC, Line);
 }
 
@@ -109,9 +110,19 @@ static
 VOID
 KiEarlyScreenNewLine(VOID)
 {
+    ULONG Row;
+
     KiEarlyScreenColumn = 0;
-    KiEarlyScreenRow = (KiEarlyScreenRow + 1) % KiEarlyScreenRows;
-    KiEarlyScreenClearRow(KiEarlyScreenRow);
+    if (KiEarlyScreenRow + 1 < KiEarlyScreenRows)
+    {
+        KiEarlyScreenRow++;
+        return;
+    }
+
+    /* Reading the frame buffer back to scroll is too slow this early, so a full screen starts a new page */
+    for (Row = 0; Row < KiEarlyScreenRows; Row++)
+        KiEarlyScreenClearRow(Row);
+    KiEarlyScreenRow = 0;
 }
 
 VOID
@@ -168,6 +179,12 @@ KiEarlyScreenPrint(
     RtlStringCbVPrintfA(Text, sizeof(Text), Format, Arguments);
     va_end(Arguments);
     KiArm64EarlyScreenWrite(Text, sizeof(Text));
+}
+
+BOOLEAN
+KiArm64EarlyScreenReady(VOID)
+{
+    return KiEarlyScreenBase != NULL;
 }
 
 VOID

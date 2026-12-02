@@ -10,7 +10,7 @@
 
 | الأمر | ينشئ | استخدمه من أجل |
 |---|---|---|
-| ‎`ninja bootcd`‎ | ‎`bootcd.iso`‎ | تشغيل LiberNT من صورة قرص مضغوط، أو بدء برنامج إعداد LiberNT منها وتثبيت LiberNT على قرص. |
+| ‎`ninja liberntiso`‎ | ‎`LiberNT.iso`‎ | تشغيل LiberNT من صورة قرص مضغوط، أو بدء برنامج إعداد LiberNT منها وتثبيت LiberNT على قرص. |
 | ‎`ninja liberntimg`‎ | ‎`LiberNT.img`‎ | إقلاع قرص مثبّت عليه LiberNT مسبقًا. يقلع عبر UEFI أو BIOS. |
 | ‎`ninja liberntvhd`‎ | ‎`LiberNT.vhd`‎، ‎`LiberNT.vhdx`‎ | استخدام القرص المثبّت مسبقًا نفسه في الآلات الافتراضية: VHD في VirtualBox وHyper-V من الجيل الأول، وVHDX في Hyper-V من الجيل الثاني الذي لا يقبل أقراص VHD. |
 
@@ -18,7 +18,7 @@
 
 ## التثبيت من قرص الإعداد
 
-أقلع ‎`bootcd.iso`‎ في آلة افتراضية أو على حاسوب، واتبع تعليمات برنامج إعداد LiberNT. يعرض برنامج الإعداد الأقراص كما يفعل برنامج إعداد Windows، ويستطيع إنشاء الأقسام وحذفها وتهيئتها وتقليصها وتوسيعها. ويثبّت LiberNT على NTFS وينشئ قسم نظام EFI الذي يحتاجه.
+أقلع ‎`LiberNT.iso`‎ في آلة افتراضية أو على حاسوب، واتبع تعليمات برنامج إعداد LiberNT. يعرض برنامج الإعداد الأقراص كما يفعل برنامج إعداد Windows، ويستطيع إنشاء الأقسام وحذفها وتهيئتها وتقليصها وتوسيعها. ويثبّت LiberNT على NTFS وينشئ قسم نظام EFI الذي يحتاجه.
 
 ## استخدام القرص المثبّت مسبقًا
 
@@ -28,6 +28,6 @@
 
 ## المساعدة
 
-إذا حدث خطأ ما، فأبلغ عنه في [Issues](https://github.com/LiberNT/LiberNT/issues) مع ذكر المعمارية ونوع البناء والإيداع الذي بنيته والخطوات التي تؤدي إلى المشكلة. توجد الأدلة والملاحظات في [Wiki](https://github.com/LiberNT/LiberNT/wiki)، ويمكنك سؤال الفريق على [Discord](https://discord.gg/BpcKg7FZ2) أو [Matrix](https://matrix.to/#/#libernt:matrix.org).
+إذا حدث خطأ ما، فأبلغ عنه في [Issues](https://github.com/LiberNT/LiberNT/issues) مع ذكر المعمارية ونوع البناء والإيداع الذي بنيته والخطوات التي تؤدي إلى المشكلة. توجد الأدلة والملاحظات في [Wiki](https://github.com/LiberNT/LiberNT/wiki)، ويمكنك سؤال الفريق على [Discord](https://discord.gg/ETvp4kxHDZ) أو [Matrix](https://matrix.to/#/#libernt:matrix.org).
 
 </div>

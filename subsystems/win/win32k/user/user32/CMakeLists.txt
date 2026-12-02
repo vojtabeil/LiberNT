@@ -1,12 +1,26 @@
+set(USER32_API_SOURCE
+    misc/dpi.c
+    misc/touchprox.c
+    windows/pointer.c
+    wine/input.c
+    wine/misc.c
+    wine/sysparams.c
+    wine/win.c)
+
+set_source_files_properties(${USER32_API_SOURCE} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(MSVC)
+    set_source_files_properties(wine/input.c wine/misc.c wine/sysparams.c wine/win.c PROPERTIES COMPILE_OPTIONS "/wd4312")
+endif()
+
 
 spec2def(user32.dll user32.spec ADD_IMPORTLIB)
 
 include_directories(
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/subsys
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/subsys
     include
     ${REACTOS_SOURCE_DIR}/sdk/include/wine
     ${REACTOS_SOURCE_DIR}/subsystems/win/win32k/include
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/libs/libpng)
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/libs/libpng)
 
 list(APPEND SOURCE
     controls/appswitch.c
@@ -78,6 +92,7 @@ add_asm_files(user32_asm ${ASM_SOURCE})
 
 add_library(user32 MODULE
     ${SOURCE}
+    ${USER32_API_SOURCE}
     ${user32_asm}
     user32.rc
     ${CMAKE_CURRENT_BINARY_DIR}/user32.def)
@@ -114,16 +129,17 @@ endif()
 if(WOW64_I386_RUNTIME AND ARCH STREQUAL "i386")
     target_compile_definitions(user32 PRIVATE WOW64_I386_RUNTIME)
 endif()
+target_compile_definitions(user32 PRIVATE _USER32_=)
 
 set_module_type(user32 win32dll UNICODE ENTRYPOINT DllMain 12)
 if((ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64") AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT USE_DUMMY_PSEH)
     target_compile_options(user32 PRIVATE -Xclang -fasync-exceptions)
 endif()
 if(NOT ARM64EC_RUNTIME)
-    target_link_libraries(user32 user32_vista_static user32_optional_vista user32_wsprintf wine ${PSEH_LIB})
+    target_link_libraries(user32 user32_wsprintf wine ${PSEH_LIB})
     add_importlibs(user32 win32u)
 else()
-    target_link_libraries(user32 user32_vista_static user32_optional_vista user32_wsprintf wine win32ksys ${PSEH_LIB})
+    target_link_libraries(user32 user32_wsprintf wine win32ksys ${PSEH_LIB})
 endif()
 add_dependencies(user32 asm)
 

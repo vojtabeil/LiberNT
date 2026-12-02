@@ -349,6 +349,48 @@ MiPtReleaseTable(
     }
 }
 
+static
+VOID
+MiPtReleaseEmptyLevel(
+    _Inout_ PMI_ADDRESS_SPACE Space,
+    _In_ ULONG64 Start,
+    _In_ ULONG64 End,
+    _In_ LONG Level)
+{
+    ULONG64 Span = 1ULL << Space->System->Arch->Level[Level + 1].Shift;
+    ULONG64 Va = Start & ~(Span - 1);
+
+    MI_ASSERT(Level >= 0 && Start <= End);
+    for (;;)
+    {
+        ULONG Frame;
+
+        if (MiPtLookupLevel(Space, Va, (ULONG)Level, &Frame) != NULL)
+        {
+            if (Level > 0)
+                MiPtReleaseEmptyLevel(Space, Va < Start ? Start : Va, Va + Span - 1 > End ? End : Va + Span - 1,
+                                      Level - 1);
+            if (MiPtLookupLevel(Space, Va, (ULONG)Level, &Frame) != NULL)
+                MiPtReleaseTable(Space, Frame, Va);
+        }
+        if (Va + Span - 1 >= End || Va + Span < Va)
+            break;
+        Va += Span;
+    }
+}
+
+VOID
+MiPtReleaseEmptyRange(
+    _Inout_ PMI_ADDRESS_SPACE Space,
+    _In_ ULONG64 Start,
+    _In_ ULONG64 End)
+{
+    LONG Top = (LONG)Space->System->Arch->PagingLevels - 2;
+
+    if (Top >= 0)
+        MiPtReleaseEmptyLevel(Space, Start, End, Top);
+}
+
 VOID
 MiPtFlushEmpty(PMI_ADDRESS_SPACE Space)
 {
@@ -474,6 +516,42 @@ MiPtWrite(
     }
 }
 
+MI_PTE
+MiPtInvalidate(
+    _Inout_ PMI_ADDRESS_SPACE Space,
+    _In_ ULONG64 VirtualAddress,
+    _Inout_ PMI_PTE Slot,
+    _In_ ULONG TableFrame,
+    _In_ MI_PTE Value)
+{
+    PMI_PFN Table;
+    MI_PTE Old = MiArchPteRead(Slot);
+    ULONG64 Frame = MiArchPteFrame(Old);
+
+    MI_ASSERT(MiArchPteIsValid(Old) && !MiArchPteIsValid(Value));
+    UNREFERENCED_PARAMETER(Frame);
+    while (!MiArchPteCompareExchange(Slot, Old, Value))
+    {
+        Old = MiArchPteRead(Slot);
+        MI_ASSERT(MiArchPteIsValid(Old) && MiArchPteFrame(Old) == Frame);
+    }
+
+    if (Value != 0 || !MiPfnTracked(&Space->System->Pfn, TableFrame))
+        return Old;
+
+    Table = &Space->System->Pfn.Pfn[TableFrame];
+    MI_ASSERT(MI_PFN_FLAGS(Table) & MI_PFN_FLAG_PAGE_TABLE);
+    if (!(MI_PFN_FLAGS(Table) & MI_PFN_FLAG_PINNED))
+    {
+        LONG Previous = MI_ATOMIC_ADD32(&Table->UsedEntries, -1);
+
+        MI_ASSERT(Previous > 0 && (ULONG)Previous <= PAGE_SIZE / sizeof(MI_PTE));
+        if (Previous == 1 && (Space->TlbBatch == NULL || !Space->TlbBatch->DeferTables))
+            MiPtReleaseTable(Space, TableFrame, VirtualAddress);
+    }
+    return Old;
+}
+
 NTSTATUS
 MiPtPinRange(
     _Inout_ PMI_ADDRESS_SPACE Space,
@@ -590,7 +668,9 @@ MiPtCheckTable(
 
         if (MiArchPteIsBlock(Entry, (ULONG)Level))
         {
-            Used++;
+            if (Space == &Space->System->SystemSpace || (ULONG)Level + 1 < Arch->PagingLevels ||
+                Index < ((Arch->SystemAddressStart >> Arch->Level[Level].Shift) & Arch->Level[Level].IndexMask))
+                Used++;
             continue;
         }
 

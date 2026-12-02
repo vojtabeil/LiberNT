@@ -22,11 +22,12 @@
 #include <ntdddisk.h>
 #include <mountdev.h>
 #include <wdmguid.h>
-#include <reactos/drivers/dumpstor.h>
-#include <reactos/drivers/dumpscsi.h>
+#include <libernt/drivers/dumpstor.h>
+#include <libernt/drivers/dumpscsi.h>
 
 /* Memory Tags */
 #define TAG_GLOBAL_DATA     'DGtS'
+#define TAG_MESSAGE_ORDER   'OMtS'
 #define TAG_INIT_DATA       'DItS'
 #define TAG_MINIPORT_DATA   'DMtS'
 #define TAG_ACCRESS_RANGE   'RAtS'
@@ -42,6 +43,8 @@
 #define TAG_DUMP_CONTEXT    'CptS'
 #define TAG_DMA_BUFFER      'DBtS'
 #define TAG_RESET_REQUEST   'RRtS'
+#define TAG_LU_EXTENSION    'ULtS'
+#define TAG_REGISTRY_BUFFER 'BRtS'
 
 typedef enum
 {
@@ -115,6 +118,21 @@ typedef struct _PORT_USAGE_COUNTS
     volatile LONG DumpFiles;
 } PORT_USAGE_COUNTS, *PPORT_USAGE_COUNTS;
 
+/* Per-logical-unit miniport storage. Entries are published once and kept
+ * until the adapter is removed, so StorPortGetLogicalUnit can walk them at
+ * DIRQL without a lock; Present says whether the unit currently exists. */
+typedef struct _PORT_LU_ENTRY
+{
+    struct _PORT_LU_ENTRY *Next;
+    ULONG Bus;
+    ULONG Target;
+    ULONG Lun;
+    volatile LONG Present;
+    ULONG ExtensionSize;
+    PVOID Extension;
+    volatile LONG64 PausedUntil;
+} PORT_LU_ENTRY, *PPORT_LU_ENTRY;
+
 typedef struct _FDO_DEVICE_EXTENSION
 {
     EXTENSION_TYPE ExtensionType;
@@ -153,8 +171,12 @@ typedef struct _FDO_DEVICE_EXTENSION
     /* Non-NULL when the adapter is connected message-based; each entry owns
      * the KINTERRUPT whose lock serializes that message. */
     PIO_INTERRUPT_MESSAGE_INFO MessageInfo;
+    /* Message indexes by ascending IRQL, the order every message lock is taken in. */
+    PULONG MessageLockOrder;
     ULONG PerfFlags;
     ULONG PerfConcurrentChannels;
+    ULONG PerfFirstMessage;
+    ULONG PerfLastMessage;
     BOOLEAN PerfConfigured;
 
     /* CPU-only per-request state. Device-visible extensions use DMA buffers. */
@@ -199,6 +221,7 @@ typedef struct _FDO_DEVICE_EXTENSION
     KSPIN_LOCK PdoListLock;
     LIST_ENTRY PdoListHead;
     ULONG PdoCount;
+    PPORT_LU_ENTRY volatile LuEntries;
     BOOLEAN BusScanned;
     volatile BOOLEAN BusRescanPending;
     volatile BOOLEAN DumpMode;
@@ -225,6 +248,8 @@ typedef struct _FDO_DEVICE_EXTENSION
     volatile BOOLEAN ResetActive;
     BOOLEAN BusResetActive;
     LONG BusyCompletions;
+    volatile LONG64 PausedUntil;
+    PVOID volatile RegistryBuffer;
     PIO_WORKITEM ResetWorkItem;
     KEVENT ResetIdle;
     UCHAR ResetPathId;
@@ -283,6 +308,7 @@ typedef struct _PDO_DEVICE_EXTENSION
     ULONG QueueDepth;
     BOOLEAN DeviceClaimed;
     PINQUIRYDATA InquiryBuffer;
+    PPORT_LU_ENTRY LuEntry;
     CHAR SerialNumber[252]; /* Cached SCSI VPD page 0x80, NUL terminated. */
     CHAR ModelNumber[STOR_MODEL_NUMBER_LENGTH + 1];
     CHAR FirmwareRevision[STOR_FIRMWARE_REVISION_LENGTH + 1];
@@ -639,7 +665,8 @@ TranslateResourceListAddress(
     STOR_PHYSICAL_ADDRESS IoAddress,
     ULONG NumberOfBytes,
     BOOLEAN InIoSpace,
-    PPHYSICAL_ADDRESS TranslatedAddress);
+    PPHYSICAL_ADDRESS TranslatedAddress,
+    PBOOLEAN TranslatedInIoSpace);
 
 NTSTATUS
 GetResourceListInterrupt(
@@ -671,6 +698,24 @@ PortCreatePdo(
 NTSTATUS
 PortDeletePdo(
     _In_ PPDO_DEVICE_EXTENSION PdoExtension);
+
+VOID
+PortFreeLuEntries(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension);
+
+PPORT_LU_ENTRY
+PortFindLuEntry(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
+    _In_ ULONG Bus,
+    _In_ ULONG Target,
+    _In_ ULONG Lun);
+
+PVOID
+PortFindLuExtension(
+    _In_ PFDO_DEVICE_EXTENSION FdoExtension,
+    _In_ ULONG Bus,
+    _In_ ULONG Target,
+    _In_ ULONG Lun);
 
 NTSTATUS
 PortSubmitSrb(

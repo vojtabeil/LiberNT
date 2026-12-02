@@ -1,0 +1,7 @@
+#define WINE_OLESELFREGISTER
+#define WINE_FILENAME_STR "wmiprxy.dll"
+
+#include <wine/wine_common_ver.rc>
+
+/* @makedep: wmiprxy.rgs */
+1 WINE_REGISTRY wmiprxy.rgs

@@ -22,9 +22,9 @@
 #include <usbdlib.h>
 #include <ks.h>
 #include <drivers/usbport/usbmport.h>
-#include <reactos/drivers/dumpstor.h>
-#include <reactos/drivers/usbmsos20.h>
-#include <reactos/drivers/usbcapability.h>
+#include <libernt/drivers/dumpstor.h>
+#include <libernt/drivers/usbmsos20.h>
+#include <libernt/drivers/usbcapability.h>
 
 #define USB_HUB_TAG 'BUHU'
 
@@ -869,10 +869,6 @@ USBH_ResetDevice(
   IN USHORT Port,
   IN BOOLEAN IsKeepDeviceData,
   IN BOOLEAN IsWait);
-
-BOOLEAN
-NTAPI
-USBH_IsBootDeviceDiscoveryActive(VOID);
 
 NTSTATUS
 NTAPI

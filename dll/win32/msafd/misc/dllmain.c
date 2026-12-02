@@ -286,7 +286,12 @@ WSPSocket(int AddressFamily,
         goto ok;
 
     /* Packet Size */
-    SizeOfPacket = TransportName.Length + sizeof(AFD_CREATE_PACKET) + sizeof(WCHAR);
+    if (TransportName.Length > MAXUSHORT - FIELD_OFFSET(AFD_CREATE_PACKET, TransportName) - sizeof(WCHAR))
+    {
+        Status = WSAENOBUFS;
+        goto error;
+    }
+    SizeOfPacket = FIELD_OFFSET(AFD_CREATE_PACKET, TransportName) + TransportName.Length + sizeof(WCHAR);
 
     /* EA Size */
     SizeOfEA = SizeOfPacket + sizeof(FILE_FULL_EA_INFORMATION) + AFD_PACKET_COMMAND_LENGTH;
@@ -315,6 +320,9 @@ WSPSocket(int AddressFamily,
                    TransportName.Buffer,
                    TransportName.Length + sizeof(WCHAR));
     AfdPacket->GroupID = g;
+    AfdPacket->AddressFamily = AddressFamily;
+    AfdPacket->SocketType = SocketType;
+    AfdPacket->Protocol = Protocol;
 
     /* Set up Endpoint Flags */
     if ((Socket->SharedData->ServiceFlags1 & XP1_CONNECTIONLESS) != 0)
@@ -570,7 +578,7 @@ WSPDuplicateSocket(
                                   hProcess,
                                   (LPHANDLE)&hDuplicatedHandle,
                                   0,
-                                  FALSE,
+                                  TRUE,
                                   DUPLICATE_SAME_ACCESS);
     if( !bDuplicated )
     {
@@ -648,10 +656,14 @@ TranslateNtStatusError(NTSTATUS Status)
           return WSAECONNREFUSED;
 
        case STATUS_CONNECTION_RESET:
+       case STATUS_PORT_UNREACHABLE:
           return WSAECONNRESET;
 
        case STATUS_CONNECTION_ABORTED:
           return WSAECONNABORTED;
+
+       case STATUS_CONNECTION_ACTIVE:
+          return WSAEISCONN;
 
        case STATUS_NETWORK_UNREACHABLE:
           return WSAENETUNREACH;
@@ -779,6 +791,52 @@ MsafdWaitForAlert(
         if (Result != WAIT_IO_COMPLETION)
             break;
     }
+}
+
+/* AFD opens new handles to the endpoint's TDI address and connection objects in this process; the socket keeps one pair */
+static
+NTSTATUS
+MsafdRefreshTdiHandles(
+    _Inout_ PSOCKET_INFORMATION Socket)
+{
+    AFD_TDI_HANDLE_DATA HandleData = { NULL, NULL };
+    ULONG Flags = AFD_ADDRESS_HANDLE | AFD_CONNECTION_HANDLE;
+    IO_STATUS_BLOCK IoStatus;
+    HANDLE Event;
+    NTSTATUS Status;
+
+    Status = NtCreateEvent(&Event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = NtDeviceIoControlFile((HANDLE)Socket->Handle,
+                                   Event,
+                                   NULL,
+                                   NULL,
+                                   &IoStatus,
+                                   IOCTL_AFD_GET_TDI_HANDLES,
+                                   &Flags,
+                                   sizeof(Flags),
+                                   &HandleData,
+                                   sizeof(HandleData));
+    if (Status == STATUS_PENDING)
+    {
+        MsafdWaitForAlert(Event);
+        Status = IoStatus.Status;
+    }
+    NtClose(Event);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Socket->TdiAddressHandle != NULL)
+        NtClose(Socket->TdiAddressHandle);
+    if (Socket->TdiConnectionHandle != NULL)
+        NtClose(Socket->TdiConnectionHandle);
+
+    Socket->TdiAddressHandle = HandleData.TdiAddressHandle;
+    Socket->TdiConnectionHandle = HandleData.TdiConnectionHandle;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -2135,6 +2193,7 @@ WSPAccept(
     }
 
     AcceptSocketInfo->SharedData->State = SocketConnected;
+    MsafdRefreshTdiHandles(AcceptSocketInfo);
     AcceptSocketInfo->SharedData->ConnectTime = GetCurrentTimeInSeconds();
     AcceptSocketInfo->SharedData->NonBlocking = Socket->SharedData->NonBlocking;
 
@@ -2208,7 +2267,7 @@ MsafdCompleteConnect(
         {
             Socket->SharedData->SocketLastError = NO_ERROR;
             Socket->SharedData->State = SocketConnected;
-            Socket->TdiConnectionHandle = (HANDLE)IoStatusBlock->Information;
+            MsafdRefreshTdiHandles(Socket);
             Socket->SharedData->ConnectTime = GetCurrentTimeInSeconds();
         }
         else
@@ -2487,7 +2546,7 @@ WSPConnect(SOCKET Handle,
             goto Leave;
 
         Socket->SharedData->State = SocketConnected;
-        Socket->TdiConnectionHandle = (HANDLE)IOSB->Information;
+        MsafdRefreshTdiHandles(Socket);
         Socket->SharedData->ConnectTime = GetCurrentTimeInSeconds();
     }
 
@@ -2555,6 +2614,12 @@ Leave:
                 return SOCKET_ERROR;
             }
         }
+    }
+
+    if (Status == STATUS_ADDRESS_ALREADY_ASSOCIATED)
+    {
+        if (lpErrno) *lpErrno = WSAEALREADY;
+        return SOCKET_ERROR;
     }
 
     return MsafdReturnWithErrno(Status, lpErrno, 0, NULL);
@@ -3154,6 +3219,7 @@ WSPIoctl(IN  SOCKET Handle,
                 GUID DisconnectExGUID = WSAID_DISCONNECTEX;
                 GUID GetAcceptExSockaddrsGUID = WSAID_GETACCEPTEXSOCKADDRS;
                 GUID RecvMsgGUID = WSAID_WSARECVMSG;
+                GUID SendMsgGUID = WSAID_WSASENDMSG;
 
                 if (IsEqualGUID(&AcceptExGUID, lpvInBuffer))
                 {
@@ -3186,6 +3252,13 @@ WSPIoctl(IN  SOCKET Handle,
                 else if (IsEqualGUID(&RecvMsgGUID, lpvInBuffer))
                 {
                     *((PVOID *)lpvOutBuffer) = WSPRecvMsg;
+                    cbRet = sizeof(PVOID);
+                    Errno = NO_ERROR;
+                    Ret = NO_ERROR;
+                }
+                else if (IsEqualGUID(&SendMsgGUID, lpvInBuffer))
+                {
+                    *((PVOID *)lpvOutBuffer) = WSPSendMsg;
                     cbRet = sizeof(PVOID);
                     Errno = NO_ERROR;
                     Ret = NO_ERROR;
@@ -3524,7 +3597,8 @@ WSPGetSockOpt(IN SOCKET Handle,
                     break;
 
                 case SO_CONNECT_TIME:
-                    DwordBuffer = GetCurrentTimeInSeconds() - Socket->SharedData->ConnectTime;
+                    DwordBuffer = Socket->SharedData->State == SocketConnected ?
+                                  GetCurrentTimeInSeconds() - Socket->SharedData->ConnectTime : MAXDWORD;
                     Buffer = &DwordBuffer;
                     BufferSize = sizeof(DWORD);
                     break;
@@ -3642,7 +3716,7 @@ MsafdUpdateConnectionContext(
     PIO_STATUS_BLOCK           IOSB = &DummyIOSB;
     NTSTATUS                   Status;
     SOCK_SHARED_INFO SharedData;
-    AFD_TDI_HANDLE_DATA HandleData;
+    AFD_TDI_HANDLE_DATA HandleData = { NULL, NULL };
     HANDLE SockEvent;
     PSOCKET_INFORMATION Socket = GetSocketStructure(Handle);
 
@@ -3654,6 +3728,9 @@ MsafdUpdateConnectionContext(
 
     if (Socket->SharedData->State == SocketConnected)
     {
+        /* An AcceptEx socket is connected before it is updated, without TDI handles yet */
+        if (Socket->TdiConnectionHandle == NULL)
+            MsafdRefreshTdiHandles(Socket);
         return NO_ERROR;
     }
 
@@ -3715,6 +3792,10 @@ MsafdUpdateConnectionContext(
     if (SharedData.State == SocketConnected)
     {
         /* Socket is now connected, update usermode msafd socket structure, same as the end of WSPConnect */
+        if (Socket->TdiAddressHandle != NULL)
+            NtClose(Socket->TdiAddressHandle);
+        if (Socket->TdiConnectionHandle != NULL)
+            NtClose(Socket->TdiConnectionHandle);
         Socket->TdiConnectionHandle = HandleData.TdiConnectionHandle;
         Socket->TdiAddressHandle = HandleData.TdiAddressHandle;
         Socket->SharedData->ConnectTime = SharedData.ConnectTime;
@@ -3730,6 +3811,13 @@ MsafdUpdateConnectionContext(
                                       Socket->TdiAddressHandle,
                                       Socket->TdiConnectionHandle,
                                       WSH_NOTIFY_CONNECT);
+    }
+    else
+    {
+        if (HandleData.TdiAddressHandle != NULL)
+            NtClose(HandleData.TdiAddressHandle);
+        if (HandleData.TdiConnectionHandle != NULL)
+            NtClose(HandleData.TdiConnectionHandle);
     }
 
     NtClose(SockEvent);
