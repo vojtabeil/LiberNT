@@ -442,7 +442,9 @@ ScmIsBuiltinServiceAccount(
     _In_ PCWSTR pszAccountName)
 {
     return (_wcsicmp(pszAccountName, L"NT AUTHORITY\\LocalService") == 0 ||
-            _wcsicmp(pszAccountName, L"NT AUTHORITY\\NetworkService") == 0);
+            _wcsicmp(pszAccountName, L"NT AUTHORITY\\LOCAL SERVICE") == 0 ||
+            _wcsicmp(pszAccountName, L"NT AUTHORITY\\NetworkService") == 0 ||
+            _wcsicmp(pszAccountName, L"NT AUTHORITY\\NETWORK SERVICE") == 0);
 }
 
 

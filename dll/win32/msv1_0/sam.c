@@ -621,6 +621,9 @@ SamValidateUser(
     static const UNICODE_STRING NtAuthorityU = RTL_CONSTANT_STRING(L"NT AUTHORITY");
     static const UNICODE_STRING LocalServiceU = RTL_CONSTANT_STRING(L"LocalService");
     static const UNICODE_STRING NetworkServiceU = RTL_CONSTANT_STRING(L"NetworkService");
+    /* The names Windows gives these accounts are accepted too, as on Windows */
+    static const UNICODE_STRING LocalServiceNameU = RTL_CONSTANT_STRING(L"LOCAL SERVICE");
+    static const UNICODE_STRING NetworkServiceNameU = RTL_CONSTANT_STRING(L"NETWORK SERVICE");
     static const UNICODE_STRING NtServiceU = RTL_CONSTANT_STRING(L"NT SERVICE");
 
     NTSTATUS Status = STATUS_SUCCESS;
@@ -643,7 +646,8 @@ SamValidateUser(
             return Status;
         }
 
-        if (RtlEqualUnicodeString(LogonUserName, &LocalServiceU, TRUE))
+        if (RtlEqualUnicodeString(LogonUserName, &LocalServiceU, TRUE) ||
+            RtlEqualUnicodeString(LogonUserName, &LocalServiceNameU, TRUE))
         {
             TRACE("SpecialAccount: LocalService\n");
 
@@ -659,7 +663,8 @@ SamValidateUser(
             (*UserInfoPtr)->All.UserId = SECURITY_LOCAL_SERVICE_RID;
             (*UserInfoPtr)->All.PrimaryGroupId = SECURITY_LOCAL_SERVICE_RID;
         }
-        else if (RtlEqualUnicodeString(LogonUserName, &NetworkServiceU, TRUE))
+        else if (RtlEqualUnicodeString(LogonUserName, &NetworkServiceU, TRUE) ||
+                 RtlEqualUnicodeString(LogonUserName, &NetworkServiceNameU, TRUE))
         {
             TRACE("SpecialAccount: NetworkService\n");
 
