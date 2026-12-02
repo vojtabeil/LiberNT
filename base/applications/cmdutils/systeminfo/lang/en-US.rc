@@ -1,0 +1,30 @@
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_USAGE "\n\
+SYSTEMINFO [/S system [/U username [/P [password]]]] [/FO format] [/NH]\n\n\
+Description:\n\
+    Shows the configuration of the operating system and of the machine:\n\
+    versions, hardware, memory, network cards.\n\n\
+Parameter List:\n\
+    /S      system           The system to query. Only the local system\n\
+                             is supported.\n\n\
+    /U      [domain\\]user    The user to connect as (remote systems only).\n\n\
+    /P      [password]       The password of that user (remote systems only).\n\n\
+    /FO     format           The output format: ""TABLE"", ""LIST"" or ""CSV"".\n\
+                             The default is ""LIST"".\n\n\
+    /NH                      Leaves out the column header line.\n\
+                             Only for the ""TABLE"" and ""CSV"" formats.\n\n\
+    /?                       Shows this help.\n\n\
+Examples:\n\
+    SYSTEMINFO\n\
+    SYSTEMINFO /FO LIST\n\
+    SYSTEMINFO /FO CSV /NH\n"
+    IDS_ERROR_INVALID_ARGUMENT "ERROR: Invalid argument/option - '%s'.\nType ""SYSTEMINFO /?"" for usage.\n"
+    IDS_ERROR_MISSING_VALUE "ERROR: Invalid syntax. Value expected for '%s'.\nType ""SYSTEMINFO /?"" for usage.\n"
+    IDS_ERROR_INVALID_VALUE "ERROR: Invalid value '%s' for option '%s'.\nType ""SYSTEMINFO /?"" for usage.\n"
+    IDS_ERROR_REMOTE "ERROR: Querying a remote system is not supported.\n"
+    IDS_ERROR_NH_LIST "ERROR: Invalid syntax. /NH option is allowed only for ""TABLE"" and ""CSV"" formats.\nType ""SYSTEMINFO /?"" for usage.\n"
+    IDS_WARNING_LOCAL_CREDENTIALS "WARNING: Ignoring the user credentials for the local connection.\n"
+END
