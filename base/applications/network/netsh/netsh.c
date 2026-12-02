@@ -84,6 +84,49 @@ MergeStrings(
 
 
 /*
+ * The command line arguments, joined again for the interpreter. The C runtime
+ * has already removed the quotes, so an argument with blanks, such as
+ * name="Net Tcp Port Sharing", is quoted again to stay one argument.
+ */
+static
+LPWSTR
+MergeArguments(
+    _In_ LPWSTR pszStringArray[],
+    _In_ UINT nCount)
+{
+    LPWSTR pszOutString;
+    size_t nLength = 1;
+    UINT i;
+
+    if ((pszStringArray == NULL) || (nCount == 0))
+        return NULL;
+
+    for (i = 0; i < nCount; i++)
+        nLength += wcslen(pszStringArray[i]) + 3; /* Quotes and a space */
+
+    pszOutString = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, nLength * sizeof(WCHAR));
+    if (pszOutString == NULL)
+        return NULL;
+
+    for (i = 0; i < nCount; i++)
+    {
+        BOOL bQuote = (wcspbrk(pszStringArray[i], L" \t") != NULL) &&
+                      (wcschr(pszStringArray[i], L'\"') == NULL);
+
+        if (i != 0)
+            wcscat(pszOutString, L" ");
+        if (bQuote)
+            wcscat(pszOutString, L"\"");
+        wcscat(pszOutString, pszStringArray[i]);
+        if (bQuote)
+            wcscat(pszOutString, L"\"");
+    }
+
+    return pszOutString;
+}
+
+
+/*
  * wmain():
  * Main entry point of the application.
  */
@@ -209,7 +252,7 @@ wmain(
             }
             else if (pszCommand == NULL)
             {
-                pszCommand = MergeStrings((LPWSTR*)&argv[index], argc - index);
+                pszCommand = MergeArguments((LPWSTR*)&argv[index], argc - index);
                 if (pszCommand == NULL)
                 {
                     dwError = ERROR_NOT_ENOUGH_MEMORY;
