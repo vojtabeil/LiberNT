@@ -78,7 +78,9 @@ set(WOW64_I386_EXECUTABLES
     glgears
     glmark2
     glmark2_runner
+    gpupdate
     hostname
+    icacls
     infdefaultinstall
     ipconfig
     label
@@ -110,10 +112,12 @@ set(WOW64_I386_EXECUTABLES
     sc
     schtasks
     sdbinst
+    secedit
     shutdown
     sort
     start
     subst
+    systeminfo
     svchost
     taskkill
     tasklist

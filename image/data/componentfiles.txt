@@ -131,6 +131,7 @@ windows/system32/arp.exe
 windows/system32/at.exe
 windows/system32/atl.dll
 windows/system32/attrib.exe
+windows/system32/authfwcfg.dll
 windows/system32/authz.dll
 windows/system32/autochk.exe
 windows/system32/avicap32.dll
@@ -511,6 +512,7 @@ windows/system32/gdi32.dll
 windows/system32/gdiplus.dll
 windows/system32/getuname.dll
 windows/system32/glu32.dll
+windows/system32/gpupdate.exe
 windows/system32/hal.dll
 windows/system32/hdwwiz.cpl
 windows/system32/help.exe
@@ -521,6 +523,7 @@ windows/system32/hnetcfg.dll
 windows/system32/hostname.exe
 windows/system32/hotplug.dll
 windows/system32/httpapi.dll
+windows/system32/icacls.exe
 windows/system32/icmp.dll
 windows/system32/icu.dll
 windows/system32/icuin.dll
@@ -835,6 +838,7 @@ windows/system32/schedsvc.dll
 windows/system32/schtasks.exe
 windows/system32/scrrun.dll
 windows/system32/sdbinst.exe
+windows/system32/secedit.exe
 windows/system32/sechost.dll
 windows/system32/seclogon.dll
 windows/system32/secur32.dll
@@ -882,6 +886,7 @@ windows/system32/svchost.exe
 windows/system32/sxs.dll
 windows/system32/sysdm.cpl
 windows/system32/syssetup.dll
+windows/system32/systeminfo.exe
 windows/system32/t2embed.dll
 windows/system32/tapi32.dll
 windows/system32/tapiui.dll
@@ -1058,6 +1063,7 @@ windows/syswow64/arp.exe
 windows/syswow64/at.exe
 windows/syswow64/atl.dll
 windows/syswow64/attrib.exe
+windows/syswow64/authfwcfg.dll
 windows/syswow64/authz.dll
 windows/syswow64/autochk.exe
 windows/syswow64/avicap32.dll
@@ -1182,6 +1188,7 @@ windows/syswow64/gdi32.dll
 windows/syswow64/gdiplus.dll
 windows/syswow64/getuname.dll
 windows/syswow64/glu32.dll
+windows/syswow64/gpupdate.exe
 windows/syswow64/help.exe
 windows/syswow64/hhctrl.ocx
 windows/syswow64/hid.dll
@@ -1189,6 +1196,7 @@ windows/syswow64/hlink.dll
 windows/syswow64/hnetcfg.dll
 windows/syswow64/hostname.exe
 windows/syswow64/httpapi.dll
+windows/syswow64/icacls.exe
 windows/syswow64/iccvid.dll
 windows/syswow64/icmp.dll
 windows/syswow64/icu.dll
@@ -1386,6 +1394,7 @@ windows/syswow64/schannel.dll
 windows/syswow64/schtasks.exe
 windows/syswow64/scrrun.dll
 windows/syswow64/sdbinst.exe
+windows/syswow64/secedit.exe
 windows/syswow64/sechost.dll
 windows/syswow64/secur32.dll
 windows/syswow64/security.dll
@@ -1416,6 +1425,7 @@ windows/syswow64/stobject.dll
 windows/syswow64/subst.exe
 windows/syswow64/svchost.exe
 windows/syswow64/sxs.dll
+windows/syswow64/systeminfo.exe
 windows/syswow64/t2embed.dll
 windows/syswow64/tapi32.dll
 windows/syswow64/tapiui.dll
