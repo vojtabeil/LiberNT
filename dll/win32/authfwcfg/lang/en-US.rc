@@ -1,0 +1,82 @@
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_HLP_ADD "Adds a new firewall rule.\n"
+    IDS_HLP_ADD_RULE "Adds a new inbound or outbound firewall rule.\n"
+    IDS_HLP_ADD_RULE_EX "\nUsage: %1!s! name=<string>\n\
+      dir=in|out\n\
+      action=allow|block|bypass\n\
+      [program=<program path>]\n\
+      [service=<service short name>|any]\n\
+      [description=<string>]\n\
+      [enable=yes|no (default=yes)]\n\
+      [profile=public|private|domain|any[,...]]\n\
+      [localip=any|<IPv4 address>|<IPv6 address>|<subnet>|<range>|<list>]\n\
+      [remoteip=any|localsubnet|dns|dhcp|wins|defaultgateway|\n\
+         <IPv4 address>|<IPv6 address>|<subnet>|<range>|<list>]\n\
+      [localport=0-65535|<port range>[,...]|RPC|RPC-EPMap|IPHTTPS|any (default=any)]\n\
+      [remoteport=0-65535|<port range>[,...]|any (default=any)]\n\
+      [protocol=0-255|icmpv4|icmpv6|tcp|udp|any (default=any)]\n\
+      [interfacetype=wireless|lan|ras|any]\n\
+      [edge=yes|deferapp|deferuser|no (default=no)]\n\
+      [security=authenticate|authenc|authdynenc|authnoencap|notrequired]\n\n\
+Remarks:\n\n\
+      - Ports need protocol=tcp or protocol=udp.\n\
+      - The rule is stored in the firewall policy in the registry; the\n\
+        firewall service applies it at once.\n\n\
+Examples:\n\n\
+      %1!s! name=""Web"" dir=in action=allow protocol=TCP localport=80\n\
+      %1!s! name=""Time"" dir=in action=allow service=W32Time\n"
+
+    IDS_HLP_DELETE "Deletes firewall rules.\n"
+    IDS_HLP_DELETE_RULE "Deletes the firewall rules that match.\n"
+    IDS_HLP_DELETE_RULE_EX "\nUsage: %1!s! name=all|<string>\n\
+      [dir=in|out]\n\
+      [profile=public|private|domain|any[,...]]\n\
+      [program=<program path>]\n\
+      [service=<service short name>|any]\n\
+      [localip=...] [remoteip=...]\n\
+      [localport=...] [remoteport=...]\n\
+      [protocol=0-255|icmpv4|icmpv6|tcp|udp|any]\n\n\
+Examples:\n\n\
+      %1!s! name=""Web"" protocol=tcp localport=80\n"
+
+    IDS_HLP_SET "Sets values of existing firewall rules.\n"
+    IDS_HLP_SET_RULE "Changes the firewall rules that match.\n"
+    IDS_HLP_SET_RULE_EX "\nUsage: %1!s!\n\
+      group=<string> | name=<string>\n\
+      [dir=in|out]\n\
+      [profile=public|private|domain|any[,...]]\n\
+      [program=<program path>]\n\
+      [service=<service short name>|any]\n\
+      [localip=...] [remoteip=...]\n\
+      [localport=...] [remoteport=...]\n\
+      [protocol=0-255|icmpv4|icmpv6|tcp|udp|any]\n\
+      new\n\
+      [name=<string>] [dir=in|out] [program=<program path>]\n\
+      [service=<service short name>|any] [action=allow|block|bypass]\n\
+      [description=<string>] [enable=yes|no] [profile=...]\n\
+      [localip=...] [remoteip=...] [localport=...] [remoteport=...]\n\
+      [protocol=...] [interfacetype=...] [edge=...] [security=...]\n\n\
+Examples:\n\n\
+      %1!s! group=""remote desktop"" new enable=yes\n"
+
+    IDS_HLP_SHOW "Displays firewall rules.\n"
+    IDS_HLP_SHOW_RULE "Displays the firewall rules that match.\n"
+    IDS_HLP_SHOW_RULE_EX "\nUsage: %1!s! name=all|<string>\n\
+      [profile=public|private|domain|any[,...]]\n\
+      [type=static|dynamic]\n\
+      [verbose]\n\n\
+Examples:\n\n\
+      %1!s! name=all\n\
+      %1!s! name=""Web"" verbose\n"
+
+    IDS_OK "Ok.\n\n"
+    IDS_NO_MATCH "\nNo rules match the specified criteria.\n\n"
+    IDS_DELETED "\nDeleted %lu rule(s).\n"
+    IDS_UPDATED "\nUpdated %lu rule(s).\n"
+    IDS_ERR_ELEVATION "The requested operation requires elevation (Run as administrator).\n\n"
+    IDS_ERR_INVALID_VALUE "\nThe value ""%s"" is not valid for the parameter %s.\n\n"
+    IDS_ERR_PORT_PROTOCOL "\nPorts can be given only with protocol=tcp or protocol=udp.\n\n"
+END
