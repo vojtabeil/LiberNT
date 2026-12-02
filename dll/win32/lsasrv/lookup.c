@@ -713,6 +713,28 @@ LsapInitSids(VOID)
                   SidTypeAlias,
                   NULL);
 
+    /* IIS_IUSRS Alias Sid (S-1-5-32-568): the group web server worker
+       processes run in; file ACLs of web content name it */
+    SubAuthorities[0] = SECURITY_BUILTIN_DOMAIN_RID;
+    SubAuthorities[1] = 568; /* DOMAIN_ALIAS_RID_IUSERS */
+    LsapCreateSid(&NtAuthority,
+                  2,
+                  SubAuthorities,
+                  L"IIS_IUSRS",
+                  szDomainName,
+                  SidTypeAlias,
+                  NULL);
+
+    /* Internet User Sid (S-1-5-17): the anonymous web user */
+    SubAuthorities[0] = SECURITY_IUSER_RID;
+    LsapCreateSid(&NtAuthority,
+                  1,
+                  SubAuthorities,
+                  L"IUSR",
+                  L"NT AUTHORITY",
+                  SidTypeWellKnownGroup,
+                  NULL);
+
     LsapLoadString(hInstance, IDS_APP_PACKAGE_AUTHORITY, szDomainName, ARRAYSIZE(szDomainName));
 
     LsapLoadString(hInstance, IDS_ALL_APP_PACKAGES, szAccountName, ARRAYSIZE(szAccountName));
