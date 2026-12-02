@@ -1151,6 +1151,7 @@ cmdUser(
 {
     INT i, j;
     INT result = 0;
+    INT nExit = 0;
     BOOL bAdd = FALSE;
     BOOL bDelete = FALSE;
 #if 0
@@ -1445,6 +1446,10 @@ cmdUser(
 
     PrintMessageString(TranslateAppMessage(Status));
 
+    /* Like Windows: a request the system refused ends with exit code 2 */
+    if (Status != NERR_Success)
+        nExit = 2;
+
     if (Status == NERR_Success &&
         lpPassword != NULL &&
         bRandomPassword == TRUE)
@@ -1472,7 +1477,7 @@ done:
         PrintNetMessage(MSG_USER_SYNTAX);
     }
 
-    return result;
+    return (result != 0) ? result : nExit;
 }
 
 /* EOF */
