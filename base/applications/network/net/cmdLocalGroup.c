@@ -20,6 +20,23 @@ CompareInfo(const void *a,
 }
 
 
+/* Report the result as net.exe does: a message, and exit code 2 on failure */
+static
+INT
+ReportStatus(
+    NET_API_STATUS Status)
+{
+    if (Status == NERR_Success)
+    {
+        PrintMessageString(TranslateAppMessage(Status));
+        return 0;
+    }
+
+    PrintErrorMessage(Status);
+    return 2;
+}
+
+
 static
 NET_API_STATUS
 EnumerateLocalGroups(VOID)
@@ -46,28 +63,33 @@ EnumerateLocalGroups(VOID)
 
     NetApiBufferFree(pServer);
 
-    Status = NetLocalGroupEnum(NULL,
-                               0,
-                               (LPBYTE*)&pBuffer,
-                               MAX_PREFERRED_LENGTH,
-                               &dwRead,
-                               &dwTotal,
-                               &ResumeHandle);
-    if (Status != NERR_Success)
-        return Status;
-
-    qsort(pBuffer,
-          dwRead,
-          sizeof(PLOCALGROUP_INFO_0),
-          CompareInfo);
-
-    for (i = 0; i < dwRead; i++)
+    do
     {
-        if (pBuffer[i].lgrpi0_name)
-            ConPrintf(StdOut, L"*%s\n", pBuffer[i].lgrpi0_name);
-    }
+        Status = NetLocalGroupEnum(NULL,
+                                   0,
+                                   (LPBYTE*)&pBuffer,
+                                   MAX_PREFERRED_LENGTH,
+                                   &dwRead,
+                                   &dwTotal,
+                                   &ResumeHandle);
+        if ((Status != NERR_Success) && (Status != ERROR_MORE_DATA))
+            return Status;
 
-    NetApiBufferFree(pBuffer);
+        qsort(pBuffer,
+              dwRead,
+              sizeof(LOCALGROUP_INFO_0),
+              CompareInfo);
+
+        for (i = 0; i < dwRead; i++)
+        {
+            if (pBuffer[i].lgrpi0_name)
+                ConPrintf(StdOut, L"*%s\n", pBuffer[i].lgrpi0_name);
+        }
+
+        NetApiBufferFree(pBuffer);
+        pBuffer = NULL;
+    }
+    while (Status == ERROR_MORE_DATA);
 
     return NERR_Success;
 }
@@ -175,6 +197,7 @@ cmdLocalGroup(
 {
     INT i, j;
     INT result = 0;
+    INT nExit = 0;
     ULONG dwMemberCount = 0;
     BOOL bAdd = FALSE;
     BOOL bDelete = FALSE;
@@ -192,14 +215,12 @@ cmdLocalGroup(
     if (argc == 2)
     {
         Status = EnumerateLocalGroups();
-        ConPrintf(StdOut, L"Status: %lu\n", Status);
-        return 0;
+        return ReportStatus(Status);
     }
-    else if (argc == 3)
+    else if (argc == 3 && argv[2][0] != L'/')
     {
         Status = DisplayLocalGroup(argv[2]);
-        ConPrintf(StdOut, L"Status: %lu\n", Status);
-        return 0;
+        return ReportStatus(Status);
     }
 
     i = 2;
@@ -216,8 +237,6 @@ cmdLocalGroup(
 
         dwMemberCount++;
     }
-
-    ConPrintf(StdOut, L"Member count: %lu\n", dwMemberCount);
 
     if (dwMemberCount > 0)
     {
@@ -314,7 +333,7 @@ cmdLocalGroup(
                                           1002,
                                           (LPBYTE)&Info1002,
                                           NULL);
-            ConPrintf(StdOut, L"Status: %lu\n", Status);
+            nExit = ReportStatus(Status);
         }
         else if (bAdd && !bDelete)
         {
@@ -333,14 +352,14 @@ cmdLocalGroup(
                                       (lpComment == NULL) ? 0 : 1,
                                       (lpComment == NULL) ? (LPBYTE)&Info0 : (LPBYTE)&Info1,
                                       NULL);
-            ConPrintf(StdOut, L"Status: %lu\n", Status);
+            nExit = ReportStatus(Status);
         }
         else if (!bAdd && bDelete && lpComment == NULL)
         {
             /* Delete the group */
             Status = NetLocalGroupDel(NULL,
                                       lpGroupName);
-            ConPrintf(StdOut, L"Status: %lu\n", Status);
+            nExit = ReportStatus(Status);
         }
         else
         {
@@ -357,7 +376,7 @@ cmdLocalGroup(
                                              3,
                                              (LPBYTE)lpMembers,
                                              dwMemberCount);
-            ConPrintf(StdOut, L"Status: %lu\n", Status);
+            nExit = ReportStatus(Status);
         }
         else if (!bAdd && bDelete && lpComment == NULL)
         {
@@ -367,7 +386,7 @@ cmdLocalGroup(
                                              3,
                                              (LPBYTE)lpMembers,
                                              dwMemberCount);
-            ConPrintf(StdOut, L"Status: %lu\n", Status);
+            nExit = ReportStatus(Status);
         }
         else
         {
@@ -386,7 +405,7 @@ done:
         PrintNetMessage(MSG_LOCALGROUP_SYNTAX);
     }
 
-    return result;
+    return (result != 0) ? result : nExit;
 }
 
 /* EOF */
