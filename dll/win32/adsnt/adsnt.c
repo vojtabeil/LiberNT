@@ -19,6 +19,8 @@
 #include <strsafe.h>
 #include <wine/debug.h>
 
+NTSYSAPI NTSTATUS NTAPI RtlGetVersion(PRTL_OSVERSIONINFOW);
+
 WINE_DEFAULT_DEBUG_CHANNEL(adsnt);
 
 /* The WinNT Namespace Object class Windows 11 registers for the WinNT provider */
@@ -400,6 +402,26 @@ static HRESULT WINAPI object_Get(IADsGroup *iface, BSTR name, VARIANT *prop)
             return V_BSTR(prop) ? S_OK : E_OUTOFMEMORY;
         }
         return IADsGroup_get_Description(iface, &V_BSTR(prop));
+    }
+
+    if (name && object->type == ObjectComputer &&
+        (!lstrcmpiW(name, L"OperatingSystem") || !lstrcmpiW(name, L"OperatingSystemVersion")))
+    {
+        /* As Windows' WinNT provider: "Windows NT" and "<major>.<minor>" of the running system.
+         * System.DirectoryServices.AccountManagement refuses a machine context without them. */
+        RTL_OSVERSIONINFOW version = { sizeof(version) };
+        WCHAR text[32];
+
+        if (!lstrcmpiW(name, L"OperatingSystem"))
+            lstrcpyW(text, L"Windows NT");
+        else
+        {
+            RtlGetVersion(&version);
+            StringCchPrintfW(text, ARRAYSIZE(text), L"%lu.%lu", version.dwMajorVersion, version.dwMinorVersion);
+        }
+        V_VT(prop) = VT_BSTR;
+        V_BSTR(prop) = SysAllocString(text);
+        return V_BSTR(prop) ? S_OK : E_OUTOFMEMORY;
     }
 
     /* TODO: the other properties of the WinNT schema */
