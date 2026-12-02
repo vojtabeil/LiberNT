@@ -2277,6 +2277,62 @@ done:
 }
 
 
+static
+NET_API_STATUS
+NetpAddUserToUsersAlias(IN SAM_HANDLE ServerHandle,
+                        IN PUNICODE_STRING ServerName,
+                        IN ULONG RelativeId)
+{
+    SAM_HANDLE BuiltinDomainHandle = NULL;
+    SAM_HANDLE AliasHandle = NULL;
+    PSID AccountDomainSid = NULL;
+    PSID UserSid = NULL;
+    NET_API_STATUS ApiStatus;
+    NTSTATUS Status;
+
+    Status = GetAccountDomainSid(ServerName, &AccountDomainSid);
+    if (!NT_SUCCESS(Status))
+    {
+        ApiStatus = NetpNtStatusToApiStatus(Status);
+        goto done;
+    }
+
+    ApiStatus = BuildSidFromSidAndRid(AccountDomainSid, RelativeId, &UserSid);
+    if (ApiStatus != NERR_Success)
+        goto done;
+
+    Status = OpenBuiltinDomain(ServerHandle, DOMAIN_LOOKUP, &BuiltinDomainHandle);
+    if (!NT_SUCCESS(Status))
+    {
+        ApiStatus = NetpNtStatusToApiStatus(Status);
+        goto done;
+    }
+
+    Status = SamOpenAlias(BuiltinDomainHandle, ALIAS_ADD_MEMBER, DOMAIN_ALIAS_RID_USERS, &AliasHandle);
+    if (!NT_SUCCESS(Status))
+    {
+        ApiStatus = NetpNtStatusToApiStatus(Status);
+        goto done;
+    }
+
+    Status = SamAddMemberToAlias(AliasHandle, UserSid);
+    if (!NT_SUCCESS(Status) && Status != STATUS_MEMBER_IN_ALIAS)
+        ApiStatus = NetpNtStatusToApiStatus(Status);
+
+done:
+    if (AliasHandle != NULL)
+        SamCloseHandle(AliasHandle);
+    if (BuiltinDomainHandle != NULL)
+        SamCloseHandle(BuiltinDomainHandle);
+    if (UserSid != NULL)
+        NetApiBufferFree(UserSid);
+    if (AccountDomainSid != NULL)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, AccountDomainSid);
+
+    return ApiStatus;
+}
+
+
 /************************************************************
  * NetUserAdd (NETAPI32.@)
  */
@@ -2372,6 +2428,16 @@ NetUserAdd(LPCWSTR servername,
     if (ApiStatus != NERR_Success)
     {
         ERR("SetUserInfo failed (Status %lu)\n", ApiStatus);
+        goto done;
+    }
+
+    /* As on Windows, a new account of a workstation or member server is a member of the Users alias */
+    ApiStatus = NetpAddUserToUsersAlias(ServerHandle,
+                                        (servername != NULL) ? &ServerName : NULL,
+                                        RelativeId);
+    if (ApiStatus != NERR_Success)
+    {
+        ERR("NetpAddUserToUsersAlias failed (Status %lu)\n", ApiStatus);
         goto done;
     }
 
