@@ -2302,7 +2302,9 @@ SamrEnumerateGroupsInDomain(IN SAMPR_HANDLE DomainHandle,
         TRACE("Group name: %S\n", GroupName);
         TRACE("Name length: %lu\n", NameLength);
 
-        if ((RequiredLength + NameLength + sizeof(UNICODE_NULL) + sizeof(SAMPR_RID_ENUMERATION)) > PreferedMaximumLength)
+        /* As on Windows, a call returns at least one entry, whatever the preferred length */
+        if (EnumCount != 0 &&
+            (RequiredLength + NameLength + sizeof(UNICODE_NULL) + sizeof(SAMPR_RID_ENUMERATION)) > PreferedMaximumLength)
         {
             MoreEntries = TRUE;
             break;
@@ -2312,6 +2314,13 @@ SamrEnumerateGroupsInDomain(IN SAMPR_HANDLE DomainHandle,
         EnumCount++;
 
         EnumIndex++;
+
+        /* A full buffer says there may be more, as on Windows: callers ask again until a call returns none */
+        if (RequiredLength >= PreferedMaximumLength)
+        {
+            MoreEntries = TRUE;
+            break;
+        }
     }
 
     TRACE("EnumCount: %lu\n", EnumCount);
@@ -2372,8 +2381,7 @@ SamrEnumerateGroupsInDomain(IN SAMPR_HANDLE DomainHandle,
         EnumBuffer->Buffer[i].Name.Length = (USHORT)NameLength;
         EnumBuffer->Buffer[i].Name.MaximumLength = (USHORT)(NameLength + sizeof(UNICODE_NULL));
 
-/* FIXME: Disabled because of bugs in widl and rpcrt4 */
-#if 0
+        /* The name goes back with its RID, as on Windows (PowerShell's LocalAccounts reads it) */
         EnumBuffer->Buffer[i].Name.Buffer = midl_user_allocate(EnumBuffer->Buffer[i].Name.MaximumLength);
         if (EnumBuffer->Buffer[i].Name.Buffer == NULL)
         {
@@ -2384,7 +2392,7 @@ SamrEnumerateGroupsInDomain(IN SAMPR_HANDLE DomainHandle,
         memcpy(EnumBuffer->Buffer[i].Name.Buffer,
                GroupName,
                EnumBuffer->Buffer[i].Name.Length);
-#endif
+        EnumBuffer->Buffer[i].Name.Buffer[EnumBuffer->Buffer[i].Name.Length / sizeof(WCHAR)] = UNICODE_NULL;
     }
 
 done:
@@ -2876,7 +2884,9 @@ SamrEnumerateUsersInDomain(IN SAMPR_HANDLE DomainHandle,
         TRACE("User name: %S\n", UserName);
         TRACE("Name length: %lu\n", NameLength);
 
-        if ((RequiredLength + NameLength + sizeof(UNICODE_NULL) + sizeof(SAMPR_RID_ENUMERATION)) > PreferedMaximumLength)
+        /* As on Windows, a call returns at least one entry, whatever the preferred length */
+        if (EnumCount != 0 &&
+            (RequiredLength + NameLength + sizeof(UNICODE_NULL) + sizeof(SAMPR_RID_ENUMERATION)) > PreferedMaximumLength)
         {
             MoreEntries = TRUE;
             break;
@@ -2886,6 +2896,13 @@ SamrEnumerateUsersInDomain(IN SAMPR_HANDLE DomainHandle,
         EnumCount++;
 
         EnumIndex++;
+
+        /* A full buffer says there may be more, as on Windows: callers ask again until a call returns none */
+        if (RequiredLength >= PreferedMaximumLength)
+        {
+            MoreEntries = TRUE;
+            break;
+        }
     }
 
     TRACE("EnumCount: %lu\n", EnumCount);
@@ -2946,8 +2963,7 @@ SamrEnumerateUsersInDomain(IN SAMPR_HANDLE DomainHandle,
         EnumBuffer->Buffer[i].Name.Length = (USHORT)NameLength;
         EnumBuffer->Buffer[i].Name.MaximumLength = (USHORT)(NameLength + sizeof(UNICODE_NULL));
 
-/* FIXME: Disabled because of bugs in widl and rpcrt4 */
-#if 0
+        /* The name goes back with its RID, as on Windows (PowerShell's LocalAccounts reads it) */
         EnumBuffer->Buffer[i].Name.Buffer = midl_user_allocate(EnumBuffer->Buffer[i].Name.MaximumLength);
         if (EnumBuffer->Buffer[i].Name.Buffer == NULL)
         {
@@ -2958,7 +2974,7 @@ SamrEnumerateUsersInDomain(IN SAMPR_HANDLE DomainHandle,
         memcpy(EnumBuffer->Buffer[i].Name.Buffer,
                UserName,
                EnumBuffer->Buffer[i].Name.Length);
-#endif
+        EnumBuffer->Buffer[i].Name.Buffer[EnumBuffer->Buffer[i].Name.Length / sizeof(WCHAR)] = UNICODE_NULL;
     }
 
 done:
@@ -3260,7 +3276,9 @@ SamrEnumerateAliasesInDomain(IN SAMPR_HANDLE DomainHandle,
         TRACE("Alias name: %S\n", AliasName);
         TRACE("Name length: %lu\n", NameLength);
 
-        if ((RequiredLength + NameLength + sizeof(UNICODE_NULL) + sizeof(SAMPR_RID_ENUMERATION)) > PreferedMaximumLength)
+        /* As on Windows, a call returns at least one entry, whatever the preferred length */
+        if (EnumCount != 0 &&
+            (RequiredLength + NameLength + sizeof(UNICODE_NULL) + sizeof(SAMPR_RID_ENUMERATION)) > PreferedMaximumLength)
         {
             MoreEntries = TRUE;
             break;
@@ -3270,6 +3288,13 @@ SamrEnumerateAliasesInDomain(IN SAMPR_HANDLE DomainHandle,
         EnumCount++;
 
         EnumIndex++;
+
+        /* A full buffer says there may be more, as on Windows: callers ask again until a call returns none */
+        if (RequiredLength >= PreferedMaximumLength)
+        {
+            MoreEntries = TRUE;
+            break;
+        }
     }
 
     TRACE("EnumCount: %lu\n", EnumCount);
@@ -3330,8 +3355,7 @@ SamrEnumerateAliasesInDomain(IN SAMPR_HANDLE DomainHandle,
         EnumBuffer->Buffer[i].Name.Length = (USHORT)NameLength;
         EnumBuffer->Buffer[i].Name.MaximumLength = (USHORT)(NameLength + sizeof(UNICODE_NULL));
 
-/* FIXME: Disabled because of bugs in widl and rpcrt4 */
-#if 0
+        /* The name goes back with its RID, as on Windows (PowerShell's LocalAccounts reads it) */
         EnumBuffer->Buffer[i].Name.Buffer = midl_user_allocate(EnumBuffer->Buffer[i].Name.MaximumLength);
         if (EnumBuffer->Buffer[i].Name.Buffer == NULL)
         {
@@ -3342,7 +3366,7 @@ SamrEnumerateAliasesInDomain(IN SAMPR_HANDLE DomainHandle,
         memcpy(EnumBuffer->Buffer[i].Name.Buffer,
                AliasName,
                EnumBuffer->Buffer[i].Name.Length);
-#endif
+        EnumBuffer->Buffer[i].Name.Buffer[EnumBuffer->Buffer[i].Name.Length / sizeof(WCHAR)] = UNICODE_NULL;
     }
 
 done:
@@ -10141,8 +10165,61 @@ SamrRidToSid(IN SAMPR_HANDLE ObjectHandle,
              IN unsigned long Rid,
              OUT PRPC_SID *Sid)
 {
-    UNIMPLEMENTED;
-    return STATUS_NOT_IMPLEMENTED;
+    PSAM_DB_OBJECT Object, DomainObject;
+    PSID AccountSid = NULL;
+    ULONG Length;
+    NTSTATUS Status;
+
+    TRACE("SamrRidToSid(%p %lu %p)\n", ObjectHandle, Rid, Sid);
+
+    if (Sid == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *Sid = NULL;
+
+    RtlAcquireResourceShared(&SampResource, TRUE);
+
+    /* Any domain, user, alias or group handle names the domain the RID belongs to */
+    Status = SampValidateDbObject(ObjectHandle, SamDbIgnoreObject, 0, &Object);
+    if (!NT_SUCCESS(Status))
+        goto done;
+
+    if (Object->ObjectType == SamDbDomainObject)
+        DomainObject = Object;
+    else if (Object->ObjectType == SamDbUserObject ||
+             Object->ObjectType == SamDbAliasObject ||
+             Object->ObjectType == SamDbGroupObject)
+        DomainObject = Object->ParentObject;
+    else
+    {
+        Status = STATUS_INVALID_HANDLE;
+        goto done;
+    }
+
+    Status = SampCreateAccountSid(DomainObject, Rid, &AccountSid);
+    if (!NT_SUCCESS(Status))
+        goto done;
+    if (AccountSid == NULL)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+
+    Length = RtlLengthSid(AccountSid);
+    *Sid = midl_user_allocate(Length);
+    if (*Sid == NULL)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+    RtlCopyMemory(*Sid, AccountSid, Length);
+
+done:
+    if (AccountSid != NULL)
+        RtlFreeSid(AccountSid);
+
+    RtlReleaseResource(&SampResource);
+
+    return Status;
 }
 
 /* Function 66 */

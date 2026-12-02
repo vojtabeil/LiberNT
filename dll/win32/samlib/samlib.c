@@ -2025,8 +2025,30 @@ SamRidToSid(IN SAM_HANDLE ObjectHandle,
             IN ULONG Rid,
             OUT PSID *Sid)
 {
-    UNIMPLEMENTED;
-    return STATUS_NOT_IMPLEMENTED;
+    PRPC_SID RpcSid = NULL;
+    NTSTATUS Status;
+
+    TRACE("SamRidToSid(%p %lu %p)\n", ObjectHandle, Rid, Sid);
+
+    if (Sid == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *Sid = NULL;
+
+    RpcTryExcept
+    {
+        Status = SamrRidToSid((SAMPR_HANDLE)ObjectHandle,
+                              Rid,
+                              &RpcSid);
+        if (NT_SUCCESS(Status))
+            *Sid = (PSID)RpcSid;
+    }
+    RpcExcept(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = I_RpcMapWin32Status(RpcExceptionCode());
+    }
+    RpcEndExcept;
+
+    return Status;
 }
 
 
