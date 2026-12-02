@@ -9,14 +9,18 @@ endif()
 list(APPEND SOURCE_CRT_TESTS
     ../crt/_finite.c
     ../crt/_i64toa.c
+    ../crt/isascii.c
+    ../crt/isctype.c
     ../crt/_isnan.c
     ../crt/_mbsnbcat.c
     ../crt/_mbsncat.c
     ../crt/_mbsncmp.c
     ../crt/_mbsstr.c
+    ../crt/_mbslwrupr.c
     ../crt/_snprintf.c
     ../crt/_snwprintf.c
     ../crt/_stricmp.c
+    ../crt/underscore_case.c
     ../crt/_strlwr.c
     ../crt/_strnicmp.c
     ../crt/_strnset.c
@@ -41,6 +45,7 @@ list(APPEND SOURCE_CRT_TESTS
     ../crt/fabs.c
     ../crt/floor.c
     ../crt/fmod.c
+    frexp.c
     ../crt/log.c
     ../crt/log10.c
     ../crt/mbstowcs.c
@@ -57,6 +62,7 @@ list(APPEND SOURCE_CRT_TESTS
     ../crt/strtoul.c
     ../crt/system.c
     ../crt/tan.c
+    ../crt/wcsstr.c
     ../crt/wcstombs.c
     ../crt/wcstoul.c
     ../crt/wctomb.c
@@ -93,6 +99,7 @@ list(APPEND SOURCE
     _set_FMA3_enable.c
     CommandLine.c
     ExitFlush.c
+    Msvcr120Errno.c
     ieee.c
     onexit_export.c
     popen.c

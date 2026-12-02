@@ -11,6 +11,8 @@ spec2def(ntdll_apitest.exe ntdll_apitest.spec)
 
 list(APPEND SOURCE_CRT_TESTS
     ../crt/_i64toa.c
+    ../crt/isascii.c
+    ../crt/isctype.c
     ../crt/_snprintf.c
     ../crt/_snwprintf.c
     ../crt/_stricmp.c
@@ -32,6 +34,7 @@ list(APPEND SOURCE_CRT_TESTS
     ../crt/strlen.c
     ../crt/strtoul.c
     ../crt/wcstombs.c
+    ../crt/wcsstr.c
     ../crt/wcstoul.c
 )
 
@@ -56,6 +59,8 @@ set(ALPC_SOURCE
 
 list(APPEND SOURCE
     ThreadLastSystemCall.c
+    LdrSystemDllRelocation.c
+    CurrentDirectoryBlock.c
     ApiSetMap.c
     AppendOnlyWrite.c
     BootLog.c
@@ -75,6 +80,7 @@ list(APPEND SOURCE
     LdrForwarderPath.c
     LdrGetDllHandleByName.c
     LdrLoadDll.c
+    LdrLoadILonlyLegacyStamp.c
     LdrQueryProcessModuleInformation.c
     ResourceFile.c
     Breakpoint.c
@@ -139,6 +145,7 @@ list(APPEND SOURCE
     NtQueryAttributesFile.c
     NtQueryInformationFile.c
     NtQueryDirectoryFile.c
+    InformationClassWin11.c
     NtQueryInformationProcess.c
     NtQueryInformationThread.c
     NtQueryInformationToken.c
@@ -199,6 +206,7 @@ list(APPEND SOURCE
     MemoryImageInformation.c
     PartialImageMap.c
     ObjectQuotaLimit.c
+    ObjectAceInheritance.c
     ObjectTypeIndex.c
     ObHandleRace.c
     LinkReparseLimit.c

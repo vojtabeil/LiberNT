@@ -2088,7 +2088,7 @@ NtfsRenameStream(_In_ PVolumeContextBlock VolCB,
     NtfsUnlockStreamBucket(VolCB, StreamCB->FileReference);
 
     InterlockedIncrement(&VolCB->DirGeneration);
-    FileObject->Flags |= FO_FILE_MODIFIED;
+    InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
     /* TODO: no USN record is posted for a stream rename */
     return STATUS_SUCCESS;
 }
@@ -2593,7 +2593,7 @@ NtfsSetRenameInformation(_In_ PVolumeContextBlock VolCB,
     else
         NtfsForgetMissingName(VolCB, NewName.Buffer, NewName.Length / sizeof(WCHAR));
     InterlockedIncrement(&VolCB->DirGeneration);
-    FileObject->Flags |= FO_FILE_MODIFIED;
+    InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
 
     Status = NtfsMasterFileTableGetFileRecordFromQueryEx(NtfsVolumeGetMft(VolCB->DiskVolume), NewName.Buffer, NewName.Length / sizeof(WCHAR), TRUE, &RemainingNameLength, &RefreshedRecord);
     if (NT_SUCCESS(Status) && RemainingNameLength == 0)
@@ -2642,8 +2642,6 @@ NTAPI
 NtfsFsdQueryInformation(_In_    PDEVICE_OBJECT VolumeDeviceObject,
                         _Inout_ PIRP Irp)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
 
     /* Overview:
      * Determine if file information request is appropriate.
@@ -3135,8 +3133,6 @@ NTAPI
 NtfsFsdSetInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                       _Inout_ PIRP Irp)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
     PIO_STACK_LOCATION IrpSp;
     PFILE_OBJECT FileObject;
     PFileContextBlock FileCB;
@@ -3359,7 +3355,7 @@ NtfsFsdSetInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                     FileCB->NotifyFilter |= FILE_NOTIFY_CHANGE_LAST_ACCESS;
                 if (BasicInformation.Fields & NTFS_BASIC_INFO_LAST_WRITE_TIME)
                     FileCB->NotifyFilter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
-                FileObject->Flags |= FO_FILE_MODIFIED;
+                InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
                 InterlockedIncrement(&VolCB->DirGeneration);
             }
             goto Complete;
@@ -3449,7 +3445,7 @@ NtfsFsdSetInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                 if (NtfsFileRecordGetHeader(FileCB->FileRec)->Flags & FR_IS_DIRECTORY)
                     InterlockedIncrement(&VolCB->DirGeneration);
                 NtfsRefreshFileSizes(VolCB, FileCB, FileObject);
-                FileObject->Flags |= FO_FILE_MODIFIED;
+                InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
             }
             goto Complete;
 
@@ -3554,9 +3550,7 @@ NtfsFsdSetInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                 RequestedSize.QuadPart > NtfsGetCommonFcbHeader(FileCB)->FileSize.QuadPart);
         }
         NtfsPurgeStreamCache(FileCB, FileObject, NULL, 0);
-        FileObject->Flags |=
-            FO_FILE_MODIFIED |
-            FO_FILE_SIZE_CHANGED;
+        InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED);
         FileCB->NotifyFilter |= FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
         PagingMapStale = FileCB->PagingFileOpen;
     }
@@ -3890,8 +3884,6 @@ NTAPI
 NtfsFsdDirectoryControl(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                         _Inout_ PIRP Irp)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
     /* Overview:
      * See: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/irp-mj-directory-control
      */

@@ -197,7 +197,7 @@ endif()
 
 cmake_dependent_option(ENABLE_REMOTE_ASSISTANCE
 "Whether to build remote assistance: the relay mode of the network debugger, its key on the
-boot screen and the desktop, netassist.exe and the \"Remote debugging\" boot entry.
+boot screen and the desktop, netassist.exe and the \"Remote assistance\" boot entry.
 On in every debug build, CI included; a release build never has it." ON "DBG" OFF)
 
 cmake_dependent_option(ISAPNP_ENABLE "Whether to enable the ISA PnP support." ON
@@ -358,6 +358,10 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    cmake_dependent_option(ENABLE_KERNEL_ASAN "Check kernel pool accesses with outlined KASan" OFF
+                           "ARCH STREQUAL amd64" OFF)
+    cmake_dependent_option(ENABLE_KERNEL_KCSAN "Sample concurrent kernel memory accesses" OFF
+                           "ARCH STREQUAL amd64" OFF)
     cmake_dependent_option(ENABLE_KERNEL_UBSAN "Whether to report undefined behavior in kernel-mode modules at run time" ON
                            "CMAKE_BUILD_TYPE STREQUAL Debug" OFF)
     cmake_dependent_option(KERNEL_UBSAN_NULL "Whether kernel UBSan also instruments null-pointer accesses; noisy today, enable while cleaning up" OFF

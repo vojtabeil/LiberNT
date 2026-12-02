@@ -13,7 +13,5 @@
 
 BOOL hash_file(LPCWSTR Filename, LPCWSTR AlgorithmName);
 BOOL asn_dump(LPCWSTR Filename, LPCWSTR AlgorithmName);
-extern BOOL g_Force;
-
 BOOL decode_hex(LPCWSTR InFile, LPCWSTR OutFile, LPCWSTR Type);
 BOOL encode_hex(LPCWSTR InFile, LPCWSTR OutFile, LPCWSTR Type);

@@ -3,11 +3,17 @@
 
 extern void func_buttonv6(void);
 extern void func_DllGetVersion(void);
+extern void func_ButtonClickPoint(void);
 extern void func_ClassModule(void);
+extern void func_EditCreateNotify(void);
 extern void func_EditImeContext(void);
 extern void func_ImageListApi(void);
 extern void func_ListViewActivate(void);
 extern void func_ListViewGroups(void);
+extern void func_ListViewHover(void);
+extern void func_ListViewIconLabel(void);
+extern void func_ListViewLabelEdit(void);
+extern void func_ListViewListMode(void);
 extern void func_ListViewRedrawHeader(void);
 extern void func_ListViewSnapToGrid(void);
 extern void func_ListViewWorkAreas(void);
@@ -20,6 +26,9 @@ extern void func_TabControlKeys(void);
 extern void func_StatusBarResize(void);
 extern void func_SysLinkIdealSize(void);
 extern void func_TaskDialogTitle(void);
+extern void func_TreeViewItemOffset(void);
+extern void func_TreeViewItemRect(void);
+extern void func_TreeViewLabelEdit(void);
 extern void func_themestate(void);
 extern void func_toolbarv6(void);
 extern void func_ToolbarExtras(void);
@@ -29,11 +38,17 @@ const struct test winetest_testlist[] =
 {
     { "buttonv6", func_buttonv6 },
     { "DllGetVersion", func_DllGetVersion },
+    { "ButtonClickPoint", func_ButtonClickPoint },
     { "ClassModule", func_ClassModule },
+    { "EditCreateNotify", func_EditCreateNotify },
     { "EditImeContext", func_EditImeContext },
     { "ImageListApi", func_ImageListApi },
     { "ListViewActivate", func_ListViewActivate },
     { "ListViewGroups", func_ListViewGroups },
+    { "ListViewHover", func_ListViewHover },
+    { "ListViewIconLabel", func_ListViewIconLabel },
+    { "ListViewLabelEdit", func_ListViewLabelEdit },
+    { "ListViewListMode", func_ListViewListMode },
     { "ListViewRedrawHeader", func_ListViewRedrawHeader },
     { "ListViewSnapToGrid", func_ListViewSnapToGrid },
     { "ListViewWorkAreas", func_ListViewWorkAreas },
@@ -46,6 +61,9 @@ const struct test winetest_testlist[] =
     { "StatusBarResize", func_StatusBarResize },
     { "SysLinkIdealSize", func_SysLinkIdealSize },
     { "TaskDialogTitle", func_TaskDialogTitle },
+    { "TreeViewItemOffset", func_TreeViewItemOffset },
+    { "TreeViewItemRect", func_TreeViewItemRect },
+    { "TreeViewLabelEdit", func_TreeViewLabelEdit },
     { "themestate", func_themestate },
     { "toolbarv6", func_toolbarv6 },
     { "ToolbarExtras", func_ToolbarExtras },

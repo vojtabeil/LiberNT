@@ -59,6 +59,7 @@ list(APPEND SOURCE
     CopyFileProgress.c
     CpuSetsApi.c
     CreateAfterMissingName.c
+    CreateDirectoryReparse.c
     CreateDirectoryRoot.c
     CreateFileDirectory.c
     CreateProcess.c
@@ -223,6 +224,7 @@ list(APPEND SOURCE
     SecureBootFlag.c
     TerminateProcess.c
     TerminateThread.c
+    ThreadpoolPriority.c
     TlsFree.c
     ExitedClientId.c
     ExitedProcessImage.c

@@ -2,9 +2,14 @@
 #define STANDALONE
 #include <apitest.h>
 
+extern void func_LdrSystemDllRelocation(void);
+extern void func_InformationClassWin11(void);
+extern void func_CurrentDirectoryBlock(void);
 extern void func_ThreadLastSystemCall(void);
 extern void func_NtNotifyChangeKey(void);
 extern void func__i64toa(void);
+extern void func_isascii(void);
+extern void func_isctype(void);
 extern void func__snprintf(void);
 extern void func__snwprintf(void);
 extern void func__stricmp(void);
@@ -27,6 +32,7 @@ extern void func_strlen(void);
 extern void func_strtoul(void);
 extern void func_wcstoul(void);
 extern void func_wcstombs(void);
+extern void func_wcsstr(void);
 
 extern void func_ApiSetMap(void);
 extern void func_AppendOnlyWrite(void);
@@ -46,6 +52,7 @@ extern void func_LdrFindResource_U(void);
 extern void func_LdrForwarderPath(void);
 extern void func_LdrGetDllHandleByName(void);
 extern void func_LdrLoadDll(void);
+extern void func_LdrLoadILonlyLegacyStamp(void);
 extern void func_LdrModuleEntry(void);
 extern void func_LdrQueryProcessModuleInformation(void);
 extern void func_load_notifications(void);
@@ -279,16 +286,22 @@ extern void func_ProcessUserModeIopl(void);
 extern void func_LinkReparseLimit(void);
 extern void func_ObjectQuotaLimit(void);
 extern void func_ObHandleRace(void);
+extern void func_ObjectAceInheritance(void);
 extern void func_RtlWnfAndSqm(void);
 extern void func_WinSqmSession(void);
 extern void func_RtlCheckPortableOperatingSystem(void);
 
 const struct test winetest_testlist[] =
 {
+    { "LdrSystemDllRelocation", func_LdrSystemDllRelocation },
+    { "InformationClassWin11", func_InformationClassWin11 },
+    { "CurrentDirectoryBlock", func_CurrentDirectoryBlock },
     { "ThreadLastSystemCall", func_ThreadLastSystemCall },
     { "NtNotifyChangeKey", func_NtNotifyChangeKey },
     // CRT tests from ../crt
     { "_i64toa", func__i64toa },
+    { "isascii", func_isascii },
+    { "isctype", func_isctype },
     { "_snprintf", func__snprintf },
     { "_snwprintf", func__snwprintf },
     { "_stricmp", func__stricmp },
@@ -311,6 +324,7 @@ const struct test winetest_testlist[] =
     { "strtoul", func_strtoul },
     { "wcstoul", func_wcstoul },
     { "wcstombs", func_wcstombs },
+    { "wcsstr", func_wcsstr },
 
     { "AppendOnlyWrite",                func_AppendOnlyWrite },
     { "BootLog",                        func_BootLog },
@@ -327,6 +341,7 @@ const struct test winetest_testlist[] =
     { "LdrForwarderPath",               func_LdrForwarderPath },
     { "LdrGetDllHandleByName",          func_LdrGetDllHandleByName },
     { "LdrLoadDll",                     func_LdrLoadDll },
+    { "LdrLoadILonlyLegacyStamp",        func_LdrLoadILonlyLegacyStamp },
     { "LdrModuleEntry",                 func_LdrModuleEntry },
     { "LdrQueryProcessModuleInformation", func_LdrQueryProcessModuleInformation },
     { "load_notifications",             func_load_notifications },
@@ -566,6 +581,7 @@ const struct test winetest_testlist[] =
     { "LinkReparseLimit",               func_LinkReparseLimit },
     { "ObjectQuotaLimit",               func_ObjectQuotaLimit },
     { "ObHandleRace",                   func_ObHandleRace },
+    { "ObjectAceInheritance",           func_ObjectAceInheritance },
     { "RtlWnfAndSqm", func_RtlWnfAndSqm },
     { "WinSqmSession", func_WinSqmSession },
     { "RtlCheckPortableOperatingSystem", func_RtlCheckPortableOperatingSystem },

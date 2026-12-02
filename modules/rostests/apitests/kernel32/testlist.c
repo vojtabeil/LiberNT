@@ -60,6 +60,7 @@ extern void func_CopyContext(void);
 extern void func_CopyFileProgress(void);
 extern void func_CpuSetsApi(void);
 extern void func_CreateAfterMissingName(void);
+extern void func_CreateDirectoryReparse(void);
 extern void func_CreateDirectoryRoot(void);
 extern void func_CreateFileDirectory(void);
 extern void func_CreateProcess(void);
@@ -219,6 +220,7 @@ extern void func_SystemFileCacheSize(void);
 extern void func_SecureBootFlag(void);
 extern void func_TerminateProcess(void);
 extern void func_TerminateThread(void);
+extern void func_ThreadpoolPriority(void);
 extern void func_TlsFree(void);
 extern void func_ExitedClientId(void);
 extern void func_ExitedProcessImage(void);
@@ -246,6 +248,7 @@ extern void func_WaitForMultipleObjects(void);
 extern void func_WakeIdleProcessor(void);
 extern void func_WerRegisterFile(void);
 extern void func_WerRegistration(void);
+extern void func_WerCrashPrompt(void);
 extern void func_WerCrashReport(void);
 extern void func_WerHangReport(void);
 extern void func_WerReport(void);
@@ -322,6 +325,7 @@ const struct test winetest_testlist[] =
     { "CopyFileProgress",            func_CopyFileProgress },
     { "CpuSetsApi",                  func_CpuSetsApi },
     { "CreateAfterMissingName",      func_CreateAfterMissingName },
+    { "CreateDirectoryReparse",      func_CreateDirectoryReparse },
     { "CreateDirectoryRoot",         func_CreateDirectoryRoot },
     { "CreateFileDirectory",         func_CreateFileDirectory },
     { "CreateProcess",               func_CreateProcess },
@@ -478,6 +482,7 @@ const struct test winetest_testlist[] =
     { "SecureBootFlag",              func_SecureBootFlag },
     { "TerminateProcess",            func_TerminateProcess },
     { "TerminateThread",             func_TerminateThread },
+    { "ThreadpoolPriority",          func_ThreadpoolPriority },
     { "TlsFree",                     func_TlsFree },
     { "ExitedClientId",              func_ExitedClientId },
     { "ExitedProcessImage",          func_ExitedProcessImage },
@@ -505,6 +510,7 @@ const struct test winetest_testlist[] =
     { "WakeIdleProcessor",           func_WakeIdleProcessor },
     { "WerRegisterFile",             func_WerRegisterFile },
     { "WerRegistration",             func_WerRegistration },
+    { "WerCrashPrompt",              func_WerCrashPrompt },
     { "WerCrashReport",              func_WerCrashReport },
     { "WerHangReport",               func_WerHangReport },
     { "WerReport",                   func_WerReport },

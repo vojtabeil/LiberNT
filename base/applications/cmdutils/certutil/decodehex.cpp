@@ -6,6 +6,7 @@
  */
 
 #include "precomp.h"
+#include "certutil.h"
 #include <wincrypt.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -93,7 +94,7 @@ static BOOL WriteWholeFile(LPCWSTR Name, const void *Data, DWORD Length)
     BOOL bSuccess;
 
     /* Like Windows certutil, an existing file is replaced only with -f */
-    hOut = CreateFileW(Name, GENERIC_WRITE, 0, NULL, g_Force ? CREATE_ALWAYS : CREATE_NEW,
+    hOut = CreateFileW(Name, GENERIC_WRITE, 0, NULL, g_ForceOverwrite ? CREATE_ALWAYS : CREATE_NEW,
                        FILE_ATTRIBUTE_NORMAL, NULL);
     if (hOut == INVALID_HANDLE_VALUE)
         return FALSE;

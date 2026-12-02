@@ -1835,19 +1835,27 @@ KiGuardedMutexUnsafeContext(
 }
 
 FORCEINLINE
+PKTHREAD
+KiGuardedMutexOwner(
+    _In_ PKGUARDED_MUTEX GuardedMutex)
+{
+    return ReadPointerAcquire((PVOID const volatile *)&GuardedMutex->Owner);
+}
+
+FORCEINLINE
 VOID
 KiTakeGuardedMutex(
     _Inout_ PKGUARDED_MUTEX GuardedMutex,
     _In_ PKTHREAD Thread)
 {
-    ASSERT(GuardedMutex->Owner != Thread);
+    ASSERT(KiGuardedMutexOwner(GuardedMutex) != Thread);
 
     if (!InterlockedBitTestAndReset(&GuardedMutex->Count, GM_LOCK_BIT_V))
         KiAcquireGuardedMutex(GuardedMutex);
 
-    ASSERT((GuardedMutex->Count & GM_LOCK_BIT) == 0);
-    ASSERT(GuardedMutex->Owner == NULL);
-    GuardedMutex->Owner = Thread;
+    ASSERT((ReadNoFence(&GuardedMutex->Count) & GM_LOCK_BIT) == 0);
+    ASSERT(KiGuardedMutexOwner(GuardedMutex) == NULL);
+    InterlockedExchangePointer((PVOID volatile *)&GuardedMutex->Owner, Thread);
 }
 
 FORCEINLINE
@@ -1857,7 +1865,7 @@ KiGiveGuardedMutex(
 {
     LONG Before, Expected;
 
-    GuardedMutex->Owner = NULL;
+    InterlockedExchangePointer((PVOID volatile *)&GuardedMutex->Owner, NULL);
 
     Before = InterlockedExchangeAdd(&GuardedMutex->Count, GM_LOCK_BIT);
     ASSERT((Before & GM_LOCK_BIT) == 0);
@@ -1891,7 +1899,7 @@ _KeReleaseGuardedMutexUnsafe(
     _Inout_ PKGUARDED_MUTEX GuardedMutex)
 {
     ASSERT(KiGuardedMutexUnsafeContext(KeGetCurrentThread()));
-    ASSERT(GuardedMutex->Owner == KeGetCurrentThread());
+    ASSERT(KiGuardedMutexOwner(GuardedMutex) == KeGetCurrentThread());
     KiGiveGuardedMutex(GuardedMutex);
 }
 
@@ -1917,7 +1925,7 @@ _KeReleaseGuardedMutex(
     PKTHREAD Thread = KeGetCurrentThread();
 
     ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
-    ASSERT(GuardedMutex->Owner == Thread);
+    ASSERT(KiGuardedMutexOwner(GuardedMutex) == Thread);
     ASSERT(Thread->SpecialApcDisable == GuardedMutex->SpecialApcDisable);
 
     KiGiveGuardedMutex(GuardedMutex);
@@ -1940,10 +1948,10 @@ _KeTryToAcquireGuardedMutex(
         return FALSE;
     }
 
-    ASSERT((GuardedMutex->Count & GM_LOCK_BIT) == 0);
-    ASSERT(GuardedMutex->Owner == NULL);
+    ASSERT((ReadNoFence(&GuardedMutex->Count) & GM_LOCK_BIT) == 0);
+    ASSERT(KiGuardedMutexOwner(GuardedMutex) == NULL);
 
-    GuardedMutex->Owner = Thread;
+    InterlockedExchangePointer((PVOID volatile *)&GuardedMutex->Owner, Thread);
     GuardedMutex->SpecialApcDisable = Thread->SpecialApcDisable;
     return TRUE;
 }

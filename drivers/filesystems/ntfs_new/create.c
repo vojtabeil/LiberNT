@@ -891,7 +891,7 @@ Done:
         NtfsRefreshFileSizes(VolCB, FileCB, FileObject);
         if (*Overwritten)
             NtfsPurgeStreamCache(FileCB, FileObject, NULL, 0);
-        FileObject->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
+        InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED);
     }
     ExReleaseResourceLite(NtfsGetMainResource(FileCB));
     KeLeaveCriticalRegion();
@@ -2251,6 +2251,7 @@ NtfsOpenVolume(
         InterlockedIncrement(&VolCB->OpenHandleCount);
         FileObject->FsContext = FileCB;
         FileObject->Vpb = IrpSp->DeviceObject->Vpb;
+        InterlockedOr((volatile LONG *)&FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING);
     }
     ExReleaseFastMutex(&VolCB->VolumeStateMutex);
 
@@ -2317,8 +2318,6 @@ NtfsCommonCreate(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                  _Inout_ PIRP Irp,
                  _Inout_ PNTFS_TXF_OPEN TxfOpen)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
     /* Overview:
      * Handle creation or opening of a file, device, directory, or volume.
      * See: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/irp-mj-create
@@ -3824,16 +3823,14 @@ LookupName:
             FileCB->StreamCB->SizePending = FALSE;
         NtfsRefreshFileSizes(VolCB, FileCB, FileObject);
         NtfsPurgeStreamCache(FileCB, FileObject, NULL, 0);
-        FileObject->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
+        InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED);
         Overwritten = TRUE;
     }
 
     // Open file.
     if (ExternalBackingDeleted)
     {
-        FileObject->Flags |=
-            FO_FILE_MODIFIED |
-            FO_FILE_SIZE_CHANGED;
+        InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED);
     }
     if (OpenTargetDirectory)
     {
@@ -3998,8 +3995,6 @@ NtfsQueryOpen(
 
     ASSERT(IrpSp->MajorFunction == IRP_MJ_CREATE);
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-    NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
-
     if (!FileObject || FileObject->RelatedFileObject || !FileObject->FileName.Buffer ||
         FileObject->FileName.Length < 2 * sizeof(WCHAR) ||
         (FileObject->FileName.Length & (sizeof(WCHAR) - 1)) != 0)

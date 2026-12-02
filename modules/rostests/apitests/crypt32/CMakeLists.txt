@@ -6,8 +6,11 @@ list(APPEND SOURCE
     ChainNotBefore.c
     ChainRevocation.c
     Countersign.c
+    CryptBinaryToStringHex.c
     CryptProtectMemory.c
     CryptStringToBinary.c
+    CryptStringToBinaryHex.c
+    CryptStringToBinaryHexDump.c
     FindOIDInfo.c
     GeneralizedTime.c
     NameToStr.c
@@ -15,6 +18,8 @@ list(APPEND SOURCE
     RevocationTimeout.c
     RootProgram.c
     StrToName.c
+    SystemStoreCa.c
+    SystemStoreService.c
     testlist.c)
 
 add_executable(crypt32_apitest ${SOURCE})

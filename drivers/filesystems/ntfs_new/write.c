@@ -250,7 +250,7 @@ NtfsGrowForCachedWrite(_In_ PVolumeContextBlock VolCB,
 
     if (FileObj->PrivateCacheMap != NULL)
         CcSetFileSizes(FileObj, (PCC_FILE_SIZES)&Header->AllocationSize);
-    FileObj->Flags |= FO_FILE_SIZE_CHANGED;
+    InterlockedOr((volatile LONG *)&FileObj->Flags, FO_FILE_SIZE_CHANGED);
     FileCB->NotifyFilter |= FILE_NOTIFY_CHANGE_SIZE;
     return TRUE;
 }
@@ -509,7 +509,7 @@ NtfsCachedWrite(_In_ PVolumeContextBlock VolCB,
         {
             if (EndOffset > Header->ValidDataLength.QuadPart)
                 Header->ValidDataLength.QuadPart = EndOffset;
-            FileObj->Flags |= FO_FILE_MODIFIED;
+            InterlockedOr((volatile LONG *)&FileObj->Flags, FO_FILE_MODIFIED);
             FileCB->NotifyFilter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
             FileCB->DataWritten = TRUE;
             if (FileObj->Flags & FO_SYNCHRONOUS_IO)
@@ -843,8 +843,6 @@ NTAPI
 NtfsFsdWrite(_In_ PDEVICE_OBJECT VolumeDeviceObject,
              _Inout_ PIRP Irp)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
     /* Overview:
      * Handles write requests.
      * See: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/irp-mj-write
@@ -1164,7 +1162,7 @@ NtfsFsdWrite(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                 goto WriteDone;
             if (NT_SUCCESS(Status))
             {
-                FileObj->Flags |= FO_FILE_MODIFIED;
+                InterlockedOr((volatile LONG *)&FileObj->Flags, FO_FILE_MODIFIED);
                 if (!PagingIo && BooleanFlagOn(FileObj->Flags, FO_SYNCHRONOUS_IO))
                     FileObj->CurrentByteOffset.QuadPart = ByteOffset.QuadPart + Length;
             }
@@ -1275,9 +1273,7 @@ WriteDone:
             NtfsRefreshFileSizes(VolCB, FileCB, FileObj);
         if (!PagingIo && Length != 0 && RequestedType == TypeData)
             NtfsPurgeStreamCache(FileCB, FileObj, &ByteOffset, Length);
-        FileObj->Flags |=
-            FO_FILE_MODIFIED |
-            FO_FILE_SIZE_CHANGED;
+        InterlockedOr((volatile LONG *)&FileObj->Flags, FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED);
         if (!PagingIo)
             FileCB->NotifyFilter |= FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
         if (!PagingIo && Length != 0 && RequestedType == TypeData)

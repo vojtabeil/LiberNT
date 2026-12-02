@@ -177,6 +177,7 @@ list(APPEND KMTEST_DRV_SOURCE
     ntos_ex/ExPoolBench.c
     ntos_ex/ExPool2.c
     ntos_ex/ExPools.c
+    ntos_ex/ExProbeForWrite.c
     ntos_ex/ExPushLock.c
     ntos_ex/ExResource.c
     ntos_ex/ExResourceDeleteHeld.c
@@ -263,6 +264,7 @@ list(APPEND KMTEST_DRV_SOURCE
     ntos_io/IoPciRom.c
     ntos_io/IoStackLimits.c
     ntos_io/IoVpb.c
+    ntos_io/IoWdmVersion.c
     ntos_io/IoMdl.c
     ntos_io/IoModern.c
     ntos_io/IoNullDeviceKM.c
@@ -284,6 +286,7 @@ list(APPEND KMTEST_DRV_SOURCE
     ntos_kd/KdShutdownCrash.c
     ntos_kd/KdbThreadApc.c
     ntos_kd/KdChangeOption.c
+    ntos_kd/KdBootDebugger.c
     ntos_kd/KdComPortInUse.c
     ntos_kd/KdDebuggerPresent.c
     ntos_kd/KdPrintComponent.c
@@ -309,6 +312,7 @@ list(APPEND KMTEST_DRV_SOURCE
     ntos_ke/KeUnhandledException.c
     ntos_ke/KeDevQueue.c
     ntos_ke/KeCriticalRegionKM.c
+    ntos_ke/KeCrashDumpHeader.c
     ntos_ke/KeDpc.c
     ntos_ke/KeDpcFlush.c
     ntos_ke/KeDpcInsertRace.c
@@ -362,6 +366,7 @@ list(APPEND KMTEST_DRV_SOURCE
     ntos_mm/MmSecureKM.c
     ntos_mm/MmSection.c
     ntos_mm/MmSystemViewCache.c
+    ntos_mm/MmSystemViewSpace.c
     ntos_mm/MmWddm.c
     ntos_mm/MmPhysicalAddressRace.c
     ntos_mm/ZwAllocateVirtualMemory.c
@@ -491,12 +496,22 @@ if(REACTOS_USE_WDDM AND (REACTOS_WDDM_TARGET_LEVEL GREATER_EQUAL 2000))
     set(KMTEST_SOFTGPU_GPUVA_ISOLATION TRUE)
 endif()
 
+if(ENABLE_KERNEL_KCSAN)
+    list(APPEND KMTEST_DRV_SOURCE ksan/KernelRaceLookaside.c ksan/KernelRaceSampling.c)
+endif()
+if(ENABLE_KERNEL_ASAN)
+    list(APPEND KMTEST_DRV_SOURCE ksan/KernelPoolShadow.c)
+endif()
+
 if(ENABLE_KERNEL_UBSAN)
     list(APPEND KMTEST_DRV_SOURCE kubsan/KubsanHandlers.c)
 endif()
 
 if(ARCH STREQUAL "amd64")
     list(APPEND KMTEST_DRV_SOURCE ntos_ke/amd64/KeSwitchHandoff.c ntos_ke/amd64/KeTrapDebugRegisters.c ntos_ke/amd64/KeTrapFilterX87.c ntos_ke/amd64/KeXState.c)
+    if(ENABLE_KERNEL_UBSAN)
+        set_source_files_properties(ntos_ke/amd64/KeTrapDebugRegisters.c PROPERTIES COMPILE_OPTIONS "-fno-sanitize=integer-divide-by-zero")
+    endif()
 endif()
 
 if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64")
@@ -576,6 +591,12 @@ target_include_directories(kmtest_drv PRIVATE
 if(KMTEST_DXGK_WDDM_ABI)
     target_compile_definitions(kmtest_drv PRIVATE
         KMT_DXGK_WDDM_ABI)
+endif()
+if(ENABLE_KERNEL_KCSAN)
+    target_compile_definitions(kmtest_drv PRIVATE KMT_KCSAN)
+endif()
+if(ENABLE_KERNEL_ASAN)
+    target_compile_definitions(kmtest_drv PRIVATE KMT_KASAN)
 endif()
 if(ENABLE_KERNEL_UBSAN)
     target_compile_definitions(kmtest_drv PRIVATE KMT_KUBSAN)
