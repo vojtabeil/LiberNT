@@ -19,6 +19,9 @@
 
 #include "precomp.h"
 
+#include <lm.h>
+#include <strsafe.h>
+
 #include <assert.h>
 #include <lsass/lsass.h>
 
@@ -1096,30 +1099,58 @@ BOOLEAN WINAPI GetUserNameExW(
     {
     case NameSamCompatible:
         {
-            WCHAR samname[UNLEN + 1 + MAX_COMPUTERNAME_LENGTH + 1];
-            LPWSTR out;
-            DWORD len;
+            WCHAR samname[DNLEN + 1 + UNLEN + 1 + 1];
+            WCHAR name[UNLEN + 1], domain[DNLEN + 1];
+            DWORD name_size = ARRAYSIZE(name), domain_size = ARRAYSIZE(domain), len;
+            union { TOKEN_USER user; BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } token_user;
+            SID_NAME_USE use;
+            HANDLE token;
+            BOOL ok;
 
-            /* This assumes the current user is always a local account */
-            len = MAX_COMPUTERNAME_LENGTH + 1;
-            if (GetComputerNameW(samname, &len))
+            /* The caller's account, as the token names it */
+            if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+                !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+                return FALSE;
+            ok = GetTokenInformation(token, TokenUser, &token_user, sizeof(token_user), &len);
+            CloseHandle(token);
+            if (!ok)
+                return FALSE;
+
+            if (IsWellKnownSid(token_user.user.User.Sid, WinLocalSystemSid) ||
+                IsWellKnownSid(token_user.user.User.Sid, WinNetworkServiceSid))
             {
-                out = samname + lstrlenW(samname);
-                *out++ = '\\';
-                len = UNLEN + 1;
-                if (GetUserNameW(out, &len))
-                {
-                    if (lstrlenW(samname) < *nSize)
-                    {
-                        lstrcpyW(lpNameBuffer, samname);
-                        *nSize = lstrlenW(samname);
-                        return TRUE;
-                    }
+                /* As Windows: LocalSystem and NetworkService act as the computer account,
+                 * named in the computer's workgroup or domain */
+                LPWSTR join = NULL;
+                NETSETUP_JOIN_STATUS status;
 
-                    SetLastError(ERROR_MORE_DATA);
-                    *nSize = lstrlenW(samname) + 1;
-                }
+                len = ARRAYSIZE(name) - 1;
+                if (!GetComputerNameW(name, &len))
+                    return FALSE;
+                lstrcatW(name, L"$");
+                if (NetGetJoinInformation(NULL, &join, &status) == NERR_Success && join &&
+                    (status == NetSetupWorkgroupName || status == NetSetupDomainName))
+                    lstrcpynW(domain, join, ARRAYSIZE(domain));
+                else
+                    lstrcpyW(domain, L"WORKGROUP");
+                if (join)
+                    NetApiBufferFree(join);
             }
+            else if (!LookupAccountSidW(NULL, token_user.user.User.Sid, name, &name_size, domain, &domain_size, &use))
+            {
+                return FALSE;
+            }
+
+            StringCchPrintfW(samname, ARRAYSIZE(samname), L"%s\\%s", domain, name);
+            if (lstrlenW(samname) < *nSize)
+            {
+                lstrcpyW(lpNameBuffer, samname);
+                *nSize = lstrlenW(samname);
+                return TRUE;
+            }
+
+            SetLastError(ERROR_MORE_DATA);
+            *nSize = lstrlenW(samname) + 1;
             return FALSE;
         }
 
