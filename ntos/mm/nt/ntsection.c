@@ -1219,7 +1219,14 @@ MiCaptureImageGuardTargets(PMI_CONTROL_AREA Control, const IMAGE_DATA_DIRECTORY 
     Status = MiReadImageSegment(Segment, Directory->VirtualAddress, &Config, Bytes);
     if (!NT_SUCCESS(Status))
         return Status;
-    if (Config.Size < Bytes || !(Config.GuardFlags & IMAGE_GUARD_CF_INSTRUMENTED))
+    /*
+     * Only an image that lists its call targets limits them. One that is instrumented but carries no
+     * function table (mixed-mode .NET Framework assemblies such as System.Data.dll) has every
+     * executable byte valid, as on Windows; restricting it left none valid, and the first indirect call
+     * into it from a CFG process (Windows PowerShell 5.1 loading System.Data) failed fast.
+     */
+    if (Config.Size < Bytes || !(Config.GuardFlags & IMAGE_GUARD_CF_INSTRUMENTED) ||
+        !(Config.GuardFlags & IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT))
         return STATUS_SUCCESS;
     Segment->CfgInstrumented = TRUE;
     Segment->CfgExportSuppression = (BOOLEAN)((Config.GuardFlags & IMAGE_GUARD_CF_ENABLE_EXPORT_SUPPRESSION) != 0);
