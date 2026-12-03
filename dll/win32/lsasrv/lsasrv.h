@@ -455,8 +455,15 @@ LsapCreateSecretSd(PSECURITY_DESCRIPTOR *SecretSd,
 NTSTATUS
 LsapCreateTokenSd(
     _In_ const TOKEN_USER *User,
+    _In_opt_ PSID ClientUser,
     _Outptr_ PSECURITY_DESCRIPTOR *TokenSd,
     _Out_ PULONG TokenSdSize);
+
+NTSTATUS
+LsapGetTokenUser(
+    _In_opt_ HANDLE ProcessHandle,
+    _In_opt_ HANDLE TokenHandle,
+    _Outptr_ PTOKEN_USER *User);
 
 /* session.c */
 VOID

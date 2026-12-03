@@ -1993,12 +1993,20 @@ LsapLogonUser(PLSA_API_MSG RequestMsg,
     {
         TOKEN_PRIVILEGES NoPrivileges = {0};
         PSECURITY_DESCRIPTOR TokenSd;
+        PTOKEN_USER ClientUser = NULL;
         ULONG TokenSdSize;
 
         TokenInfo1 = (PLSA_TOKEN_INFORMATION_V1)TokenInformation;
 
-        /* Set up a security descriptor for token object itself */
-        Status = LsapCreateTokenSd(&TokenInfo1->User, &TokenSd, &TokenSdSize);
+        /* Set up a security descriptor for token object itself. The process
+           that asked for the logon may open the token as well as its user */
+        LsapGetTokenUser(LogonContext->ClientProcessHandle, NULL, &ClientUser);
+        Status = LsapCreateTokenSd(&TokenInfo1->User,
+                                   ClientUser ? ClientUser->User.Sid : NULL,
+                                   &TokenSd,
+                                   &TokenSdSize);
+        if (ClientUser != NULL)
+            RtlFreeHeap(RtlGetProcessHeap(), 0, ClientUser);
         if (!NT_SUCCESS(Status))
         {
             TokenSd = NULL;

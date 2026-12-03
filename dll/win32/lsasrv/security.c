@@ -610,6 +610,13 @@ done:
  * This user represents the owner that is in
  * charge of this object.
  *
+ * @param[in] ClientUser
+ * The user of the process the token is created
+ * for, if any. That process gets the same access
+ * to the token as the token's own user, so that a
+ * server can open the token of a client it
+ * impersonates.
+ *
  * @param[out] TokenSd
  * A pointer to an allocated security descriptor
  * for the token object.
@@ -627,15 +634,20 @@ done:
  * code is returned otherwise.
  *
  * @remarks
- * Bot the local system and user are given full access rights
- * for the token (they can open it, read and write into it, etc.)
- * whereas admins can only read from the token. This security
- * descriptor is TO NOT BE confused with the default DACL of the
- * token which is another thing that serves different purpose.
+ * The user, the process the token is created for, the
+ * administrators and the local system are given full access
+ * rights for the token (they can open it, read and write into
+ * it, etc.), as on Windows, where a token from a network logon
+ * carries O:BAG:SYD:(A;;TOKEN_ALL_ACCESS;;;user)
+ * (A;;TOKEN_ALL_ACCESS;;;caller)(A;;TOKEN_ALL_ACCESS;;;BA)
+ * (A;;TOKEN_ALL_ACCESS;;;SY). This security descriptor is TO
+ * NOT BE confused with the default DACL of the token which is
+ * another thing that serves different purpose.
  */
 NTSTATUS
 LsapCreateTokenSd(
     _In_ const TOKEN_USER *User,
+    _In_opt_ PSID ClientUser,
     _Outptr_ PSECURITY_DESCRIPTOR *TokenSd,
     _Out_ PULONG TokenSdSize)
 {
@@ -682,6 +694,8 @@ LsapCreateTokenSd(
                sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(LocalSystemSid) +
                sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(AdministratorsSid) +
                sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(User->User.Sid);
+    if (ClientUser != NULL)
+        DaclSize += sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(ClientUser);
 
     Dacl = RtlAllocateHeap(RtlGetProcessHeap(),
                            HEAP_ZERO_MEMORY,
@@ -701,13 +715,23 @@ LsapCreateTokenSd(
     Status = RtlAddAccessAllowedAce(Dacl,
                                     ACL_REVISION,
                                     TOKEN_ALL_ACCESS,
-                                    LocalSystemSid);
+                                    User->User.Sid);
     if (!NT_SUCCESS(Status))
         goto done;
 
+    if (ClientUser != NULL)
+    {
+        Status = RtlAddAccessAllowedAce(Dacl,
+                                        ACL_REVISION,
+                                        TOKEN_ALL_ACCESS,
+                                        ClientUser);
+        if (!NT_SUCCESS(Status))
+            goto done;
+    }
+
     Status = RtlAddAccessAllowedAce(Dacl,
                                     ACL_REVISION,
-                                    TOKEN_READ,
+                                    TOKEN_ALL_ACCESS,
                                     AdministratorsSid);
     if (!NT_SUCCESS(Status))
         goto done;
@@ -715,7 +739,7 @@ LsapCreateTokenSd(
     Status = RtlAddAccessAllowedAce(Dacl,
                                     ACL_REVISION,
                                     TOKEN_ALL_ACCESS,
-                                    User->User.Sid);
+                                    LocalSystemSid);
     if (!NT_SUCCESS(Status))
         goto done;
 
@@ -728,6 +752,12 @@ LsapCreateTokenSd(
 
     Status = RtlSetOwnerSecurityDescriptor(&AbsoluteSd,
                                            AdministratorsSid,
+                                           FALSE);
+    if (!NT_SUCCESS(Status))
+        goto done;
+
+    Status = RtlSetGroupSecurityDescriptor(&AbsoluteSd,
+                                           LocalSystemSid,
                                            FALSE);
     if (!NT_SUCCESS(Status))
         goto done;
@@ -772,6 +802,71 @@ done:
             RtlFreeHeap(RtlGetProcessHeap(), 0, RelativeSd);
     }
 
+    return Status;
+}
+
+/**
+ * @brief
+ * Returns the user of a token, or of the primary
+ * token of a process.
+ *
+ * @param[in] ProcessHandle
+ * The process to take the primary token of, or
+ * NULL to use TokenHandle.
+ *
+ * @param[in] TokenHandle
+ * The token to query when no process is given;
+ * it has to allow TOKEN_QUERY.
+ *
+ * @param[out] User
+ * The user, to be freed with RtlFreeHeap on the
+ * process heap.
+ */
+NTSTATUS
+LsapGetTokenUser(
+    _In_opt_ HANDLE ProcessHandle,
+    _In_opt_ HANDLE TokenHandle,
+    _Outptr_ PTOKEN_USER *User)
+{
+    HANDLE ProcessToken = NULL;
+    PTOKEN_USER Buffer;
+    ULONG Size = 0;
+    NTSTATUS Status;
+
+    *User = NULL;
+
+    if (ProcessHandle != NULL)
+    {
+        Status = NtOpenProcessToken(ProcessHandle, TOKEN_QUERY, &ProcessToken);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        TokenHandle = ProcessToken;
+    }
+
+    Status = NtQueryInformationToken(TokenHandle, TokenUser, NULL, 0, &Size);
+    if (Status != STATUS_BUFFER_TOO_SMALL)
+    {
+        if (NT_SUCCESS(Status))
+            Status = STATUS_UNSUCCESSFUL;
+        goto done;
+    }
+
+    Buffer = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Size);
+    if (Buffer == NULL)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+
+    Status = NtQueryInformationToken(TokenHandle, TokenUser, Buffer, Size, &Size);
+    if (NT_SUCCESS(Status))
+        *User = Buffer;
+    else
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Buffer);
+
+done:
+    if (ProcessToken != NULL)
+        NtClose(ProcessToken);
     return Status;
 }
 

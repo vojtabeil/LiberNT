@@ -63,7 +63,7 @@ LsapNtlmLocalOpenClient(PLSA_API_MSG RequestMsg,
        logon context, so open the caller by its client ID */
     InitializeObjectAttributes(&ObjectAttributes, NULL, 0, NULL, NULL);
     return NtOpenProcess(ProcessHandle,
-                         PROCESS_DUP_HANDLE,
+                         PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION,
                          &ObjectAttributes,
                          &RequestMsg->h.ClientId);
 }
@@ -135,6 +135,51 @@ LsapNtlmLocalRegister(PLSA_API_MSG RequestMsg)
     return STATUS_SUCCESS;
 }
 
+/*
+ * The token the LSA keeps for the server is a copy it made itself, so the
+ * object carries the security descriptor of a token of the LSA. Replace it
+ * with the one a logon gives its token: the user of the token and the server
+ * that takes it can open it, as can the administrators and the system.
+ */
+static
+NTSTATUS
+LsapNtlmLocalSetTokenSd(HANDLE TokenHandle,
+                        HANDLE ServerProcess)
+{
+    PTOKEN_USER User = NULL, ServerUser = NULL;
+    PSECURITY_DESCRIPTOR TokenSd = NULL;
+    ULONG TokenSdSize;
+    NTSTATUS Status;
+
+    Status = LsapGetTokenUser(NULL, TokenHandle, &User);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = LsapGetTokenUser(ServerProcess, NULL, &ServerUser);
+    if (!NT_SUCCESS(Status))
+        goto done;
+
+    Status = LsapCreateTokenSd(User,
+                               RtlEqualSid(User->User.Sid, ServerUser->User.Sid) ? NULL : ServerUser->User.Sid,
+                               &TokenSd,
+                               &TokenSdSize);
+    if (!NT_SUCCESS(Status))
+        goto done;
+
+    Status = NtSetSecurityObject(TokenHandle,
+                                 OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                 DACL_SECURITY_INFORMATION,
+                                 TokenSd);
+
+done:
+    if (TokenSd != NULL)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, TokenSd);
+    if (ServerUser != NULL)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, ServerUser);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, User);
+    return Status;
+}
+
 static
 NTSTATUS
 LsapNtlmLocalClaim(PLSA_API_MSG RequestMsg)
@@ -157,13 +202,18 @@ LsapNtlmLocalClaim(PLSA_API_MSG RequestMsg)
             Status = LsapNtlmLocalOpenClient(RequestMsg, &ProcessHandle);
             if (NT_SUCCESS(Status))
             {
-                Status = NtDuplicateObject(NtCurrentProcess(),
-                                           LsapNtlmLocalEntries[i].TokenHandle,
-                                           ProcessHandle,
-                                           &ClientHandle,
-                                           0,
-                                           0,
-                                           DUPLICATE_SAME_ACCESS);
+                Status = LsapNtlmLocalSetTokenSd(LsapNtlmLocalEntries[i].TokenHandle,
+                                                 ProcessHandle);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = NtDuplicateObject(NtCurrentProcess(),
+                                               LsapNtlmLocalEntries[i].TokenHandle,
+                                               ProcessHandle,
+                                               &ClientHandle,
+                                               0,
+                                               0,
+                                               DUPLICATE_SAME_ACCESS);
+                }
                 NtClose(ProcessHandle);
             }
             NtClose(LsapNtlmLocalEntries[i].TokenHandle);
