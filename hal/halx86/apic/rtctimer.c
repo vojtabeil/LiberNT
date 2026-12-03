@@ -63,7 +63,7 @@ static BOOLEAN HalpIsClockTscUsable(VOID);
 #define HV_STIMER_DIRECT_MODE           0x00001000
 #define HV_STIMER_VECTOR_SHIFT          4
 
-static BOOLEAN HalpHvTimerClock;
+BOOLEAN HalpHvTimerClock;
 
 static
 BOOLEAN
@@ -525,7 +525,7 @@ HalpClockInterruptHandler(IN PKTRAP_FRAME TrapFrame)
         HalpSetClockRate = FALSE;
     }
 
-    if (HalpApicTimerClock && HalIsProfiling)
+    if ((HalpApicTimerClock || HalpHvTimerClock) && HalIsProfiling)
         KeProfileInterruptWithSource(TrapFrame, ProfileTime);
 
     InterruptTime = KeQueryInterruptTime();
@@ -569,7 +569,7 @@ HalpClockIpiHandler(IN PKTRAP_FRAME TrapFrame)
         return;
     }
 
-    if (HalpApicTimerClock && HalIsProfiling)
+    if ((HalpApicTimerClock || HalpHvTimerClock) && HalIsProfiling)
         KeProfileInterruptWithSource(TrapFrame, ProfileTime);
 
     /* Call the kernel to update runtimes */

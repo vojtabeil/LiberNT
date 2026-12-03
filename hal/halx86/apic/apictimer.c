@@ -15,6 +15,7 @@
 
 extern LARGE_INTEGER HalpCpuClockFrequency;
 extern BOOLEAN HalpApicTimerClock;
+extern BOOLEAN HalpHvTimerClock;
 
 /* HAL profiling variables */
 BOOLEAN HalIsProfiling = FALSE;
@@ -96,8 +97,8 @@ HalStartProfileInterrupt(IN KPROFILE_SOURCE ProfileSource)
         /* OK, we are profiling now */
         HalIsProfiling = TRUE;
 
-        /* FIXME: with the local APIC timer as the clock, samples come at the clock rate, not at the profile interval */
-        if (HalpApicTimerClock)
+        /* FIXME: with the local APIC timer or the Hyper-V timer as the clock, samples come at the clock rate, not at the profile interval */
+        if (HalpApicTimerClock || HalpHvTimerClock)
             return;
 
         /* Set interrupt interval */
@@ -123,7 +124,7 @@ HalStopProfileInterrupt(IN KPROFILE_SOURCE ProfileSource)
     {
         /* We are not profiling */
         HalIsProfiling = FALSE;
-        if (HalpApicTimerClock)
+        if (HalpApicTimerClock || HalpHvTimerClock)
             return;
 
         /* Mask interrupt */
