@@ -1109,13 +1109,18 @@ static BSTR build_relpath( const struct view *view, UINT table_index, UINT resul
 {
     BSTR class, proplist, ret = NULL;
     struct table *table = view->table[table_index];
-    UINT row = view->result[result_index];
+    UINT row;
     UINT num_keys, len;
 
     if (view->proplist) return NULL;
 
     if (!(class = SysAllocString( view->table[table_index]->name ))) return NULL;
+#ifdef __REACTOS__
+    /* A class definition (a class with no instances) has no row: its path is the class name */
+    if (!view->result_count) return class;
+#endif
     if (!(num_keys = count_key_columns( table ))) return class;
+    row = view->result[result_index];
     if (!(proplist = build_proplist( table, row, num_keys, &len ))) goto done;
 
     len += lstrlenW( L"%s.%s" ) + SysStringLen( class );
