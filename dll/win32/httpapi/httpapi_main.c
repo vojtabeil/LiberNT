@@ -219,8 +219,14 @@ static ULONG urlacl_query(const HTTP_SERVICE_CONFIG_URLACL_QUERY *query, ULONG q
         ret = ERROR_NOT_ENOUGH_MEMORY;
     if (!ret)
     {
-        ret = RegQueryValueExW(key, url, NULL, NULL, (BYTE *)sddl, &sddl_size);
-        sddl[sddl_size / sizeof(WCHAR)] = 0;
+        DWORD size = sddl_size;
+
+        /* the value may have changed since its size was read: terminate only what was read, within the buffer */
+        ret = RegQueryValueExW(key, url, NULL, NULL, (BYTE *)sddl, &size);
+        if (!ret && size <= sddl_size)
+            sddl[size / sizeof(WCHAR)] = 0;
+        else if (ret == ERROR_MORE_DATA)
+            ret = ERROR_INVALID_DATA;
     }
     RegCloseKey(key);
     if (ret)
