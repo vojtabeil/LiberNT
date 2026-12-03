@@ -230,6 +230,48 @@ FsRtlpHasWildCardAfterFirst(
     return FALSE;
 }
 
+/*
+ * Every match consumes the expression's leading and trailing runs of plain
+ * characters one for one against the start and the end of the name, so a
+ * name that differs there cannot match, whatever the wildcards between them
+ * do. Most names a directory search turns down fail here in a few compares.
+ */
+static
+BOOLEAN
+FsRtlpEndsCanMatch(
+    _In_ PFSRTL_MATCH_RUN Run)
+{
+    ULONG Head = 0;
+    ULONG Tail = 0;
+    ULONG i;
+
+    while ((Head < Run->ExpressionLength) && !FsRtlpIsWildCard(Run->Expression[Head])) Head++;
+
+    /* Without a wildcard the sweep is a plain comparison anyway */
+    if (Head == Run->ExpressionLength) return TRUE;
+
+    while (!FsRtlpIsWildCard(Run->Expression[Run->ExpressionLength - 1 - Tail])) Tail++;
+
+    if ((Head > Run->NameLength) || (Tail > Run->NameLength)) return FALSE;
+
+    for (i = 0; i < Head; i++)
+    {
+        if (FsRtlpUpcaseChar(Run, Run->Expression[i]) != FsRtlpUpcaseChar(Run, Run->Name[i]))
+            return FALSE;
+    }
+
+    for (i = 1; i <= Tail; i++)
+    {
+        if (FsRtlpUpcaseChar(Run, Run->Expression[Run->ExpressionLength - i]) !=
+            FsRtlpUpcaseChar(Run, Run->Name[Run->NameLength - i]))
+        {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 static
 BOOLEAN
 FsRtlpMatchName(
@@ -265,6 +307,8 @@ FsRtlpMatchName(
     {
         if (FsRtlpTailMatches(&Run)) return TRUE;
     }
+
+    if (!FsRtlpEndsCanMatch(&Run)) return FALSE;
 
     for (i = Run.NameLength; i > 0; i--)
     {
