@@ -13,24 +13,29 @@
 #define NDEBUG
 #include <debug.h>
 
+/* the results of a check keep their own copy of the client context: the caller may free its own first */
 typedef struct _AUTHZ_CHECK_RESULTS
 {
-    AUTHZ_CLIENT_CONTEXT_HANDLE ClientContext;
+    PAUTHZ_CLIENT_CONTEXT ClientContext;
     DWORD SdCount;
     PSECURITY_DESCRIPTOR Sd[ANYSIZE_ARRAY];
 } AUTHZ_CHECK_RESULTS, *PAUTHZ_CHECK_RESULTS;
 
+/* which of the context's SID lists an access check pass matches ACEs against */
+#define AUTHZ_SID_SET_GROUPS        0
+#define AUTHZ_SID_SET_RESTRICTED    1
 
-/* the context's groups live in one block: the SID_AND_ATTRIBUTES array, then the SIDs */
+
+/* a SID list lives in one block: the SID_AND_ATTRIBUTES array, then the SIDs */
 static BOOL
-AuthzpSetGroups(PAUTHZ_CLIENT_CONTEXT Ctx, const SID_AND_ATTRIBUTES *Groups, DWORD Count)
+AuthzpCopySids(const SID_AND_ATTRIBUTES *Sids, DWORD Count, PSID_AND_ATTRIBUTES *Out)
 {
     DWORD i, Size = Count * sizeof(SID_AND_ATTRIBUTES);
     PSID_AND_ATTRIBUTES Block;
     PBYTE p;
 
     for (i = 0; i < Count; i++)
-        Size += GetLengthSid(Groups[i].Sid);
+        Size += GetLengthSid(Sids[i].Sid);
 
     Block = (PSID_AND_ATTRIBUTES)LocalAlloc(LMEM_FIXED, Size ? Size : 1);
     if (Block == NULL)
@@ -42,18 +47,69 @@ AuthzpSetGroups(PAUTHZ_CLIENT_CONTEXT Ctx, const SID_AND_ATTRIBUTES *Groups, DWO
     p = (PBYTE)(Block + Count);
     for (i = 0; i < Count; i++)
     {
-        DWORD SidLen = GetLengthSid(Groups[i].Sid);
-        CopySid(SidLen, (PSID)p, Groups[i].Sid);
+        DWORD SidLen = GetLengthSid(Sids[i].Sid);
+        CopySid(SidLen, (PSID)p, Sids[i].Sid);
         Block[i].Sid = (PSID)p;
-        Block[i].Attributes = Groups[i].Attributes;
+        Block[i].Attributes = Sids[i].Attributes;
         p += SidLen;
     }
 
+    *Out = Block;
+    return TRUE;
+}
+
+static BOOL
+AuthzpSetGroups(PAUTHZ_CLIENT_CONTEXT Ctx, const SID_AND_ATTRIBUTES *Groups, DWORD Count)
+{
+    PSID_AND_ATTRIBUTES Block;
+
+    if (!AuthzpCopySids(Groups, Count, &Block))
+        return FALSE;
     if (Ctx->Groups != NULL)
         LocalFree((HLOCAL)Ctx->Groups);
     Ctx->Groups = Block;
     Ctx->GroupCount = Count;
     return TRUE;
+}
+
+static BOOL
+AuthzpSetRestrictedSids(PAUTHZ_CLIENT_CONTEXT Ctx, const SID_AND_ATTRIBUTES *Sids, DWORD Count)
+{
+    PSID_AND_ATTRIBUTES Block = NULL;
+
+    if (Count != 0 && !AuthzpCopySids(Sids, Count, &Block))
+        return FALSE;
+    if (Ctx->RestrictedSids != NULL)
+        LocalFree((HLOCAL)Ctx->RestrictedSids);
+    Ctx->RestrictedSids = Block;
+    Ctx->RestrictedSidCount = Count;
+    return TRUE;
+}
+
+/*
+ * The mandatory label a context built from a SID gets, as lsasrv gives one to a logon token: the
+ * service accounts are System, members of Administrators High, everyone else Medium.
+ */
+static VOID
+AuthzpDefaultIntegrity(PAUTHZ_CLIENT_CONTEXT Ctx)
+{
+    BYTE Admins[SECURITY_MAX_SID_SIZE];
+    DWORD Size = sizeof(Admins), i;
+
+    Ctx->IntegrityRid = SECURITY_MANDATORY_MEDIUM_RID;
+    if (IsWellKnownSid(Ctx->UserSid, WinLocalSystemSid) || IsWellKnownSid(Ctx->UserSid, WinLocalServiceSid) ||
+        IsWellKnownSid(Ctx->UserSid, WinNetworkServiceSid))
+    {
+        Ctx->IntegrityRid = SECURITY_MANDATORY_SYSTEM_RID;
+        return;
+    }
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, (PSID)Admins, &Size))
+        return;
+    for (i = 0; i < Ctx->GroupCount; i++)
+    {
+        if ((Ctx->Groups[i].Attributes & SE_GROUP_ENABLED) && EqualSid(Ctx->Groups[i].Sid, (PSID)Admins))
+            Ctx->IntegrityRid = SECURITY_MANDATORY_HIGH_RID;
+    }
 }
 
 static PAUTHZ_CLIENT_CONTEXT
@@ -83,6 +139,9 @@ AuthzpNewContext(PSID UserSid, AUTHZ_RESOURCE_MANAGER_HANDLE ResMan, PLARGE_INTE
     Ctx->ExpirationTime.QuadPart = (ExpirationTime != NULL ? ExpirationTime->QuadPart : 0);
     Ctx->ServerContext = NULL;
     Ctx->DynamicGroupArgs = DynamicGroupArgs;
+    /* unlabeled clients are Medium, as the kernel takes an unlabeled token to be */
+    Ctx->IntegrityRid = SECURITY_MANDATORY_MEDIUM_RID;
+    Ctx->MandatoryPolicy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
     return Ctx;
 
 NoMemory:
@@ -97,7 +156,31 @@ AuthzpFreeContext(PAUTHZ_CLIENT_CONTEXT Ctx)
         LocalFree((HLOCAL)Ctx->UserSid);
     if (Ctx->Groups != NULL)
         LocalFree((HLOCAL)Ctx->Groups);
+    if (Ctx->RestrictedSids != NULL)
+        LocalFree((HLOCAL)Ctx->RestrictedSids);
     LocalFree((HLOCAL)Ctx);
+}
+
+/* a context of its own with everything the access check reads from Src */
+static PAUTHZ_CLIENT_CONTEXT
+AuthzpDuplicateContext(PAUTHZ_CLIENT_CONTEXT Src, PLARGE_INTEGER ExpirationTime, LUID Identifier,
+                       PVOID DynamicGroupArgs)
+{
+    PAUTHZ_CLIENT_CONTEXT Ctx;
+
+    Ctx = AuthzpNewContext(Src->UserSid, Src->AuthzResourceManager, ExpirationTime, Identifier, DynamicGroupArgs);
+    if (Ctx == NULL)
+        return NULL;
+    Ctx->UserAttributes = Src->UserAttributes;
+    Ctx->IntegrityRid = Src->IntegrityRid;
+    Ctx->MandatoryPolicy = Src->MandatoryPolicy;
+    if (!AuthzpSetGroups(Ctx, Src->Groups, Src->GroupCount) ||
+        !AuthzpSetRestrictedSids(Ctx, Src->RestrictedSids, Src->RestrictedSidCount))
+    {
+        AuthzpFreeContext(Ctx);
+        return NULL;
+    }
+    return Ctx;
 }
 
 /* the local groups a user is in (directly or through another group), as Windows puts them into a
@@ -168,6 +251,33 @@ AuthzpGroupsForSid(PAUTHZ_CLIENT_CONTEXT Ctx, PSID UserSid, BOOL SkipGroups)
     return AuthzpSetGroups(Ctx, Groups, Count);
 }
 
+/* a token information class in a LocalAlloc'd buffer, or NULL with the last error set */
+static PVOID
+AuthzpQueryToken(HANDLE Token, TOKEN_INFORMATION_CLASS Class)
+{
+    DWORD Size = 0;
+    PVOID Buffer;
+
+    if (GetTokenInformation(Token, Class, NULL, 0, &Size) || GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+    {
+        if (GetLastError() == ERROR_SUCCESS)
+            SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    Buffer = LocalAlloc(LMEM_FIXED, Size);
+    if (Buffer == NULL)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    if (!GetTokenInformation(Token, Class, Buffer, Size, &Size))
+    {
+        LocalFree((HLOCAL)Buffer);
+        return NULL;
+    }
+    return Buffer;
+}
+
 
 /*
  * @implemented
@@ -203,6 +313,7 @@ AuthzInitializeContextFromSid(IN DWORD Flags,
         AuthzpFreeContext(ClientCtx);
         return FALSE;
     }
+    AuthzpDefaultIntegrity(ClientCtx);
 
     *pAuthzClientContext = (AUTHZ_CLIENT_CONTEXT_HANDLE)ClientCtx;
     return TRUE;
@@ -224,7 +335,9 @@ AuthzInitializeContextFromToken(IN DWORD Flags,
                                 OUT PAUTHZ_CLIENT_CONTEXT_HANDLE pAuthzClientContext)
 {
     PTOKEN_USER User = NULL;
-    PTOKEN_GROUPS Groups = NULL;
+    PTOKEN_GROUPS Groups = NULL, Restricted = NULL;
+    PTOKEN_MANDATORY_LABEL Label = NULL;
+    TOKEN_MANDATORY_POLICY Policy;
     PAUTHZ_CLIENT_CONTEXT ClientCtx = NULL;
     DWORD Size = 0;
     BOOL Ret = FALSE;
@@ -237,26 +350,38 @@ AuthzInitializeContextFromToken(IN DWORD Flags,
 
     VALIDATE_RESMAN_HANDLE(AuthzResourceManager);
 
-    GetTokenInformation(TokenHandle, TokenUser, NULL, 0, &Size);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
-        return FALSE;
-    User = (PTOKEN_USER)LocalAlloc(LMEM_FIXED, Size);
-    if (User == NULL || !GetTokenInformation(TokenHandle, TokenUser, User, Size, &Size))
+    User = (PTOKEN_USER)AuthzpQueryToken(TokenHandle, TokenUser);
+    if (User == NULL)
         goto Done;
-
-    Size = 0;
-    GetTokenInformation(TokenHandle, TokenGroups, NULL, 0, &Size);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+    Groups = (PTOKEN_GROUPS)AuthzpQueryToken(TokenHandle, TokenGroups);
+    if (Groups == NULL)
         goto Done;
-    Groups = (PTOKEN_GROUPS)LocalAlloc(LMEM_FIXED, Size);
-    if (Groups == NULL || !GetTokenInformation(TokenHandle, TokenGroups, Groups, Size, &Size))
+    /* a restricted token may only do what its restricting SIDs are allowed as well */
+    Restricted = (PTOKEN_GROUPS)AuthzpQueryToken(TokenHandle, TokenRestrictedSids);
+    if (Restricted == NULL)
         goto Done;
 
     ClientCtx = AuthzpNewContext(User->User.Sid, AuthzResourceManager, pExpirationTime, Identifier, DynamicGroupArgs);
     if (ClientCtx == NULL)
         goto Done;
 
-    if (!AuthzpSetGroups(ClientCtx, Groups->Groups, (Flags & AUTHZ_SKIP_TOKEN_GROUPS) ? 0 : Groups->GroupCount))
+    /* the user may be deny-only, as in a filtered administrator token */
+    ClientCtx->UserAttributes = User->User.Attributes;
+
+    /* the token's mandatory label; a token without one is Medium, as the kernel takes it to be */
+    Label = (PTOKEN_MANDATORY_LABEL)AuthzpQueryToken(TokenHandle, TokenIntegrityLevel);
+    if (Label == NULL)
+    {
+        AuthzpFreeContext(ClientCtx);
+        goto Done;
+    }
+    if (Label->Label.Sid != NULL && *GetSidSubAuthorityCount(Label->Label.Sid) != 0)
+        ClientCtx->IntegrityRid = *GetSidSubAuthority(Label->Label.Sid, *GetSidSubAuthorityCount(Label->Label.Sid) - 1);
+    if (GetTokenInformation(TokenHandle, TokenMandatoryPolicy, &Policy, sizeof(Policy), &Size))
+        ClientCtx->MandatoryPolicy = Policy.Policy;
+
+    if (!AuthzpSetGroups(ClientCtx, Groups->Groups, (Flags & AUTHZ_SKIP_TOKEN_GROUPS) ? 0 : Groups->GroupCount) ||
+        !AuthzpSetRestrictedSids(ClientCtx, Restricted->Groups, Restricted->GroupCount))
     {
         AuthzpFreeContext(ClientCtx);
         goto Done;
@@ -270,6 +395,10 @@ Done:
         LocalFree((HLOCAL)User);
     if (Groups != NULL)
         LocalFree((HLOCAL)Groups);
+    if (Restricted != NULL)
+        LocalFree((HLOCAL)Restricted);
+    if (Label != NULL)
+        LocalFree((HLOCAL)Label);
     return Ret;
 }
 
@@ -297,14 +426,9 @@ AuthzInitializeContextFromAuthzContext(IN DWORD flags,
 
     VALIDATE_CLIENTCTX_HANDLE(AuthzHandle);
 
-    Ctx = AuthzpNewContext(Src->UserSid, Src->AuthzResourceManager, ExpirationTime, Identifier, DynamicGroupArgs);
+    Ctx = AuthzpDuplicateContext(Src, ExpirationTime, Identifier, DynamicGroupArgs);
     if (Ctx == NULL)
         return FALSE;
-    if (!AuthzpSetGroups(Ctx, Src->Groups, Src->GroupCount))
-    {
-        AuthzpFreeContext(Ctx);
-        return FALSE;
-    }
 
     *phNewAuthzHandle = (AUTHZ_CLIENT_CONTEXT_HANDLE)Ctx;
     return TRUE;
@@ -312,7 +436,7 @@ AuthzInitializeContextFromAuthzContext(IN DWORD flags,
 
 
 /*
- * @implemented (restricted SIDs are not evaluated)
+ * @implemented
  */
 AUTHZAPI
 BOOL
@@ -328,7 +452,8 @@ AuthzAddSidsToContext(IN AUTHZ_CLIENT_CONTEXT_HANDLE OrigClientContext,
     PSID_AND_ATTRIBUTES All;
     DWORD i;
 
-    if (Src == NULL || pNewClientContext == NULL || (SidCount && Sids == NULL))
+    if (Src == NULL || pNewClientContext == NULL || (SidCount && Sids == NULL) ||
+        (RestrictedSidCount && RestrictedSids == NULL))
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -336,7 +461,8 @@ AuthzAddSidsToContext(IN AUTHZ_CLIENT_CONTEXT_HANDLE OrigClientContext,
 
     VALIDATE_CLIENTCTX_HANDLE(OrigClientContext);
 
-    All = (PSID_AND_ATTRIBUTES)LocalAlloc(LMEM_FIXED, (Src->GroupCount + SidCount + 1) * sizeof(SID_AND_ATTRIBUTES));
+    All = (PSID_AND_ATTRIBUTES)LocalAlloc(LMEM_FIXED, (Src->GroupCount + SidCount + Src->RestrictedSidCount +
+                                                       RestrictedSidCount + 1) * sizeof(SID_AND_ATTRIBUTES));
     if (All == NULL)
     {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -347,8 +473,21 @@ AuthzAddSidsToContext(IN AUTHZ_CLIENT_CONTEXT_HANDLE OrigClientContext,
     for (i = 0; i < SidCount; i++)
         All[Src->GroupCount + i] = Sids[i];
 
-    Ctx = AuthzpNewContext(Src->UserSid, Src->AuthzResourceManager, &Src->ExpirationTime, Src->Luid, Src->DynamicGroupArgs);
+    Ctx = AuthzpDuplicateContext(Src, &Src->ExpirationTime, Src->Luid, Src->DynamicGroupArgs);
     if (Ctx == NULL || !AuthzpSetGroups(Ctx, All, Src->GroupCount + SidCount))
+    {
+        if (Ctx != NULL)
+            AuthzpFreeContext(Ctx);
+        LocalFree((HLOCAL)All);
+        return FALSE;
+    }
+
+    /* the restricting SIDs given are added to those the context already has */
+    for (i = 0; i < Src->RestrictedSidCount; i++)
+        All[i] = Src->RestrictedSids[i];
+    for (i = 0; i < RestrictedSidCount; i++)
+        All[Src->RestrictedSidCount + i] = RestrictedSids[i];
+    if (!AuthzpSetRestrictedSids(Ctx, All, Src->RestrictedSidCount + RestrictedSidCount))
     {
         if (Ctx != NULL)
             AuthzpFreeContext(Ctx);
@@ -512,11 +651,12 @@ AuthzFreeContext(IN AUTHZ_CLIENT_CONTEXT_HANDLE AuthzClientContext)
 }
 
 
-/* does an ACE's SID apply to the client? Deny ACEs also match deny-only groups */
+/* does an ACE's SID apply to the client, in the SID list this pass uses? Deny ACEs also match deny-only SIDs */
 static BOOL
-AuthzpSidMatches(PAUTHZ_CLIENT_CONTEXT Ctx, PSID AceSid, PSID PrincipalSelf, PSID Owner, BOOL ForDeny)
+AuthzpSidMatches(PAUTHZ_CLIENT_CONTEXT Ctx, DWORD SidSet, PSID AceSid, PSID PrincipalSelf, PSID Owner, BOOL ForDeny)
 {
-    DWORD i;
+    PSID_AND_ATTRIBUTES Sids;
+    DWORD i, Count;
     BYTE Special[SECURITY_MAX_SID_SIZE];
     DWORD Size = sizeof(Special);
 
@@ -535,63 +675,199 @@ AuthzpSidMatches(PAUTHZ_CLIENT_CONTEXT Ctx, PSID AceSid, PSID PrincipalSelf, PSI
         AceSid = Owner;
     }
 
-    if (EqualSid(AceSid, Ctx->UserSid))
-        return TRUE;
-
-    for (i = 0; i < Ctx->GroupCount; i++)
+    if (SidSet == AUTHZ_SID_SET_RESTRICTED)
     {
-        if (!EqualSid(AceSid, Ctx->Groups[i].Sid))
+        Sids = Ctx->RestrictedSids;
+        Count = Ctx->RestrictedSidCount;
+    }
+    else
+    {
+        /* the client's user always counts, but a deny-only user only for deny ACEs */
+        if (EqualSid(AceSid, Ctx->UserSid))
+            return ForDeny || !(Ctx->UserAttributes & SE_GROUP_USE_FOR_DENY_ONLY);
+        Sids = Ctx->Groups;
+        Count = Ctx->GroupCount;
+    }
+
+    for (i = 0; i < Count; i++)
+    {
+        if (!EqualSid(AceSid, Sids[i].Sid))
             continue;
-        if (Ctx->Groups[i].Attributes & SE_GROUP_ENABLED)
+        if (Sids[i].Attributes & SE_GROUP_ENABLED)
             return TRUE;
-        if (ForDeny && (Ctx->Groups[i].Attributes & SE_GROUP_USE_FOR_DENY_ONLY))
+        if (ForDeny && (Sids[i].Attributes & SE_GROUP_USE_FOR_DENY_ONLY))
             return TRUE;
+        return FALSE;
     }
     return FALSE;
 }
 
-/* the SID of an ACE of the allowed/denied kinds this check evaluates, or NULL to skip the ACE */
-static PSID
-AuthzpAceSid(PACE_HEADER Header, BOOL *Allow, ACCESS_MASK *Mask)
+/* does a SID start at Sid and end within the ACE that ends at End? */
+static BOOL
+AuthzpSidFits(PBYTE Sid, PBYTE End)
 {
+    if (Sid > End || (DWORD)(End - Sid) < GetSidLengthRequired(0))
+        return FALSE;
+    return (DWORD)(End - Sid) >= GetSidLengthRequired(((SID *)Sid)->SubAuthorityCount);
+}
+
+/*
+ * The SID of an ACE of the allowed/denied kinds this check evaluates, or NULL to skip the ACE.
+ * *Malformed is set for an ACE whose SID does not fit in it, *Callback for a callback ACE.
+ */
+static PSID
+AuthzpAceSid(PACE_HEADER Header, BOOL HasObjectTypes, BOOL *Allow, BOOL *Callback, ACCESS_MASK *Mask,
+             BOOL *Malformed)
+{
+    PBYTE End = (PBYTE)Header + Header->AceSize;
+    PBYTE Sid;
+
+    *Callback = FALSE;
+    *Malformed = FALSE;
     switch (Header->AceType)
     {
+        case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+        case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+            *Callback = TRUE;
+            /* fall through */
         case ACCESS_ALLOWED_ACE_TYPE:
         case ACCESS_DENIED_ACE_TYPE:
         {
             PACCESS_ALLOWED_ACE Ace = (PACCESS_ALLOWED_ACE)Header;
-            *Allow = (Header->AceType == ACCESS_ALLOWED_ACE_TYPE);
+
+            if (Header->AceSize < FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart))
+                goto Bad;
+            *Allow = (Header->AceType == ACCESS_ALLOWED_ACE_TYPE ||
+                      Header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
             *Mask = Ace->Mask;
-            return (PSID)&Ace->SidStart;
+            Sid = (PBYTE)&Ace->SidStart;
+            break;
         }
 
+        case ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+        case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+            *Callback = TRUE;
+            /* fall through */
         case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
         case ACCESS_DENIED_OBJECT_ACE_TYPE:
         {
-            /* object-specific ACEs apply to the whole object only when they name no object type */
             PACCESS_ALLOWED_OBJECT_ACE Ace = (PACCESS_ALLOWED_OBJECT_ACE)Header;
-            PBYTE Sid = (PBYTE)&Ace->ObjectType;
+
+            if (Header->AceSize < FIELD_OFFSET(ACCESS_ALLOWED_OBJECT_ACE, ObjectType))
+                goto Bad;
+            *Allow = (Header->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
+                      Header->AceType == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE);
+            *Mask = Ace->Mask;
+            Sid = (PBYTE)&Ace->ObjectType;
             if (Ace->Flags & ACE_OBJECT_TYPE_PRESENT)
-                return NULL;
+                Sid += sizeof(GUID);
             if (Ace->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT)
                 Sid += sizeof(GUID);
-            *Allow = (Header->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE);
-            *Mask = Ace->Mask;
-            return (PSID)Sid;
+            /*
+             * An object-specific ACE applies to the whole object only when it names no object type.
+             * Object type lists are not evaluated, so when the caller asks about some, an ACE that
+             * denies on one of them is taken to deny on the object.
+             */
+            if ((Ace->Flags & ACE_OBJECT_TYPE_PRESENT) && (*Allow || !HasObjectTypes))
+                return NULL;
+            break;
         }
 
         default:
             return NULL;
     }
+
+    if (!AuthzpSidFits(Sid, End))
+        goto Bad;
+    return (PSID)Sid;
+
+Bad:
+    *Malformed = TRUE;
+    return NULL;
 }
 
-/* evaluate the DACLs of the security descriptors in order, as AccessCheck does */
+/*
+ * Does a callback ACE apply? The resource manager's callback decides. With no callback, or when it
+ * fails, the condition cannot be settled: a deny ACE applies, an allow ACE does not.
+ */
+static BOOL
+AuthzpCallbackApplies(PAUTHZ_CLIENT_CONTEXT Ctx, PACE_HEADER Header, PAUTHZ_ACCESS_REQUEST Request, BOOL Allow)
+{
+    PAUTHZ_RESMAN ResMan = (PAUTHZ_RESMAN)Ctx->AuthzResourceManager;
+    BOOL Applicable = FALSE;
+
+    if (ResMan == NULL || ResMan->pfnAccessCheck == NULL ||
+        !ResMan->pfnAccessCheck((AUTHZ_CLIENT_CONTEXT_HANDLE)Ctx, Header, Request->OptionalArguments, &Applicable))
+    {
+        return !Allow;
+    }
+    return Applicable;
+}
+
+/*
+ * The rights the client's mandatory label takes away, as the kernel's check does: an unlabeled
+ * object is Medium with no-write-up, and READ_CONTROL and SYNCHRONIZE are never taken. An authz
+ * request carries no generic mapping, so which specific rights read, write or execute is not known:
+ * a policy that applies takes all of them.
+ */
+static ACCESS_MASK
+AuthzpMandatoryDenied(PAUTHZ_CLIENT_CONTEXT Ctx, PSECURITY_DESCRIPTOR Sd)
+{
+    DWORD ObjectRid = SECURITY_MANDATORY_MEDIUM_RID, Policy = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, i;
+    ACCESS_MASK Denied = 0;
+    BOOL Present = FALSE, Defaulted;
+    PACL Sacl = NULL;
+
+    if (!(Ctx->MandatoryPolicy & TOKEN_MANDATORY_POLICY_NO_WRITE_UP))
+        return 0;
+
+    if (GetSecurityDescriptorSacl(Sd, &Present, &Sacl, &Defaulted) && Present && Sacl != NULL)
+    {
+        for (i = 0; i < Sacl->AceCount; i++)
+        {
+            PSYSTEM_MANDATORY_LABEL_ACE Ace;
+            PBYTE Sid;
+
+            if (!GetAce(Sacl, i, (LPVOID *)&Ace))
+                break;
+            if (Ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (Ace->Header.AceFlags & INHERIT_ONLY_ACE))
+                continue;
+            Sid = (PBYTE)&Ace->SidStart;
+            if (Ace->Header.AceSize < FIELD_OFFSET(SYSTEM_MANDATORY_LABEL_ACE, SidStart) ||
+                !AuthzpSidFits(Sid, (PBYTE)Ace + Ace->Header.AceSize) ||
+                *GetSidSubAuthorityCount((PSID)Sid) == 0)
+            {
+                /* a label that cannot be read is taken to be the highest */
+                ObjectRid = MAXDWORD;
+                Policy = SYSTEM_MANDATORY_LABEL_VALID_MASK;
+                break;
+            }
+            ObjectRid = *GetSidSubAuthority((PSID)Sid, *GetSidSubAuthorityCount((PSID)Sid) - 1);
+            Policy = Ace->Mask & SYSTEM_MANDATORY_LABEL_VALID_MASK;
+            break;
+        }
+    }
+
+    if (Ctx->IntegrityRid >= ObjectRid)
+        return 0;
+
+    if (Policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP)
+        Denied |= GENERIC_WRITE | GENERIC_ALL | DELETE | WRITE_DAC | WRITE_OWNER | SPECIFIC_RIGHTS_ALL;
+    if (Policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP)
+        Denied |= GENERIC_READ | GENERIC_ALL | SPECIFIC_RIGHTS_ALL;
+    if (Policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
+        Denied |= GENERIC_EXECUTE | GENERIC_ALL | SPECIFIC_RIGHTS_ALL;
+    return Denied & ~(READ_CONTROL | SYNCHRONIZE);
+}
+
+/* evaluate the DACLs of the security descriptors in order for one SID list, as AccessCheck does */
 static DWORD
-AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
-            PSECURITY_DESCRIPTOR *Sds, DWORD SdCount, ACCESS_MASK *GrantedOut)
+AuthzpCheckPass(PAUTHZ_CLIENT_CONTEXT Ctx, DWORD SidSet, PAUTHZ_ACCESS_REQUEST Request,
+                PSECURITY_DESCRIPTOR *Sds, DWORD SdCount, ACCESS_MASK *GrantedOut)
 {
     ACCESS_MASK Desired = Request->DesiredAccess & ~MAXIMUM_ALLOWED;
     BOOL Maximum = (Request->DesiredAccess & MAXIMUM_ALLOWED) != 0;
+    BOOL HasObjectTypes = (Request->ObjectTypeList != NULL && Request->ObjectTypeListLength != 0);
     ACCESS_MASK Granted = 0, Denied = 0;
     const ACCESS_MASK All = STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL;
     PSID Owner = NULL;
@@ -599,6 +875,7 @@ AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
     PACL Dacl;
     DWORD s, i;
 
+    *GrantedOut = 0;
     GetSecurityDescriptorOwner(Sds[0], &Owner, &Defaulted);
 
     /* no DACL on the object: everything is allowed */
@@ -616,7 +893,7 @@ AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
         for (i = 0; i < Dacl->AceCount; i++)
         {
             PACE_HEADER Header;
-            BOOL Allow;
+            BOOL Allow, Callback, Malformed;
             ACCESS_MASK Mask;
             PSID Sid;
             BYTE OwnerRights[SECURITY_MAX_SID_SIZE];
@@ -624,13 +901,15 @@ AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
 
             if (!GetAce(Dacl, i, (LPVOID *)&Header) || (Header->AceFlags & INHERIT_ONLY_ACE))
                 continue;
-            Sid = AuthzpAceSid(Header, &Allow, &Mask);
+            Sid = AuthzpAceSid(Header, HasObjectTypes, &Allow, &Callback, &Mask, &Malformed);
+            if (Malformed)
+                return ERROR_INVALID_SECURITY_DESCR;
             if (Sid != NULL && CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, (PSID)OwnerRights, &Size) &&
                 EqualSid(Sid, (PSID)OwnerRights))
                 OwnerRightsAce = TRUE;
         }
     }
-    if (!OwnerRightsAce && Owner != NULL && AuthzpSidMatches(Ctx, Owner, NULL, NULL, FALSE))
+    if (!OwnerRightsAce && Owner != NULL && AuthzpSidMatches(Ctx, SidSet, Owner, NULL, NULL, FALSE))
         Granted |= READ_CONTROL | WRITE_DAC;
 
     for (s = 0; s < SdCount; s++)
@@ -640,14 +919,18 @@ AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
         for (i = 0; i < Dacl->AceCount; i++)
         {
             PACE_HEADER Header;
-            BOOL Allow;
+            BOOL Allow, Callback, Malformed;
             ACCESS_MASK Mask;
             PSID Sid;
 
             if (!GetAce(Dacl, i, (LPVOID *)&Header) || (Header->AceFlags & INHERIT_ONLY_ACE))
                 continue;
-            Sid = AuthzpAceSid(Header, &Allow, &Mask);
-            if (Sid == NULL || !AuthzpSidMatches(Ctx, Sid, Request->PrincipalSelfSid, Owner, !Allow))
+            Sid = AuthzpAceSid(Header, HasObjectTypes, &Allow, &Callback, &Mask, &Malformed);
+            if (Malformed)
+                return ERROR_INVALID_SECURITY_DESCR;
+            if (Sid == NULL || !AuthzpSidMatches(Ctx, SidSet, Sid, Request->PrincipalSelfSid, Owner, !Allow))
+                continue;
+            if (Callback && !AuthzpCallbackApplies(Ctx, Header, Request, Allow))
                 continue;
             if (Allow)
                 Granted |= Mask & ~Denied;
@@ -659,20 +942,47 @@ AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
     if (Maximum)
     {
         if ((Desired & ~Granted) || (Granted | Desired) == 0)
-        {
-            *GrantedOut = 0;
             return ERROR_ACCESS_DENIED;
-        }
         *GrantedOut = Granted | Desired;
         return ERROR_SUCCESS;
     }
 
     if (Desired & ~Granted)
-    {
-        *GrantedOut = 0;
         return ERROR_ACCESS_DENIED;
-    }
     *GrantedOut = Desired;
+    return ERROR_SUCCESS;
+}
+
+/*
+ * The client's groups decide first; a restricted client must also be allowed for its restricting
+ * SIDs and gets only what both passes allow. The mandatory label then takes away what it denies.
+ */
+static DWORD
+AuthzpCheck(PAUTHZ_CLIENT_CONTEXT Ctx, PAUTHZ_ACCESS_REQUEST Request,
+            PSECURITY_DESCRIPTOR *Sds, DWORD SdCount, ACCESS_MASK *GrantedOut)
+{
+    ACCESS_MASK Desired = Request->DesiredAccess & ~MAXIMUM_ALLOWED;
+    ACCESS_MASK MandatoryDenied = AuthzpMandatoryDenied(Ctx, Sds[0]);
+    ACCESS_MASK Granted = 0, Second = 0;
+    DWORD Error;
+
+    *GrantedOut = 0;
+    if (Desired & MandatoryDenied)
+        return ERROR_ACCESS_DENIED;
+
+    Error = AuthzpCheckPass(Ctx, AUTHZ_SID_SET_GROUPS, Request, Sds, SdCount, &Granted);
+    if (Error == ERROR_SUCCESS && Ctx->RestrictedSidCount != 0)
+    {
+        Error = AuthzpCheckPass(Ctx, AUTHZ_SID_SET_RESTRICTED, Request, Sds, SdCount, &Second);
+        Granted &= Second;
+    }
+    if (Error != ERROR_SUCCESS)
+        return Error;
+
+    Granted &= ~MandatoryDenied;
+    if (Granted == 0 && (Request->DesiredAccess & MAXIMUM_ALLOWED))
+        return ERROR_ACCESS_DENIED;
+    *GrantedOut = Granted;
     return ERROR_SUCCESS;
 }
 
@@ -723,7 +1033,7 @@ AuthzpCopySd(PSECURITY_DESCRIPTOR Sd)
 
 
 /*
- * @implemented (no auditing; callback ACEs and object type lists are not evaluated)
+ * @implemented (no auditing; object type lists are not evaluated)
  */
 AUTHZAPI
 BOOL
@@ -775,8 +1085,10 @@ AuthzAccessCheck(IN DWORD flags,
                                                    FIELD_OFFSET(AUTHZ_CHECK_RESULTS, Sd[SdCount]));
         if (Results != NULL)
         {
-            Results->ClientContext = AuthzClientContext;
-            for (i = 0; i < SdCount; i++)
+            /* a copy of the context: the caller may free its own before the results */
+            Results->ClientContext = AuthzpDuplicateContext(Ctx, &Ctx->ExpirationTime, Ctx->Luid,
+                                                            Ctx->DynamicGroupArgs);
+            for (i = 0; Results->ClientContext != NULL && i < SdCount; i++)
             {
                 Results->Sd[i] = AuthzpCopySd(Sds[i]);
                 if (Results->Sd[i] == NULL)
@@ -820,13 +1132,14 @@ AuthzCachedAccessCheck(IN DWORD Flags,
     ACCESS_MASK Granted;
     DWORD Error;
 
-    if (Results == NULL || pRequest == NULL || pReply == NULL || Results->SdCount == 0)
+    if (Results == NULL || pRequest == NULL || pReply == NULL || Results->SdCount == 0 ||
+        Results->ClientContext == NULL)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    Error = AuthzpCheck((PAUTHZ_CLIENT_CONTEXT)Results->ClientContext, pRequest, Results->Sd, Results->SdCount, &Granted);
+    Error = AuthzpCheck(Results->ClientContext, pRequest, Results->Sd, Results->SdCount, &Granted);
     AuthzpFillReply(pReply, Granted, Error);
     return TRUE;
 }
@@ -854,6 +1167,8 @@ AuthzFreeHandle(IN AUTHZ_ACCESS_CHECK_RESULTS_HANDLE AuthzHandle)
         if (Results->Sd[i] != NULL)
             LocalFree((HLOCAL)Results->Sd[i]);
     }
+    if (Results->ClientContext != NULL)
+        AuthzpFreeContext(Results->ClientContext);
     LocalFree((HLOCAL)Results);
     return TRUE;
 }
