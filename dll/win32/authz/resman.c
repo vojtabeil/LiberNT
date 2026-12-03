@@ -35,37 +35,55 @@ static BOOL
 AuthzpQueryToken(IN OUT PAUTHZ_RESMAN ResMan,
                  IN HANDLE hToken)
 {
-    TOKEN_USER User;
+    PTOKEN_USER User = NULL;
     TOKEN_STATISTICS Statistics;
-    DWORD BufLen;
+    DWORD BufLen = 0;
     PSID UserSid = NULL;
     BOOL Ret = FALSE;
 
-    /* query information about the user */
-    BufLen = sizeof(User);
-    Ret = GetTokenInformation(hToken,
-                              TokenUser,
-                              &User,
-                              BufLen,
-                              &BufLen);
-    if (Ret)
+    /* query information about the user: TOKEN_USER is followed by the SID, so ask for its size first */
+    if (!GetTokenInformation(hToken,
+                             TokenUser,
+                             NULL,
+                             0,
+                             &BufLen) &&
+        GetLastError() == ERROR_INSUFFICIENT_BUFFER)
     {
-        BufLen = GetLengthSid(User.User.Sid);
-        if (BufLen != 0)
-        {
-            UserSid = (PSID)LocalAlloc(LMEM_FIXED,
+        User = (PTOKEN_USER)LocalAlloc(LMEM_FIXED,
                                        BufLen);
-            if (UserSid != NULL)
-            {
-                CopyMemory(UserSid,
-                           User.User.Sid,
-                           BufLen);
-            }
-            else
-                Ret = FALSE;
+        if (User != NULL)
+        {
+            Ret = GetTokenInformation(hToken,
+                                      TokenUser,
+                                      User,
+                                      BufLen,
+                                      &BufLen);
         }
         else
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    }
+
+    if (Ret)
+    {
+        BufLen = GetLengthSid(User->User.Sid);
+        UserSid = (PSID)LocalAlloc(LMEM_FIXED,
+                                   BufLen);
+        if (UserSid != NULL)
+        {
+            CopyMemory(UserSid,
+                       User->User.Sid,
+                       BufLen);
+        }
+        else
+        {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             Ret = FALSE;
+        }
+    }
+
+    if (User != NULL)
+    {
+        LocalFree((HLOCAL)User);
     }
 
     if (Ret)
@@ -73,7 +91,7 @@ AuthzpQueryToken(IN OUT PAUTHZ_RESMAN ResMan,
         /* query general information */
         BufLen = sizeof(Statistics);
         Ret = GetTokenInformation(hToken,
-                                  TokenUser,
+                                  TokenStatistics,
                                   &Statistics,
                                   BufLen,
                                   &BufLen);
@@ -83,7 +101,6 @@ AuthzpQueryToken(IN OUT PAUTHZ_RESMAN ResMan,
     {
         ResMan->UserSid = UserSid;
         ResMan->AuthenticationId = Statistics.AuthenticationId;
-        Ret = TRUE;
     }
     else
     {
