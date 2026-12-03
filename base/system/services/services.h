@@ -58,6 +58,7 @@ typedef struct _SERVICE_IMAGE
     ULONG ImageSerial;
     BOOL bProcessWatched;
     BOOL bStopping;
+    BOOL bSharedProcess;    /* started for a SERVICE_WIN32_SHARE_PROCESS service: other ones may join it */
 } SERVICE_IMAGE, *PSERVICE_IMAGE;
 
 

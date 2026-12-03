@@ -292,7 +292,8 @@ ScmGetServiceImageByImagePath(LPWSTR lpImagePath)
         CurrentImage = CONTAINING_RECORD(ImageEntry,
                                          SERVICE_IMAGE,
                                          ImageListEntry);
-        if (!CurrentImage->bStopping && _wcsicmp(CurrentImage->pszImagePath, lpImagePath) == 0)
+        if (!CurrentImage->bStopping && CurrentImage->bSharedProcess &&
+            _wcsicmp(CurrentImage->pszImagePath, lpImagePath) == 0)
         {
             DPRINT("Found image: '%S'\n", CurrentImage->pszImagePath);
             return CurrentImage;
@@ -761,6 +762,7 @@ ScmCreateOrReferenceServiceImage(PSERVICE pService)
     DWORD dwRecordSize;
     LPWSTR pString;
     BOOL bSecurityService;
+    BOOL bSharedProcess;
 
     DPRINT("ScmCreateOrReferenceServiceImage(%p)\n", pService);
 
@@ -792,7 +794,10 @@ ScmCreateOrReferenceServiceImage(PSERVICE pService)
     DPRINT("ImagePath: '%wZ'\n", &ImagePath);
     DPRINT("ObjectName: '%wZ'\n", &ObjectName);
 
-    pServiceImage = ScmGetServiceImageByImagePath(ImagePath.Buffer);
+    /* As on Windows, a SERVICE_WIN32_OWN_PROCESS service always gets a process of its own, even when
+     * another service has the same image path; only share-process services run in a common one */
+    bSharedProcess = ((pService->Status.dwServiceType & ~SERVICE_INTERACTIVE_PROCESS) == SERVICE_WIN32_SHARE_PROCESS);
+    pServiceImage = bSharedProcess ? ScmGetServiceImageByImagePath(ImagePath.Buffer) : NULL;
     if (pServiceImage == NULL)
     {
         dwRecordSize = sizeof(SERVICE_IMAGE) +
@@ -813,6 +818,7 @@ ScmCreateOrReferenceServiceImage(PSERVICE pService)
         pServiceImage->hControlPipe = INVALID_HANDLE_VALUE;
         pServiceImage->hProcess = INVALID_HANDLE_VALUE;
         pServiceImage->ImageSerial = (ULONG)InterlockedIncrement(&ScmImageSerial);
+        pServiceImage->bSharedProcess = bSharedProcess;
 
         pString = (PWSTR)((INT_PTR)pServiceImage + sizeof(SERVICE_IMAGE));
 
