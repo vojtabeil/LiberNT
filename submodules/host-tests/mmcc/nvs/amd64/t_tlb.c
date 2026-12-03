@@ -17,6 +17,7 @@ typedef struct _TEST_CPU
 {
     ULONG64 Cr3, Cr4;
     ULONG64 PageFlushes, FullFlushes, NonGlobalFlushes, Cr3Writes, Cr4Writes, Invpcids, NonGlobalInvpcids, CpuidCalls;
+    ULONG64 HvFlushes;
     ULONG64 Pages[8];
     ULONG64 Pending[KE_MAXIMUM_PROCESSORS / 64];
     BOOLEAN Enabled;
@@ -223,6 +224,116 @@ VOID KiSendMemoryIpi(ULONG Word, ULONG64 Targets)
         __atomic_fetch_or(&Cpus[Target].Pending[CurrentCpu / 64], 1ULL << (CurrentCpu % 64), __ATOMIC_RELEASE);
         Targets &= Targets - 1;
     }
+}
+
+static ULONG HvRecommendations, HvNoInput, HvReentrant;
+static ULONG HvVp[KE_MAXIMUM_PROCESSORS];
+static ULONG64 HvInputs[KE_MAXIMUM_PROCESSORS][PAGE_SIZE / sizeof(ULONG64)] __attribute__((aligned(PAGE_SIZE)));
+static ULONG64 HvCalls, HvFailures, HvFailResult, HvInject, HvLastControl, HvLastFlags, HvLastEntry;
+static ULONG64 HvLastVps[MI_AMD64_HV_BANKS];
+
+ULONG MiAmd64TlbHvRecommendations(VOID) { return __atomic_load_n(&HvRecommendations, __ATOMIC_ACQUIRE); }
+
+ULONG MiAmd64TlbHvVpIndex(ULONG Cpu)
+{
+    CHECK(Cpu < KE_MAXIMUM_PROCESSORS);
+    return HvVp[Cpu];
+}
+
+PULONG64 MiAmd64TlbHvInput(ULONG Cpu)
+{
+    CHECK(Cpu == CurrentCpu && !Cpus[Cpu].Enabled);
+    return HvNoInput ? NULL : HvInputs[Cpu];
+}
+
+VOID MiAmd64TlbHvFailed(ULONG64 Result)
+{
+    CHECK(!Cpus[CurrentCpu].Enabled);
+    HvFailures++;
+    HvFailResult = Result;
+    __atomic_store_n(&HvRecommendations, 0, __ATOMIC_RELEASE);
+}
+
+static BOOLEAN HvVpInSet(ULONG Vp)
+{
+    return Vp < MI_AMD64_HV_MAXIMUM_VP && ((HvLastVps[Vp / 64] >> (Vp % 64)) & 1) != 0;
+}
+
+ULONG64 MiAmd64TlbHvCall(ULONG Cpu, ULONG64 Control)
+{
+    ULONG64 *Input = HvInputs[Cpu], *List, Flags, Remaining, Result;
+    ULONG Code = (ULONG)(Control & 0xFFFF), Header = (ULONG)((Control >> 17) & 0x3FF);
+    ULONG Reps = (ULONG)((Control >> 32) & 0xFFF), Start = (ULONG)((Control >> 48) & 0xFFF);
+    ULONG Index, Target, Slot;
+
+    CHECK(Cpu == CurrentCpu && !Cpus[Cpu].Enabled && Cpus[Cpu].Irql >= 12);
+    CHECK((Control & ((1ULL << 16) | (0x1FULL << 27) | (0xFULL << 44) | (0xFULL << 60))) == 0);
+    HvCalls++;
+    HvLastControl = Control;
+    if (HvReentrant)
+    {
+        HvReentrant = 0;
+        MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000007000ULL, PAGE_SIZE, MiTlbAllProcessors);
+        CHECK(!Cpus[Cpu].Enabled && Cpus[Cpu].Irql >= 12);
+    }
+    Flags = Input[1];
+    CHECK(Input[0] == 0);
+    CHECK((Flags & MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES) != 0);
+    CHECK((Flags & ~(MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES | MI_AMD64_HV_FLUSH_NON_GLOBAL_ONLY)) == 0);
+    memset(HvLastVps, 0, sizeof(HvLastVps));
+    if (Code == MI_AMD64_HV_CALL_FLUSH_SPACE || Code == MI_AMD64_HV_CALL_FLUSH_LIST)
+    {
+        CHECK(Header == 0);
+        HvLastVps[0] = Input[2];
+        List = &Input[3];
+    }
+    else
+    {
+        CHECK(Code == MI_AMD64_HV_CALL_FLUSH_SPACE_EX || Code == MI_AMD64_HV_CALL_FLUSH_LIST_EX);
+        CHECK(Input[2] == MI_AMD64_HV_VP_SET_SPARSE);
+        CHECK((ULONG)__builtin_popcountll(Input[3]) == Header);
+        for (Index = 0, Remaining = Input[3]; Remaining != 0; Remaining &= Remaining - 1, Index++)
+            HvLastVps[__builtin_ctzll(Remaining)] = Input[4 + Index];
+        List = &Input[4 + Header];
+    }
+    if (Code == MI_AMD64_HV_CALL_FLUSH_SPACE || Code == MI_AMD64_HV_CALL_FLUSH_SPACE_EX)
+        CHECK(Reps == 0 && Start == 0);
+    else
+        CHECK(Reps != 0 && Start < Reps && (Flags & MI_AMD64_HV_FLUSH_NON_GLOBAL_ONLY) == 0);
+    HvLastFlags = Flags;
+    HvLastEntry = Reps != 0 ? List[0] : 0;
+    if (HvInject != 0)
+    {
+        Result = HvInject;
+        HvInject = 0;
+        return Result;
+    }
+    for (Target = 0; Target < KE_MAXIMUM_PROCESSORS; Target++)
+    {
+        if (!HvVpInSet(HvVp[Target]))
+            continue;
+        Cpus[Target].HvFlushes++;
+        for (Slot = 0; Slot < RTL_NUMBER_OF(Cpus[Target].Pages); Slot++)
+        {
+            ULONG64 Page = Cpus[Target].Pages[Slot];
+            if (Page == 0)
+                continue;
+            if (Reps == 0)
+            {
+                if (!(Flags & MI_AMD64_HV_FLUSH_NON_GLOBAL_ONLY) || Page < MI_AMD64_USER_END)
+                    Cpus[Target].Pages[Slot] = 0;
+                continue;
+            }
+            for (Index = Start; Index < Reps; Index++)
+            {
+                ULONG64 Base = List[Index] & ~(ULONG64)(PAGE_SIZE - 1);
+                ULONG64 Count = (List[Index] & (PAGE_SIZE - 1)) + 1;
+                if (Page >= Base && Page - Base < Count * PAGE_SIZE)
+                    Cpus[Target].Pages[Slot] = 0;
+            }
+        }
+    }
+    return (ULONG64)Reps << 32;
 }
 
 VOID MiAmd64TlbPoll(VOID)
@@ -619,6 +730,173 @@ static VOID WideCase(VOID)
     ActiveSet[1] = 0;
 }
 
+static VOID HvSeed(ULONG Cpu)
+{
+    SeedCpu(Cpu);
+    memset(Cpus[Cpu].Pending, 0, sizeof(Cpus[Cpu].Pending));
+    memset(Cpus[Cpu].Pages, 0, sizeof(Cpus[Cpu].Pages));
+    Cpus[Cpu].Pages[0] = 0xffff800000001000ULL;
+    Cpus[Cpu].Pages[1] = 0xffff800000002000ULL;
+    Cpus[Cpu].Pages[2] = 0x2000;
+    Cpus[Cpu].Pages[3] = 0x7ff00000ULL;
+    Cpus[Cpu].Pages[4] = 0xffff800000007000ULL;
+}
+
+#define HV_CODE() (HvLastControl & 0xFFFF)
+#define HV_HEADER() ((HvLastControl >> 17) & 0x3FF)
+#define HV_REPS() ((HvLastControl >> 32) & 0xFFF)
+#define HV_WIDE_CPUS 70
+
+static VOID HvCases(VOID)
+{
+    pthread_t Threads[HV_WIDE_CPUS];
+    ULONG64 Ipi = Ipis, Calls, Before;
+    ULONG Cpu;
+
+    TlbWords = 1;
+    ActiveSet[1] = 0;
+    ActiveCpus = 0xf;
+    for (Cpu = 0; Cpu < KE_MAXIMUM_PROCESSORS; Cpu++)
+        HvVp[Cpu] = Cpu + 10;
+    for (Cpu = 0; Cpu < 4; Cpu++)
+        HvSeed(Cpu);
+    CurrentCpu = 0;
+    HvRecommendations = MI_AMD64_HV_REMOTE_FLUSH_RECOMMENDED;
+
+    for (Cpu = 0; Cpu < 4; Cpu++)
+        Cpus[Cpu].HvFlushes = Cpus[Cpu].PageFlushes = 0;
+    Before = Cpus[0].PageFlushes;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000001000ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(Ipis == Ipi && HvCalls == 1);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_LIST && HV_REPS() == 1 && HV_HEADER() == 0);
+    CHECK(HvLastVps[0] == (0x7ULL << 11) && HvLastFlags == MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES);
+    CHECK(HvLastEntry == 0xffff800000001000ULL);
+    CHECK(Cpus[0].PageFlushes == Before + 1 && Cpus[0].HvFlushes == 0);
+    CHECK(Cpus[0].Enabled && Cpus[0].Irql == 0);
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        CHECK(Cpus[Cpu].Pages[0] == 0 && Cpus[Cpu].Pages[1] != 0 && Cpus[Cpu].HvFlushes == 1 &&
+              Cpus[Cpu].PageFlushes == 0);
+
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000001800ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_LIST && HvLastEntry == (0xffff800000001000ULL | 1));
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        CHECK(Cpus[Cpu].Pages[1] == 0 && Cpus[Cpu].Pages[4] != 0 && Cpus[Cpu].Pages[2] != 0);
+
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0x1000, 64 * PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_SPACE && HV_REPS() == 0);
+    CHECK(HvLastFlags == (MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES | MI_AMD64_HV_FLUSH_NON_GLOBAL_ONLY));
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        CHECK(Cpus[Cpu].Pages[2] == 0 && Cpus[Cpu].Pages[3] == 0 && Cpus[Cpu].Pages[4] != 0);
+
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000000000ULL, 65 * PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_SPACE && HvLastFlags == MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES);
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        CHECK(Cpus[Cpu].Pages[4] == 0);
+
+    for (Cpu = 0; Cpu < 4; Cpu++)
+        HvSeed(Cpu);
+    Calls = HvCalls;
+    KeFlushEntireTb(FALSE, TRUE);
+    CHECK(HvCalls == Calls + 1 && HV_CODE() == MI_AMD64_HV_CALL_FLUSH_SPACE);
+    CHECK(HvLastFlags == MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES && HvLastVps[0] == (0x7ULL << 11));
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        CHECK(Cpus[Cpu].Pages[0] == 0 && Cpus[Cpu].Pages[4] == 0);
+
+    for (Cpu = 0; Cpu < 4; Cpu++)
+        HvSeed(Cpu);
+    MiArchTlbInvalidateProcessors(0x7ff00000ULL, 1, 1ULL << 2);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_LIST && HvLastVps[0] == (1ULL << 12));
+    CHECK(Cpus[2].Pages[3] == 0 && Cpus[1].Pages[3] != 0 && Cpus[3].Pages[3] != 0);
+    Calls = HvCalls;
+    MiArchTlbInvalidateProcessors(0x7ff00000ULL, 1, 1ULL << 0);
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000001000ULL, PAGE_SIZE, MiTlbLocal);
+    MiAmd64FlushTargets(1ULL << 6, 0x12345000, 1);
+    CHECK(HvCalls == Calls);
+
+    HvRecommendations = MI_AMD64_HV_REMOTE_FLUSH_RECOMMENDED | MI_AMD64_HV_LOCAL_FLUSH_RECOMMENDED;
+    Before = Cpus[0].PageFlushes;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000002000ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HvLastVps[0] == (0xfULL << 10) && Cpus[0].PageFlushes == Before && Cpus[0].Pages[1] == 0);
+    MiAmd64FlushTargets(1ULL << 3, 0xffff800000007000ULL, 1);
+    CHECK(HvLastVps[0] == (1ULL << 13) && Cpus[0].PageFlushes == Before && Cpus[3].Pages[4] == 0);
+    CHECK(Cpus[0].Pages[4] != 0);
+    CHECK(Ipis == Ipi && HvFailures == 0);
+
+    TlbWords = 2;
+    ActiveSet[0] = ~0ULL;
+    ActiveSet[1] = (1ULL << (HV_WIDE_CPUS - 64)) - 1;
+    for (Cpu = 0; Cpu < HV_WIDE_CPUS; Cpu++)
+    {
+        HvSeed(Cpu);
+        HvVp[Cpu] = Cpu < 64 ? Cpu : Cpu + 128;
+    }
+    HvRecommendations = MI_AMD64_HV_REMOTE_FLUSH_RECOMMENDED | MI_AMD64_HV_EX_PROCESSOR_MASKS_RECOMMENDED;
+    Before = Cpus[0].PageFlushes;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000001000ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_LIST_EX && HV_HEADER() == 2 && HV_REPS() == 1);
+    CHECK(HvLastVps[0] == ~1ULL && HvLastVps[1] == 0 && HvLastVps[2] == 0 && HvLastVps[3] == 0x3fULL);
+    CHECK(HvInputs[0][3] == 0x9 && HvInputs[0][6] == (0xffff800000001000ULL));
+    CHECK(Cpus[0].PageFlushes == Before + 1);
+    for (Cpu = 1; Cpu < HV_WIDE_CPUS; Cpu++)
+        CHECK(Cpus[Cpu].Pages[0] == 0 && Cpus[Cpu].Pages[1] != 0);
+    KeFlushEntireTb(FALSE, TRUE);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_SPACE_EX && HV_HEADER() == 2 && HV_REPS() == 0);
+    for (Cpu = 1; Cpu < HV_WIDE_CPUS; Cpu++)
+        CHECK(Cpus[Cpu].Pages[4] == 0);
+    for (Cpu = 0; Cpu < HV_WIDE_CPUS; Cpu++)
+        HvVp[Cpu] = Cpu + 64;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0x2000, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HV_CODE() == MI_AMD64_HV_CALL_FLUSH_LIST_EX && HV_HEADER() == 2);
+    CHECK(HvLastVps[0] == 0 && HvLastVps[1] == ~1ULL && HvLastVps[2] == 0x3fULL);
+    CHECK(Ipis == Ipi && HvFailures == 0);
+
+    for (Cpu = 0; Cpu < HV_WIDE_CPUS; Cpu++)
+    {
+        HvSeed(Cpu);
+        HvVp[Cpu] = Cpu < 64 ? Cpu : Cpu + 128;
+    }
+    Finished = 0;
+    for (Cpu = 1; Cpu < HV_WIDE_CPUS; Cpu++)
+        CHECK(pthread_create(&Threads[Cpu], NULL, TargetPoller, (PVOID)(ULONG_PTR)Cpu) == 0);
+    CurrentCpu = 0;
+    Calls = HvCalls;
+    HvRecommendations = MI_AMD64_HV_REMOTE_FLUSH_RECOMMENDED;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000001000ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HvCalls == Calls && Ipis == Ipi + 2);
+    HvRecommendations = MI_AMD64_HV_REMOTE_FLUSH_RECOMMENDED | MI_AMD64_HV_EX_PROCESSOR_MASKS_RECOMMENDED;
+    HvVp[69] = MI_AMD64_HV_MAXIMUM_VP;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000002000ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HvCalls == Calls && Ipis == Ipi + 4);
+    HvVp[69] = 69 + 128;
+    HvNoInput = 1;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0x2000, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HvCalls == Calls && Ipis == Ipi + 6);
+    HvNoInput = 0;
+    HvReentrant = 1;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0x7ff00000ULL, PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HvCalls == Calls + 1 && Ipis == Ipi + 8 && HvFailures == 0 && HvReentrant == 0);
+    HvInject = 5;
+    MiArchInvalidateTlbRange((PVOID)(ULONG_PTR)0xffff800000001000ULL, 2 * PAGE_SIZE, MiTlbAllProcessors);
+    CHECK(HvCalls == Calls + 2 && Ipis == Ipi + 10 && HvFailures == 1 && HvFailResult == 5);
+    CHECK(MiAmd64TlbHvRecommendations() == 0);
+    KeFlushEntireTb(FALSE, TRUE);
+    CHECK(HvCalls == Calls + 2 && Ipis == Ipi + 12);
+    __atomic_store_n(&Finished, 1, __ATOMIC_RELEASE);
+    for (Cpu = 1; Cpu < HV_WIDE_CPUS; Cpu++)
+        CHECK(pthread_join(Threads[Cpu], NULL) == 0);
+    for (Cpu = 0; Cpu < HV_WIDE_CPUS; Cpu++)
+    {
+        ULONG Slot;
+        CHECK(Cpus[Cpu].Pending[0] == 0 && Cpus[Cpu].Pending[1] == 0);
+        for (Slot = 0; Slot < RTL_NUMBER_OF(Cpus[Cpu].Pages); Slot++)
+            CHECK(Cpus[Cpu].Pages[Slot] == 0);
+    }
+
+    HvRecommendations = 0;
+    TlbWords = 1;
+    ActiveSet[0] = ActiveSet[1] = 0;
+}
+
 int main(void)
 {
     ULONG Cpu;
@@ -637,6 +915,7 @@ int main(void)
     SmpCase(4);
     SmpCase(8);
     WideCase();
+    HvCases();
     printf("AMD64 TLB: %u checks, %u failures, %llu IPI batches\n", Checks, Failures, Ipis);
     return Failures != 0;
 }

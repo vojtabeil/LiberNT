@@ -40,6 +40,7 @@ typedef ULONG64 MI_AMD64_TLB_SET[MI_AMD64_TLB_WORDS];
 static MI_AMD64_TLB_MESSAGE *MiAmd64TlbRows[KE_MAXIMUM_PROCESSORS];
 static ULONG64 MiAmd64TlbGeneration[KE_MAXIMUM_PROCESSORS];
 static ULONG MiAmd64TlbFeatures[KE_MAXIMUM_PROCESSORS];
+static BOOLEAN MiAmd64HvBusy[KE_MAXIMUM_PROCESSORS];
 volatile LONG KiTbFlushTimeStamp;
 
 static
@@ -270,6 +271,120 @@ MiAmd64TlbWaitCompleted(ULONG Source, ULONG64 *Targets, ULONG64 Generation)
 }
 
 static
+BOOLEAN
+MiAmd64HvAddProcessor(ULONG Cpu, ULONG64 *Banks, ULONG64 *ValidBanks)
+{
+    ULONG Vp = MiAmd64TlbHvVpIndex(Cpu);
+
+    if (Vp >= MI_AMD64_HV_MAXIMUM_VP)
+        return FALSE;
+    Banks[Vp / 64] |= 1ULL << (Vp % 64);
+    *ValidBanks |= 1ULL << (Vp / 64);
+    return TRUE;
+}
+
+static
+BOOLEAN
+MiAmd64HvFlush(ULONG Cpu, const ULONG64 *Remote, ULONG Words, BOOLEAN *IncludeSelf, ULONG64 Address, ULONG64 Pages)
+{
+    ULONG Recommendations = MiAmd64TlbHvRecommendations();
+    ULONG64 Banks[MI_AMD64_HV_BANKS];
+    ULONG64 ValidBanks = 0, Control, Result, Remaining, Reps = 0, Started = 0, Completed;
+    ULONG64 *Input;
+    ULONG Word, Bank, Header;
+    BOOLEAN Enabled, Self, List, Flushed = FALSE;
+
+    MI_ASSERT(Cpu < KE_MAXIMUM_PROCESSORS && Words != 0 && Words <= MI_AMD64_TLB_WORDS);
+    if (!(Recommendations & MI_AMD64_HV_REMOTE_FLUSH_RECOMMENDED))
+        return FALSE;
+
+    Self = *IncludeSelf && (Recommendations & MI_AMD64_HV_LOCAL_FLUSH_RECOMMENDED) != 0;
+    List = Pages != 0 && Pages != MI_AMD64_TLB_NON_GLOBAL;
+    MI_ASSERT(!List || (Pages <= MI_AMD64_HV_REP_MASK + 1 && (Address & (PAGE_SIZE - 1)) == 0));
+
+    Enabled = MiAmd64TlbDisableInterrupts();
+    Input = MiAmd64TlbHvInput(Cpu);
+    if (Input == NULL || MiAmd64HvBusy[Cpu])
+    {
+        MiAmd64TlbRestoreInterrupts(Enabled);
+        return FALSE;
+    }
+    MiAmd64HvBusy[Cpu] = TRUE;
+
+    for (Bank = 0; Bank < MI_AMD64_HV_BANKS; Bank++)
+        Banks[Bank] = 0;
+    for (Word = 0; Word < Words; Word++)
+    {
+        for (Remaining = Remote[Word]; Remaining != 0; Remaining &= Remaining - 1)
+        {
+            if (!MiAmd64HvAddProcessor(Word * 64 + MI_AMD64_CTZ64(Remaining), Banks, &ValidBanks))
+                goto Release;
+        }
+    }
+    if (Self && !MiAmd64HvAddProcessor(Cpu, Banks, &ValidBanks))
+        goto Release;
+    MI_ASSERT(ValidBanks != 0);
+
+    Input[0] = 0;
+    Input[1] = MI_AMD64_HV_FLUSH_ALL_ADDRESS_SPACES |
+               (Pages == MI_AMD64_TLB_NON_GLOBAL ? MI_AMD64_HV_FLUSH_NON_GLOBAL_ONLY : 0);
+    if (ValidBanks == 1)
+    {
+        Input[2] = Banks[0];
+        Header = 3;
+        Control = List ? MI_AMD64_HV_CALL_FLUSH_LIST : MI_AMD64_HV_CALL_FLUSH_SPACE;
+    }
+    else if (Recommendations & MI_AMD64_HV_EX_PROCESSOR_MASKS_RECOMMENDED)
+    {
+        Input[2] = MI_AMD64_HV_VP_SET_SPARSE;
+        Input[3] = ValidBanks;
+        Header = 4;
+        for (Remaining = ValidBanks; Remaining != 0; Remaining &= Remaining - 1)
+            Input[Header++] = Banks[MI_AMD64_CTZ64(Remaining)];
+        Control = (List ? MI_AMD64_HV_CALL_FLUSH_LIST_EX : MI_AMD64_HV_CALL_FLUSH_SPACE_EX) |
+                  ((ULONG64)(Header - 4) << MI_AMD64_HV_VARIABLE_HEADER_SHIFT);
+    }
+    else
+    {
+        goto Release;
+    }
+
+    if (List)
+    {
+        Input[Header] = Address | (Pages - 1);
+        Reps = 1;
+        Control |= Reps << MI_AMD64_HV_REP_COUNT_SHIFT;
+    }
+
+    for (;;)
+    {
+        Result = MiAmd64TlbHvCall(Cpu, Control);
+        if ((Result & MI_AMD64_HV_STATUS_MASK) != 0)
+            break;
+        Completed = (Result >> MI_AMD64_HV_REP_COUNT_SHIFT) & MI_AMD64_HV_REP_MASK;
+        if (Completed >= Reps)
+        {
+            Flushed = TRUE;
+            break;
+        }
+        if (Completed <= Started)
+            break;
+        Started = Completed;
+        Control = (Control & ~(MI_AMD64_HV_REP_MASK << MI_AMD64_HV_REP_START_SHIFT)) |
+                  (Started << MI_AMD64_HV_REP_START_SHIFT);
+    }
+    if (!Flushed)
+        MiAmd64TlbHvFailed(Result);
+
+Release:
+    MiAmd64HvBusy[Cpu] = FALSE;
+    MiAmd64TlbRestoreInterrupts(Enabled);
+    if (Flushed && Self)
+        *IncludeSelf = FALSE;
+    return Flushed;
+}
+
+static
 VOID
 MiAmd64ShootDown(const ULONG64 *Targets, BOOLEAN AllActive, BOOLEAN IncludeSelf, ULONG64 Address, ULONG64 Pages)
 {
@@ -304,6 +419,13 @@ MiAmd64ShootDown(const ULONG64 *Targets, BOOLEAN AllActive, BOOLEAN IncludeSelf,
              (Pages != 0 && (Pages - 1 > (~Address >> PAGE_SHIFT) ||
                             !MiAmd64CanonicalAddress(Address + ((Pages - 1) << PAGE_SHIFT)))))
         Pages = 0;
+    if (AnyRemote && MiAmd64HvFlush(Cpu, Remote, Words, &IncludeSelf, Address, Pages))
+    {
+        if (IncludeSelf)
+            MiAmd64FlushLocal(Address, Pages);
+        MiAmd64TlbLowerIrql(Previous);
+        return;
+    }
     if (AnyRemote)
     {
         Generation = MiAmd64TlbGeneration[Cpu] + 1;

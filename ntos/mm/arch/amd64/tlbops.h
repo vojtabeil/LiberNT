@@ -26,6 +26,11 @@ FORCEINLINE VOID MiAmd64TlbWriteCr4(ULONG64 Value) { __writecr4(Value); }
 FORCEINLINE VOID MiAmd64TlbPage(ULONG64 Address) { __invlpg((PVOID)(ULONG_PTR)Address); }
 FORCEINLINE VOID MiAmd64TlbCpuid(int Registers[4], int Leaf) { __cpuidex(Registers, Leaf, 0); }
 FORCEINLINE VOID MiAmd64TlbPause(VOID) { YieldProcessor(); }
+FORCEINLINE ULONG MiAmd64TlbHvRecommendations(VOID) { return KiHvQueryTbFlushRecommendations(); }
+FORCEINLINE ULONG MiAmd64TlbHvVpIndex(ULONG Cpu) { return KiHvQueryVpIndex(Cpu); }
+FORCEINLINE PULONG64 MiAmd64TlbHvInput(ULONG Cpu) { return KiHvQueryHypercallInput(Cpu); }
+FORCEINLINE ULONG64 MiAmd64TlbHvCall(ULONG Cpu, ULONG64 Control) { return KiHvFlushHypercall(Cpu, Control); }
+FORCEINLINE VOID MiAmd64TlbHvFailed(ULONG64 Result) { KiHvStopTbFlushHypercalls(Result); }
 FORCEINLINE BOOLEAN MiAmd64TlbWatchdogEnabled(VOID) { return !KiRelaxedTiming && !KeBugCheckActive && !KdEnteredDebugger; }
 FORCEINLINE BOOLEAN MiAmd64TlbWatchdogFreezeActive(VOID) { return KiIsFreezeActive(); }
 FORCEINLINE ULONG64 MiAmd64TlbWatchdogEpoch(VOID) { return KiQueryFreezeEpoch(); }
