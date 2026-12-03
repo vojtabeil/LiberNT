@@ -2898,12 +2898,16 @@ ScmIsDeferredDuringSetup(
 
 /*
  * Whether a service should wait for its dependencies before it is started at boot: one of them is
- * still starting, or is itself an automatic service that has not been started yet.
+ * still starting, or is itself an automatic service that this pass (InGroup, as for
+ * ScmAutoStartUngroupedServices) has yet to start. An automatic dependency that only a later pass
+ * would start is no reason to wait: nothing starts it meanwhile, so the service is started now and
+ * ScmStartDependencies starts the dependency first.
  */
 static
 BOOL
 ScmAutoStartDependenciesPending(
-    _In_ PSERVICE Service)
+    _In_ PSERVICE Service,
+    _In_ BOOL InGroup)
 {
     PSERVICE Dependency;
     LPWSTR lpServices = NULL;
@@ -2926,7 +2930,8 @@ ScmAutoStartDependenciesPending(
         if (Dependency->Status.dwCurrentState == SERVICE_START_PENDING ||
             (Dependency->Status.dwCurrentState == SERVICE_STOPPED &&
              Dependency->dwStartType == SERVICE_AUTO_START &&
-             Dependency->ServiceVisited == FALSE))
+             Dependency->ServiceVisited == FALSE &&
+             (Dependency->lpGroup != NULL) == InGroup))
         {
             bPending = TRUE;
             break;
@@ -2954,11 +2959,17 @@ ScmAutoStartUngroupedServices(
     BOOL bDeferred, bStarted, bForce = FALSE;
     ULONGLONG Deadline = 0;
     ULONGLONG Now;
+    ULONG ChangeCount;
 
     for (;;)
     {
         bDeferred = FALSE;
         bStarted = FALSE;
+
+        /* The states are read below without the lock: a change from here on must not be slept through */
+        EnterCriticalSection(&ScmStatusChangeLock);
+        ChangeCount = ScmStatusChangeCount;
+        LeaveCriticalSection(&ScmStatusChangeLock);
 
         ServiceEntry = ServiceListHead.Flink;
         while (ServiceEntry != &ServiceListHead)
@@ -2971,7 +2982,7 @@ ScmAutoStartUngroupedServices(
                 (CurrentService->ServiceVisited != FALSE))
                 continue;
 
-            if (!bForce && ScmAutoStartDependenciesPending(CurrentService))
+            if (!bForce && ScmAutoStartDependenciesPending(CurrentService, InGroup))
             {
                 bDeferred = TRUE;
                 continue;
@@ -3003,7 +3014,8 @@ ScmAutoStartUngroupedServices(
             continue;
         }
         EnterCriticalSection(&ScmStatusChangeLock);
-        SleepConditionVariableCS(&ScmStatusChanged, &ScmStatusChangeLock, (DWORD)(Deadline - Now));
+        if (ScmStatusChangeCount == ChangeCount)
+            SleepConditionVariableCS(&ScmStatusChanged, &ScmStatusChangeLock, (DWORD)(Deadline - Now));
         LeaveCriticalSection(&ScmStatusChangeLock);
     }
 }

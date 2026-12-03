@@ -121,6 +121,8 @@ static CRITICAL_SECTION ScmNotifyLock;
 static LIST_ENTRY ScmManagerHandleList = { &ScmManagerHandleList, &ScmManagerHandleList };
 CRITICAL_SECTION ScmStatusChangeLock;
 CONDITION_VARIABLE ScmStatusChanged;
+/* Counts the status changes; read and written under ScmStatusChangeLock */
+ULONG ScmStatusChangeCount;
 
 /* FUNCTIONS ***************************************************************/
 
@@ -328,6 +330,7 @@ ScmNotifyServiceStatus(PSERVICE lpService)
     dwMask = 1 << (lpService->Status.dwCurrentState - SERVICE_STOPPED);
 
     EnterCriticalSection(&ScmStatusChangeLock);
+    ScmStatusChangeCount++;
     WakeAllConditionVariable(&ScmStatusChanged);
     LeaveCriticalSection(&ScmStatusChangeLock);
 

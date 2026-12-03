@@ -315,6 +315,7 @@ VOID ScmInitServiceNotify(VOID);
 VOID ScmNotifyServiceStatus(PSERVICE lpService);
 extern CRITICAL_SECTION ScmStatusChangeLock;
 extern CONDITION_VARIABLE ScmStatusChanged;
+extern ULONG ScmStatusChangeCount;
 DWORD ScmReadFailureActions(HKEY hServiceKey,
                             PSERVICE_FAILURE_ACTIONS_VALUE *lpValue,
                             LPDWORD lpActionCount);
