@@ -8,7 +8,9 @@
 #include <ntddk.h>
 #include <storport.h>
 #include <ntddstor.h>
+#include <ntstrsafe.h>
 #include <vmbusapi.h>
+#include <libernt/drivers/hvide.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -74,11 +76,28 @@ typedef struct _STORVSC_SRB_EXTENSION
     ULONG64 Pfns[STORVSC_MAX_PFNS];
 } STORVSC_SRB_EXTENSION, *PSTORVSC_SRB_EXTENSION;
 
+/* Offsets in the QUERY_PROPERTIES completion */
+#define VSTOR_OFFSET_PROPERTY_PATH   14
+#define VSTOR_OFFSET_PROPERTY_TARGET 15
+
+static const GUID StorvscIdeInterface =
+    { 0x32412632, 0x86cb, 0x44a2, { 0x9b, 0x5c, 0x50, 0xd1, 0x41, 0x73, 0x54, 0xf5 } };
+
 typedef struct _STORVSC_EXTENSION
 {
     PVMBUS_CHANNEL Channel;
     BOOLEAN Open;
     BOOLEAN Ready;
+
+    /*
+     * An IDE accelerator channel carries the one disk at its emulated
+     * location. The disk is reported at address 0:0:0 and addressed on
+     * the channel by its device number on the IDE controller.
+     */
+    BOOLEAN Ide;
+    BOOLEAN IdeExposed;
+    UCHAR IdeTarget;
+    ULONG IdeController;
     USHORT Version;
     ULONG MaxTransfer;
     KEVENT ControlEvent;
@@ -193,6 +212,14 @@ StorvscCompleteSrb(
 
     if (SRB_STATUS(SrbStatus) == SRB_STATUS_SUCCESS && Underrun)
         SrbStatus = SRB_STATUS_DATA_OVERRUN | (SrbStatus & (SRB_STATUS_QUEUE_FROZEN | SRB_STATUS_AUTOSENSE_VALID));
+
+    /* CD and DVD drives stay on the emulated IDE controller */
+    if (Extension->Ide && Srb->Cdb[0] == SCSIOP_INQUIRY && !(Srb->Cdb[1] & 0x01 /* EVPD */) &&
+        SRB_STATUS(SrbStatus) == SRB_STATUS_SUCCESS && Srb->DataBuffer != NULL && Srb->DataTransferLength != 0 &&
+        (((PUCHAR)Srb->DataBuffer)[0] & 0x1F) != DIRECT_ACCESS_DEVICE)
+    {
+        SrbStatus = SRB_STATUS_SELECTION_TIMEOUT;
+    }
 
     Srb->SrbStatus = SrbStatus;
     StorPortNotification(RequestComplete, Extension, Srb);
@@ -309,6 +336,11 @@ StorvscConnect(
         MaxTransfer = StorvscGet32(Extension->ControlResponse, VSTOR_OFFSET_MAX_TRANSFER);
         if (MaxTransfer >= PAGE_SIZE)
             Extension->MaxTransfer = min(MaxTransfer, (ULONG)STORVSC_MAX_TRANSFER) & ~(PAGE_SIZE - 1);
+
+        DbgPrint("STORVSC: %s channel, protocol 0x%04x, host maximum transfer %lu, path %u target %u\n",
+                 Extension->Ide ? "IDE" : "SCSI", Extension->Version, MaxTransfer,
+                 Extension->ControlResponse[VSTOR_OFFSET_PROPERTY_PATH],
+                 Extension->ControlResponse[VSTOR_OFFSET_PROPERTY_TARGET]);
     }
 
     Status = StorvscControl(Extension, VSTOR_OP_END_INITIALIZATION, NULL, 0);
@@ -320,6 +352,62 @@ StorvscConnect(
 
     Extension->Ready = TRUE;
     return STATUS_SUCCESS;
+}
+
+static
+BOOLEAN
+StorvscQueryDword(
+    _In_ PCWSTR KeyPath,
+    _In_ PCWSTR ValueName,
+    _Out_ PULONG Value)
+{
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION Info = (PVOID)Buffer;
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    UNICODE_STRING Name;
+    HANDLE KeyHandle;
+    ULONG Length;
+    NTSTATUS Status;
+
+    RtlInitUnicodeString(&Name, KeyPath);
+    InitializeObjectAttributes(&ObjectAttributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwOpenKey(&KeyHandle, KEY_QUERY_VALUE, &ObjectAttributes);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+
+    RtlInitUnicodeString(&Name, ValueName);
+    Status = ZwQueryValueKey(KeyHandle, &Name, KeyValuePartialInformation, Info, sizeof(Buffer), &Length);
+    ZwClose(KeyHandle);
+    if (!NT_SUCCESS(Status) || Info->Type != REG_DWORD || Info->DataLength != sizeof(ULONG))
+        return FALSE;
+
+    *Value = *(PULONG)Info->Data;
+    return TRUE;
+}
+
+/*
+ * Report the disk of an IDE accelerator channel only when the emulated IDE
+ * controller left it to us on this boot (see hvide.h).
+ */
+static
+BOOLEAN
+StorvscIdeExposed(
+    _In_ ULONG Controller,
+    _In_ ULONG Device)
+{
+    WCHAR ValueName[32];
+    ULONG Value;
+
+    if (StorvscQueryDword(HVIDE_PARAMETERS_KEY, HVIDE_SYNTHETIC_VALUE, &Value) && Value == 0)
+        return FALSE;
+
+    if (!NT_SUCCESS(RtlStringCchPrintfW(ValueName, RTL_NUMBER_OF(ValueName), HVIDE_EMULATED_VALUE_FORMAT,
+                                        Controller, Device)))
+    {
+        return FALSE;
+    }
+
+    return !StorvscQueryDword(HVIDE_EMULATED_KEY, ValueName, &Value);
 }
 
 static
@@ -337,6 +425,8 @@ StorvscFindAdapter(
     PVOID AdapterDevice = NULL;
     PVOID PhysicalDevice = NULL;
     PVOID LowerDevice = NULL;
+    GUID Interface;
+    GUID Instance;
     NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(HwContext);
@@ -357,6 +447,22 @@ StorvscFindAdapter(
     if (Extension->Channel == NULL)
         return SP_RETURN_NOT_FOUND;
 
+    VmbChannelGetInterfaceType(Extension->Channel, &Interface);
+    if (IsEqualGUID(&Interface, &StorvscIdeInterface))
+    {
+        VmbChannelGetInterfaceInstance(Extension->Channel, &Instance);
+        Extension->Ide = TRUE;
+        Extension->IdeController = HVIDE_INSTANCE_CONTROLLER(&Instance);
+        Extension->IdeTarget = (UCHAR)HVIDE_INSTANCE_DEVICE(&Instance);
+        Extension->IdeExposed = HVIDE_INSTANCE_DEVICE(&Instance) <= MAXUCHAR &&
+                                StorvscIdeExposed(Extension->IdeController, Extension->IdeTarget);
+
+        DbgPrint("STORVSC: IDE accelerator for controller %lu device %u (instance %08lx-%04x-%04x): %s\n",
+                 Extension->IdeController, Extension->IdeTarget,
+                 Instance.Data1, Instance.Data2, Instance.Data3,
+                 Extension->IdeExposed ? "serving the disk" : "the emulated controller keeps the disk");
+    }
+
     Status = StorvscConnect(Extension);
     if (!NT_SUCCESS(Status))
     {
@@ -373,8 +479,8 @@ StorvscFindAdapter(
     ConfigInfo->NumberOfPhysicalBreaks = Extension->MaxTransfer / PAGE_SIZE + 1;
     ConfigInfo->AlignmentMask = 0;
     ConfigInfo->NumberOfBuses = 1;
-    ConfigInfo->MaximumNumberOfTargets = STORVSC_MAX_TARGETS;
-    ConfigInfo->MaximumNumberOfLogicalUnits = STORVSC_MAX_LUNS;
+    ConfigInfo->MaximumNumberOfTargets = Extension->Ide ? 1 : STORVSC_MAX_TARGETS;
+    ConfigInfo->MaximumNumberOfLogicalUnits = Extension->Ide ? 1 : STORVSC_MAX_LUNS;
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->Master = TRUE;
     ConfigInfo->CachesData = FALSE;
@@ -523,9 +629,22 @@ StorvscExecuteScsi(
         Packet[VSTOR_OFFSET_SENSE_LENGTH] = VSTOR_SENSE_SIZE_V1;
     }
 
-    Packet[VSTOR_OFFSET_PATH] = Srb->PathId;
-    Packet[VSTOR_OFFSET_TARGET] = Srb->TargetId;
-    Packet[VSTOR_OFFSET_LUN] = Srb->Lun;
+    if (Extension->Ide)
+    {
+        /* Only the channel's own disk exists, and only when we serve it */
+        if (!Extension->IdeExposed || Srb->PathId != 0 || Srb->TargetId != 0 || Srb->Lun != 0)
+            return SRB_STATUS_SELECTION_TIMEOUT;
+
+        Packet[VSTOR_OFFSET_PATH] = 0;
+        Packet[VSTOR_OFFSET_TARGET] = Extension->IdeTarget;
+        Packet[VSTOR_OFFSET_LUN] = 0;
+    }
+    else
+    {
+        Packet[VSTOR_OFFSET_PATH] = Srb->PathId;
+        Packet[VSTOR_OFFSET_TARGET] = Srb->TargetId;
+        Packet[VSTOR_OFFSET_LUN] = Srb->Lun;
+    }
     Packet[VSTOR_OFFSET_CDB_LENGTH] = min(Srb->CdbLength, (UCHAR)16);
     RtlCopyMemory(Packet + VSTOR_OFFSET_PAYLOAD, Srb->Cdb, Packet[VSTOR_OFFSET_CDB_LENGTH]);
     StorvscPut32(Packet, VSTOR_OFFSET_TRANSFER_LENGTH, Srb->DataTransferLength);
