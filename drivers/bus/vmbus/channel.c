@@ -75,6 +75,36 @@ VmbusRingInitialize(
     KeInitializeSpinLock(&Ring->Lock);
 }
 
+/*
+ * Above DISPATCH_LEVEL the ring is driven by the crash dump or hibernation
+ * path: the other processors are frozen and interrupts are off. A spinlock
+ * acquire would lower the IRQL there, so the ring is used without its lock.
+ */
+static
+BOOLEAN
+VmbusRingAcquire(
+    _In_ PVMBUS_RING Ring,
+    _Out_ PKIRQL Irql)
+{
+    *Irql = KeGetCurrentIrql();
+    if (*Irql > DISPATCH_LEVEL)
+        return FALSE;
+
+    KeAcquireSpinLock(&Ring->Lock, Irql);
+    return TRUE;
+}
+
+static
+VOID
+VmbusRingRelease(
+    _In_ PVMBUS_RING Ring,
+    _In_ BOOLEAN Locked,
+    _In_ KIRQL Irql)
+{
+    if (Locked)
+        KeReleaseSpinLock(&Ring->Lock, Irql);
+}
+
 PVMBUS_CHANNEL
 NTAPI
 VmbChannelFromDevice(
@@ -364,6 +394,7 @@ VmbusChannelWrite(
     ULONG Index;
     ULONG64 Footer;
     BOOLEAN Signal;
+    BOOLEAN Locked;
     KIRQL Irql;
 
     if (!Channel->Open)
@@ -382,14 +413,14 @@ VmbusChannelWrite(
     Descriptor.Flags = Flags;
     Descriptor.TransactionId = TransactionId;
 
-    KeAcquireSpinLock(&Ring->Lock, &Irql);
+    Locked = VmbusRingAcquire(Ring, &Irql);
 
     WriteIndex = Ring->Control->WriteIndex;
     ReadIndex = ReadULongAcquire(&Ring->Control->ReadIndex);
     if (WriteIndex >= Ring->Size || ReadIndex >= Ring->Size ||
         VmbusRingFree(Ring->Size, WriteIndex, ReadIndex) < PacketLength + sizeof(Footer))
     {
-        KeReleaseSpinLock(&Ring->Lock, Irql);
+        VmbusRingRelease(Ring, Locked, Irql);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -406,7 +437,7 @@ VmbusChannelWrite(
 
     Signal = Ring->Control->InterruptMask == 0 && Ring->Control->ReadIndex == WriteIndex;
 
-    KeReleaseSpinLock(&Ring->Lock, Irql);
+    VmbusRingRelease(Ring, Locked, Irql);
 
     if (Signal)
         HvSignalEvent(Channel->ConnectionId);
@@ -494,6 +525,7 @@ VmbChannelReceivePacket(
     ULONG Length;
     ULONG Pending;
     BOOLEAN Signal;
+    BOOLEAN Locked;
     KIRQL Irql;
 
     *PacketLength = 0;
@@ -501,19 +533,19 @@ VmbChannelReceivePacket(
     if (!Channel->Open)
         return STATUS_INVALID_DEVICE_STATE;
 
-    KeAcquireSpinLock(&Ring->Lock, &Irql);
+    Locked = VmbusRingAcquire(Ring, &Irql);
 
     ReadIndex = Ring->Control->ReadIndex;
     WriteIndex = ReadULongAcquire(&Ring->Control->WriteIndex);
     if (ReadIndex == WriteIndex)
     {
-        KeReleaseSpinLock(&Ring->Lock, Irql);
+        VmbusRingRelease(Ring, Locked, Irql);
         return STATUS_NO_MORE_ENTRIES;
     }
 
     if (ReadIndex >= Ring->Size || WriteIndex >= Ring->Size)
     {
-        KeReleaseSpinLock(&Ring->Lock, Irql);
+        VmbusRingRelease(Ring, Locked, Irql);
         return STATUS_DATA_ERROR;
     }
 
@@ -522,14 +554,14 @@ VmbChannelReceivePacket(
     Length = (ULONG)Descriptor.Length8 * 8;
     if (Length < sizeof(Descriptor) || Length + sizeof(ULONG64) > Available)
     {
-        KeReleaseSpinLock(&Ring->Lock, Irql);
+        VmbusRingRelease(Ring, Locked, Irql);
         return STATUS_DATA_ERROR;
     }
 
     *PacketLength = Length;
     if (BufferLength < Length)
     {
-        KeReleaseSpinLock(&Ring->Lock, Irql);
+        VmbusRingRelease(Ring, Locked, Irql);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
@@ -546,7 +578,7 @@ VmbChannelReceivePacket(
              VmbusRingFree(Ring->Size, WriteIndex, ReadIndex) < Pending &&
              VmbusRingFree(Ring->Size, WriteIndex, NewReadIndex) >= Pending;
 
-    KeReleaseSpinLock(&Ring->Lock, Irql);
+    VmbusRingRelease(Ring, Locked, Irql);
 
     if (Signal)
         HvSignalEvent(Channel->ConnectionId);
