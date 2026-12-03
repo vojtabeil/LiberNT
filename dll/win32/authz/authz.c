@@ -39,62 +39,6 @@ HINSTANCE hDllInstance;
 AUTHZAPI
 BOOL
 WINAPI
-AuthzAccessCheck(IN DWORD flags,
-                 IN AUTHZ_CLIENT_CONTEXT_HANDLE AuthzClientContext,
-                 IN PAUTHZ_ACCESS_REQUEST pRequest,
-                 IN AUTHZ_AUDIT_INFO_HANDLE AuditInfo,
-                 IN PSECURITY_DESCRIPTOR pSecurityDescriptor,
-                 IN PSECURITY_DESCRIPTOR* OptionalSecurityDescriptorArray,
-                 IN DWORD OptionalSecurityDescriptorCount  OPTIONAL,
-                 IN OUT PAUTHZ_ACCESS_REPLY pReply,
-                 OUT PAUTHZ_ACCESS_CHECK_RESULTS_HANDLE pAuthzHandle)
-{
-    UNIMPLEMENTED;
-    return FALSE;
-}
-
-
-/*
- * @unimplemented
- */
-AUTHZAPI
-BOOL
-WINAPI
-AuthzAddSidsToContext(IN AUTHZ_CLIENT_CONTEXT_HANDLE OrigClientContext,
-                      IN PSID_AND_ATTRIBUTES Sids,
-                      IN DWORD SidCount,
-                      IN PSID_AND_ATTRIBUTES RestrictedSids,
-                      IN DWORD RestrictedSidCount,
-                      OUT PAUTHZ_CLIENT_CONTEXT_HANDLE pNewClientContext)
-{
-    UNIMPLEMENTED;
-    return FALSE;
-}
-
-
-/*
- * @unimplemented
- */
-AUTHZAPI
-BOOL
-WINAPI
-AuthzCachedAccessCheck(IN DWORD Flags,
-                       IN AUTHZ_ACCESS_CHECK_RESULTS_HANDLE AuthzHandle,
-                       IN PAUTHZ_ACCESS_REQUEST pRequest,
-                       IN AUTHZ_AUDIT_EVENT_HANDLE AuditInfo,
-                       OUT PAUTHZ_ACCESS_REPLY pReply)
-{
-    UNIMPLEMENTED;
-    return FALSE;
-}
-
-
-/*
- * @unimplemented
- */
-AUTHZAPI
-BOOL
-WINAPI
 AuthzEnumerateSecurityEventSources(IN DWORD dwFlags,
                                    OUT PAUTHZ_SOURCE_SCHEMA_REGISTRATION Buffer,
                                    OUT PDWORD pdwCount,
@@ -112,56 +56,6 @@ AUTHZAPI
 BOOL
 WINAPI
 AuthzFreeAuditEvent(IN AUTHZ_AUDIT_EVENT_HANDLE pAuditEventInfo)
-{
-    UNIMPLEMENTED;
-    return FALSE;
-}
-
-
-/*
- * @unimplemented
- */
-AUTHZAPI
-BOOL
-WINAPI
-AuthzFreeHandle(IN AUTHZ_ACCESS_CHECK_RESULTS_HANDLE AuthzHandle)
-{
-    UNIMPLEMENTED;
-    return FALSE;
-}
-
-
-/*
- * @unimplemented
- */
-AUTHZAPI
-BOOL
-WINAPI
-AuthzInitializeContextFromAuthzContext(IN DWORD flags,
-                                       IN AUTHZ_CLIENT_CONTEXT_HANDLE AuthzHandle,
-                                       IN PLARGE_INTEGER ExpirationTime,
-                                       IN LUID Identifier,
-                                       IN PVOID DynamicGroupArgs,
-                                       OUT PAUTHZ_CLIENT_CONTEXT_HANDLE phNewAuthzHandle)
-{
-    UNIMPLEMENTED;
-    return FALSE;
-}
-
-
-/*
- * @unimplemented
- */
-AUTHZAPI
-BOOL
-WINAPI
-AuthzInitializeContextFromToken(IN DWORD Flags,
-                                IN HANDLE TokenHandle,
-                                IN AUTHZ_RESOURCE_MANAGER_HANDLE AuthzResourceManager,
-                                IN PLARGE_INTEGER pExpirationTime,
-                                IN LUID Identifier,
-                                IN PVOID DynamicGroupArgs,
-                                OUT PAUTHZ_CLIENT_CONTEXT_HANDLE pAuthzClientContext)
 {
     UNIMPLEMENTED;
     return FALSE;

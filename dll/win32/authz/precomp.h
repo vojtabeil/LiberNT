@@ -52,6 +52,8 @@ typedef struct _AUTHZ_CLIENT_CONTEXT
 #endif
 
     PSID UserSid;
+    PSID_AND_ATTRIBUTES Groups;     /* one block: the array, then the SIDs */
+    DWORD GroupCount;
 
     AUTHZ_RESOURCE_MANAGER_HANDLE AuthzResourceManager;
     LUID Luid;
