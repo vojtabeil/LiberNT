@@ -126,6 +126,7 @@ err_t            tcp_process_refused_data(struct tcp_pcb *pcb);
 #endif /* TCP_SLOW_INTERVAL */
 
 #define TCP_FIN_WAIT_TIMEOUT 20000 /* milliseconds */
+#define TCP_OOW_ACK_INTERVAL 500 /* milliseconds between ACKs for unacceptable zero-length segments */
 #define TCP_SYN_RCVD_TIMEOUT 20000 /* milliseconds */
 
 #define TCP_OOSEQ_TIMEOUT        6U /* x RTO */

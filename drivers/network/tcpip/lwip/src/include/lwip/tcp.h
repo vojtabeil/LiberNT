@@ -388,6 +388,8 @@ struct tcp_pcb {
   u8_t persist_backoff;
   /* Number of persist probes */
   u8_t persist_probe;
+  /* sys_now() of the last ACK sent for an unacceptable zero-length segment */
+  u32_t oow_ack_time;
 
   /* KEEPALIVE counter */
   u8_t keep_cnt_sent;

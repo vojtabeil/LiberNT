@@ -53,6 +53,7 @@
 #include "lwip/memp.h"
 #include "lwip/inet_chksum.h"
 #include "lwip/stats.h"
+#include "lwip/sys.h"
 #include "lwip/ip6.h"
 #include "lwip/ip6_addr.h"
 #if LWIP_ND6_TCP_REACHABILITY_HINTS
@@ -1935,7 +1936,14 @@ tcp_receive(struct tcp_pcb *pcb)
        would answer every ACK of a peer whose window is closed too. */
     if ((pcb->rcv_wnd == 0) ? (seqno != pcb->rcv_nxt) :
         !TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd - 1)) {
-      tcp_ack_now(pcb);
+      /* Two peers that each sent a rejected window probe keep sequence
+         numbers past each other's window, so each such ACK draws the
+         other's: answer them at most once per interval (RFC 5961 10). */
+      u32_t now = sys_now();
+      if (pcb->oow_ack_time == 0 || (u32_t)(now - pcb->oow_ack_time) >= TCP_OOW_ACK_INTERVAL) {
+        pcb->oow_ack_time = now ? now : 1;
+        tcp_ack_now(pcb);
+      }
     }
   }
 }
