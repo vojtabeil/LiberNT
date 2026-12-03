@@ -132,6 +132,7 @@ set(COMPAT_RUNTIME_MODULES
     evr
     explorerframe
     faultrep
+    feclient
     fltlib
     fmifs
     fontext
