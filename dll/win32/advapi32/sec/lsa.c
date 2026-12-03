@@ -98,6 +98,256 @@ PLSAPR_SERVER_NAME_unbind(PLSAPR_SERVER_NAME pszSystemName,
 
 
 /*
+ * The lookup results are returned as Windows returns them: the RPC client of
+ * Windows unmarshals them with [allocate(all_nodes)], so each of them is a
+ * single block that one LsaFreeMemory call frees. Callers rely on that: the
+ * .NET Framework (SecurityIdentifier.Translate) takes the end of the Domains
+ * array minus the start of the list as the size of the list block, and fails
+ * when the Domains array is not inside it after the header.
+ * Our rpcrt4 allocates every node of the RPC result separately, so put the
+ * nodes together into one block here and free the RPC nodes.
+ */
+#define LSAP_PACK_ALIGN(Size) (((Size) + sizeof(PVOID) - 1) & ~((SIZE_T)sizeof(PVOID) - 1))
+
+static
+VOID
+LsapFreeReferencedDomainsNodes(PLSAPR_REFERENCED_DOMAIN_LIST List)
+{
+    ULONG Index;
+
+    if (List->Domains != NULL)
+    {
+        for (Index = 0; Index < List->Entries; Index++)
+        {
+            if (List->Domains[Index].Name.Buffer != NULL)
+                MIDL_user_free(List->Domains[Index].Name.Buffer);
+            if (List->Domains[Index].Sid != NULL)
+                MIDL_user_free(List->Domains[Index].Sid);
+        }
+        MIDL_user_free(List->Domains);
+    }
+    MIDL_user_free(List);
+}
+
+static
+NTSTATUS
+LsapPackReferencedDomains(PLSAPR_REFERENCED_DOMAIN_LIST *ReferencedDomains)
+{
+    PLSAPR_REFERENCED_DOMAIN_LIST List = *ReferencedDomains;
+    PLSAPR_REFERENCED_DOMAIN_LIST Output;
+    PUCHAR Data;
+    SIZE_T Size;
+    ULONG Index, Length;
+
+    if (List == NULL)
+        return STATUS_SUCCESS;
+
+    /* No domains: an empty list without a Domains array, as on Windows */
+    if (List->Domains == NULL)
+        List->Entries = 0;
+
+    Size = LSAP_PACK_ALIGN(sizeof(LSAPR_REFERENCED_DOMAIN_LIST)) +
+           LSAP_PACK_ALIGN((SIZE_T)List->Entries * sizeof(LSAPR_TRUST_INFORMATION));
+    for (Index = 0; Index < List->Entries; Index++)
+    {
+        PLSAPR_TRUST_INFORMATION Domain = &List->Domains[Index];
+
+        if (Domain->Name.Buffer != NULL)
+            Size += LSAP_PACK_ALIGN(max(Domain->Name.MaximumLength, Domain->Name.Length));
+        if (Domain->Sid != NULL)
+            Size += LSAP_PACK_ALIGN(RtlLengthSid(Domain->Sid));
+    }
+
+    Output = MIDL_user_allocate(Size);
+    if (Output == NULL)
+    {
+        LsapFreeReferencedDomainsNodes(List);
+        *ReferencedDomains = NULL;
+        return STATUS_NO_MEMORY;
+    }
+
+    RtlZeroMemory(Output, Size);
+    Output->Entries = List->Entries;
+    Output->MaxEntries = List->MaxEntries;
+    Output->Domains = NULL;
+    Data = (PUCHAR)Output + LSAP_PACK_ALIGN(sizeof(LSAPR_REFERENCED_DOMAIN_LIST));
+    if (List->Entries != 0)
+    {
+        Output->Domains = (PLSAPR_TRUST_INFORMATION)Data;
+        Data += LSAP_PACK_ALIGN((SIZE_T)List->Entries * sizeof(LSAPR_TRUST_INFORMATION));
+    }
+
+    for (Index = 0; Index < List->Entries; Index++)
+    {
+        PLSAPR_TRUST_INFORMATION Domain = &List->Domains[Index];
+        PLSAPR_TRUST_INFORMATION Packed = &Output->Domains[Index];
+
+        Packed->Name.Length = Domain->Name.Length;
+        Packed->Name.MaximumLength = Domain->Name.MaximumLength;
+        if (Domain->Name.Buffer != NULL)
+        {
+            Length = max(Domain->Name.MaximumLength, Domain->Name.Length);
+            Packed->Name.Buffer = (PWSTR)Data;
+            RtlCopyMemory(Data, Domain->Name.Buffer, Length);
+            Data += LSAP_PACK_ALIGN(Length);
+        }
+        if (Domain->Sid != NULL)
+        {
+            Length = RtlLengthSid(Domain->Sid);
+            Packed->Sid = (PRPC_SID)Data;
+            RtlCopyMemory(Data, Domain->Sid, Length);
+            Data += LSAP_PACK_ALIGN(Length);
+        }
+    }
+
+    LsapFreeReferencedDomainsNodes(List);
+    *ReferencedDomains = Output;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+LsapPackTranslatedNames(PLSAPR_TRANSLATED_NAMES TranslatedNames)
+{
+    PLSAPR_TRANSLATED_NAME Names = TranslatedNames->Names;
+    PLSAPR_TRANSLATED_NAME Output;
+    PUCHAR Data;
+    SIZE_T Size;
+    ULONG Index, Length;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Names == NULL)
+        return STATUS_SUCCESS;
+
+    Size = LSAP_PACK_ALIGN((SIZE_T)TranslatedNames->Entries * sizeof(LSAPR_TRANSLATED_NAME));
+    for (Index = 0; Index < TranslatedNames->Entries; Index++)
+    {
+        if (Names[Index].Name.Buffer != NULL)
+            Size += LSAP_PACK_ALIGN(max(Names[Index].Name.MaximumLength, Names[Index].Name.Length));
+    }
+
+    Output = MIDL_user_allocate(Size);
+    if (Output == NULL)
+    {
+        Status = STATUS_NO_MEMORY;
+    }
+    else
+    {
+        RtlZeroMemory(Output, Size);
+        Data = (PUCHAR)Output + LSAP_PACK_ALIGN((SIZE_T)TranslatedNames->Entries * sizeof(LSAPR_TRANSLATED_NAME));
+        for (Index = 0; Index < TranslatedNames->Entries; Index++)
+        {
+            Output[Index] = Names[Index];
+            Output[Index].Name.Buffer = NULL;
+            if (Names[Index].Name.Buffer != NULL)
+            {
+                Length = max(Names[Index].Name.MaximumLength, Names[Index].Name.Length);
+                Output[Index].Name.Buffer = (PWSTR)Data;
+                RtlCopyMemory(Data, Names[Index].Name.Buffer, Length);
+                Data += LSAP_PACK_ALIGN(Length);
+            }
+        }
+    }
+
+    for (Index = 0; Index < TranslatedNames->Entries; Index++)
+    {
+        if (Names[Index].Name.Buffer != NULL)
+            MIDL_user_free(Names[Index].Name.Buffer);
+    }
+    MIDL_user_free(Names);
+
+    TranslatedNames->Names = Output;
+    return Status;
+}
+
+static
+NTSTATUS
+LsapPackTranslatedSids2(PLSAPR_TRANSLATED_SIDS_EX2 TranslatedSids)
+{
+    PLSAPR_TRANSLATED_SID_EX2 Sids = TranslatedSids->Sids;
+    PLSAPR_TRANSLATED_SID_EX2 Output;
+    PUCHAR Data;
+    SIZE_T Size;
+    ULONG Index, Length;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Sids == NULL)
+        return STATUS_SUCCESS;
+
+    Size = LSAP_PACK_ALIGN((SIZE_T)TranslatedSids->Entries * sizeof(LSAPR_TRANSLATED_SID_EX2));
+    for (Index = 0; Index < TranslatedSids->Entries; Index++)
+    {
+        if (Sids[Index].Sid != NULL)
+            Size += LSAP_PACK_ALIGN(RtlLengthSid(Sids[Index].Sid));
+    }
+
+    Output = MIDL_user_allocate(Size);
+    if (Output == NULL)
+    {
+        Status = STATUS_NO_MEMORY;
+    }
+    else
+    {
+        RtlZeroMemory(Output, Size);
+        Data = (PUCHAR)Output + LSAP_PACK_ALIGN((SIZE_T)TranslatedSids->Entries * sizeof(LSAPR_TRANSLATED_SID_EX2));
+        for (Index = 0; Index < TranslatedSids->Entries; Index++)
+        {
+            Output[Index] = Sids[Index];
+            Output[Index].Sid = NULL;
+            if (Sids[Index].Sid != NULL)
+            {
+                Length = RtlLengthSid(Sids[Index].Sid);
+                Output[Index].Sid = (PRPC_SID)Data;
+                RtlCopyMemory(Data, Sids[Index].Sid, Length);
+                Data += LSAP_PACK_ALIGN(Length);
+            }
+        }
+    }
+
+    for (Index = 0; Index < TranslatedSids->Entries; Index++)
+    {
+        if (Sids[Index].Sid != NULL)
+            MIDL_user_free(Sids[Index].Sid);
+    }
+    MIDL_user_free(Sids);
+
+    TranslatedSids->Sids = Output;
+    return Status;
+}
+
+/*
+ * Second step of packing a lookup result, after the names or SIDs (Output)
+ * were packed with OutputStatus: pack the referenced domains. When one of
+ * them could not be packed, free both so that the caller gets nothing to free.
+ */
+static
+NTSTATUS
+LsapPackReferencedDomainsAfter(NTSTATUS Status,
+                               NTSTATUS OutputStatus,
+                               PLSAPR_REFERENCED_DOMAIN_LIST *ReferencedDomains,
+                               PVOID *Output)
+{
+    if (!NT_SUCCESS(OutputStatus))
+    {
+        if (*ReferencedDomains != NULL)
+            LsapFreeReferencedDomainsNodes(*ReferencedDomains);
+        *ReferencedDomains = NULL;
+        return OutputStatus;
+    }
+
+    if (!NT_SUCCESS(LsapPackReferencedDomains(ReferencedDomains)))
+    {
+        if (*Output != NULL)
+            MIDL_user_free(*Output);
+        *Output = NULL;
+        return STATUS_NO_MEMORY;
+    }
+
+    return Status;
+}
+
+
+/*
  * @implemented
  */
 NTSTATUS
@@ -900,6 +1150,12 @@ LsaLookupNames(IN LSA_HANDLE PolicyHandle,
     }
     RpcEndExcept;
 
+    /* The translated SIDs have no embedded pointers, they are one block already */
+    Status = LsapPackReferencedDomainsAfter(Status,
+                                            STATUS_SUCCESS,
+                                            (PLSAPR_REFERENCED_DOMAIN_LIST *)ReferencedDomains,
+                                            (PVOID *)Sids);
+
     return Status;
 }
 
@@ -1039,17 +1295,22 @@ LsaLookupNames2(IN LSA_HANDLE PolicyHandle,
                                   &MappedCount,
                                   Flags,
                                   2);
-
-        *Sids = (PLSA_TRANSLATED_SID2)TranslatedSids.Sids;
     }
     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
     {
         if (TranslatedSids.Sids != NULL)
             MIDL_user_free(TranslatedSids.Sids);
+        TranslatedSids.Sids = NULL;
 
         Status = I_RpcMapWin32Status(RpcExceptionCode());
     }
     RpcEndExcept;
+
+    Status = LsapPackReferencedDomainsAfter(Status,
+                                            LsapPackTranslatedSids2(&TranslatedSids),
+                                            (PLSAPR_REFERENCED_DOMAIN_LIST *)ReferencedDomains,
+                                            (PVOID *)&TranslatedSids.Sids);
+    *Sids = (PLSA_TRANSLATED_SID2)TranslatedSids.Sids;
 
     return Status;
 }
@@ -1203,8 +1464,6 @@ LsaLookupSids(IN LSA_HANDLE PolicyHandle,
                                 &TranslatedNames,
                                 LsapLookupWksta,
                                 &MappedCount);
-
-        *Names = (PLSA_TRANSLATED_NAME)TranslatedNames.Names;
     }
     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1212,10 +1471,17 @@ LsaLookupSids(IN LSA_HANDLE PolicyHandle,
         {
             MIDL_user_free(TranslatedNames.Names);
         }
+        TranslatedNames.Names = NULL;
 
         Status = I_RpcMapWin32Status(RpcExceptionCode());
     }
     RpcEndExcept;
+
+    Status = LsapPackReferencedDomainsAfter(Status,
+                                            LsapPackTranslatedNames(&TranslatedNames),
+                                            (PLSAPR_REFERENCED_DOMAIN_LIST *)ReferencedDomains,
+                                            (PVOID *)&TranslatedNames.Names);
+    *Names = (PLSA_TRANSLATED_NAME)TranslatedNames.Names;
 
     return Status;
 }
@@ -2423,7 +2689,10 @@ LsaLookupSids2(IN LSA_HANDLE PolicyHandle,
     RpcEndExcept;
 
     if (TranslatedNames.Names == NULL)
-        return Status;
+        return LsapPackReferencedDomainsAfter(Status,
+                                              STATUS_SUCCESS,
+                                              (PLSAPR_REFERENCED_DOMAIN_LIST *)ReferencedDomains,
+                                              (PVOID *)Names);
 
     Size = (SIZE_T)TranslatedNames.Entries * sizeof(LSA_TRANSLATED_NAME);
     for (Index = 0; Index < TranslatedNames.Entries; Index++)
@@ -2434,7 +2703,7 @@ LsaLookupSids2(IN LSA_HANDLE PolicyHandle,
     {
         if (*ReferencedDomains != NULL)
         {
-            LsaFreeMemory(*ReferencedDomains);
+            LsapFreeReferencedDomainsNodes((PLSAPR_REFERENCED_DOMAIN_LIST)*ReferencedDomains);
             *ReferencedDomains = NULL;
         }
         Status = STATUS_NO_MEMORY;
@@ -2465,5 +2734,14 @@ LsaLookupSids2(IN LSA_HANDLE PolicyHandle,
             midl_user_free(TranslatedNames.Names[Index].Name.Buffer);
     }
     midl_user_free(TranslatedNames.Names);
+
+    if (Output != NULL)
+    {
+        Status = LsapPackReferencedDomainsAfter(Status,
+                                                STATUS_SUCCESS,
+                                                (PLSAPR_REFERENCED_DOMAIN_LIST *)ReferencedDomains,
+                                                (PVOID *)Names);
+    }
+
     return Status;
 }
