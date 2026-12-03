@@ -202,18 +202,22 @@ LsapNtlmLocalClaim(PLSA_API_MSG RequestMsg)
             Status = LsapNtlmLocalOpenClient(RequestMsg, &ProcessHandle);
             if (NT_SUCCESS(Status))
             {
+                /*
+                 * Without its own descriptor the token keeps the LSA's: the server still gets
+                 * its handle, only reopening the token is harder. That is no reason to fail
+                 * the logon.
+                 */
                 Status = LsapNtlmLocalSetTokenSd(LsapNtlmLocalEntries[i].TokenHandle,
                                                  ProcessHandle);
-                if (NT_SUCCESS(Status))
-                {
-                    Status = NtDuplicateObject(NtCurrentProcess(),
-                                               LsapNtlmLocalEntries[i].TokenHandle,
-                                               ProcessHandle,
-                                               &ClientHandle,
-                                               0,
-                                               0,
-                                               DUPLICATE_SAME_ACCESS);
-                }
+                if (!NT_SUCCESS(Status))
+                    ERR("LsapNtlmLocalSetTokenSd() failed (Status 0x%08lx)\n", Status);
+                Status = NtDuplicateObject(NtCurrentProcess(),
+                                           LsapNtlmLocalEntries[i].TokenHandle,
+                                           ProcessHandle,
+                                           &ClientHandle,
+                                           0,
+                                           0,
+                                           DUPLICATE_SAME_ACCESS);
                 NtClose(ProcessHandle);
             }
             NtClose(LsapNtlmLocalEntries[i].TokenHandle);

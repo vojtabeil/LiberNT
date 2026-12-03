@@ -756,7 +756,19 @@ BOOL load_encryption_key(HCRYPTPROV hProv, DWORD key_len, const DATA_BLOB *salt,
     /* CRYPTPROTECT_LOCAL_MACHINE: any user of this machine can decrypt, so the key is the
        machine's, not the user's */
     if (machine)
+    {
+        /* Without a machine secret the key would come from constants only: fail, as Windows
+           does when the machine has no DPAPI secret */
         szUsername = get_machine_identity(&dwUsernameLen);
+        if (!szUsername || !dwUsernameLen)
+        {
+            ERR("no MachineGuid: cannot key a CRYPTPROTECT_LOCAL_MACHINE blob\n");
+            CryptMemFree(szUsername);
+            CryptDestroyHash(hSaltHash);
+            SetLastError(NTE_BAD_KEY_STATE);
+            return FALSE;
+        }
+    }
     else
 #endif
     if (!GetUserNameA(NULL, &dwUsernameLen) &&

@@ -52,8 +52,13 @@ typedef struct _AUTHZ_CLIENT_CONTEXT
 #endif
 
     PSID UserSid;
+    DWORD UserAttributes;           /* SE_GROUP_USE_FOR_DENY_ONLY when the user only counts for deny ACEs */
     PSID_AND_ATTRIBUTES Groups;     /* one block: the array, then the SIDs */
     DWORD GroupCount;
+    PSID_AND_ATTRIBUTES RestrictedSids; /* as Groups; checked in a second pass when there are any */
+    DWORD RestrictedSidCount;
+    DWORD IntegrityRid;             /* the RID of the client's mandatory label */
+    DWORD MandatoryPolicy;          /* TOKEN_MANDATORY_POLICY_* */
 
     AUTHZ_RESOURCE_MANAGER_HANDLE AuthzResourceManager;
     LUID Luid;

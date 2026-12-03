@@ -2440,6 +2440,54 @@ done:
 }
 
 
+/*
+ * As on Windows, a normal user account created in the account domain is a member of the
+ * Builtin Users alias. A failure leaves the account as it is: it exists, only the membership
+ * is missing.
+ */
+static
+VOID
+SampAddUserToBuiltinUsers(IN PSAM_DB_OBJECT DomainObject,
+                          IN PSID UserSid)
+{
+    PSAM_DB_OBJECT BuiltinObject = NULL;
+    PSAM_DB_OBJECT AliasObject = NULL;
+    WCHAR szRid[9];
+    NTSTATUS Status;
+
+    if (DomainObject->ParentObject == NULL || _wcsicmp(DomainObject->Name, L"Account") != 0)
+        return;
+
+    Status = SampOpenDbObject(DomainObject->ParentObject,
+                              L"Domains",
+                              L"Builtin",
+                              0,
+                              SamDbDomainObject,
+                              DOMAIN_LOOKUP,
+                              &BuiltinObject);
+    if (NT_SUCCESS(Status))
+    {
+        _swprintf(szRid, L"%08lX", DOMAIN_ALIAS_RID_USERS);
+        Status = SampOpenDbObject(BuiltinObject,
+                                  L"Aliases",
+                                  szRid,
+                                  DOMAIN_ALIAS_RID_USERS,
+                                  SamDbAliasObject,
+                                  ALIAS_ADD_MEMBER,
+                                  &AliasObject);
+    }
+    if (NT_SUCCESS(Status))
+        Status = SampAddMemberToAlias(AliasObject, (PRPC_SID)UserSid);
+    if (!NT_SUCCESS(Status) && Status != STATUS_MEMBER_IN_ALIAS)
+        ERR("Cannot add the new user to the Users alias (Status 0x%08lx)\n", Status);
+
+    if (AliasObject != NULL)
+        SampCloseDbObject(AliasObject);
+    if (BuiltinObject != NULL)
+        SampCloseDbObject(BuiltinObject);
+}
+
+
 /* Function 12 */
 NTSTATUS
 NTAPI
@@ -2786,6 +2834,8 @@ SamrCreateUserInDomain(IN SAMPR_HANDLE DomainHandle,
 
     if (NT_SUCCESS(Status))
     {
+        SampAddUserToBuiltinUsers(DomainObject, UserSid);
+
         *UserHandle = (SAMPR_HANDLE)UserObject;
         *RelativeId = ulRid;
     }
@@ -9303,6 +9353,9 @@ SamrCreateUser2InDomain(IN SAMPR_HANDLE DomainHandle,
 
     if (NT_SUCCESS(Status))
     {
+        if (AccountType == USER_NORMAL_ACCOUNT)
+            SampAddUserToBuiltinUsers(DomainObject, UserSid);
+
         *UserHandle = (SAMPR_HANDLE)UserObject;
         *RelativeId = ulRid;
         *GrantedAccess = UserObject->Access;
