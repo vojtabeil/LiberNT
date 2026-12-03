@@ -651,7 +651,8 @@ SamValidateUser(
         {
             TRACE("SpecialAccount: LocalService\n");
 
-            if (LogonType != Service)
+            /* Only the service control manager (a TCB caller) logs a service account on */
+            if (LogonType != Service || !LogonPwdData->TrustedClient)
                 return STATUS_LOGON_FAILURE;
 
             *UserInfoPtr = RtlAllocateHeap(RtlGetProcessHeap(),
@@ -668,7 +669,8 @@ SamValidateUser(
         {
             TRACE("SpecialAccount: NetworkService\n");
 
-            if (LogonType != Service)
+            /* Only the service control manager (a TCB caller) logs a service account on */
+            if (LogonType != Service || !LogonPwdData->TrustedClient)
                 return STATUS_LOGON_FAILURE;
 
             *UserInfoPtr = RtlAllocateHeap(RtlGetProcessHeap(),
