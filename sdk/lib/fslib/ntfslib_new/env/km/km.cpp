@@ -98,18 +98,30 @@ static NTSTATUS WriteDisk(_In_ PDEVICE_OBJECT DeviceObject, _In_ ULONGLONG Offse
 
 /*
  * Every metadata lookup otherwise costs a synchronous disk round trip, and
- * directory walks revisit the same index and MFT blocks constantly. A small
- * direct-mapped cache of fixed blocks removes the repeats. Writes go straight
+ * directory walks revisit the same index and MFT blocks constantly. A
+ * set-associative cache of fixed blocks removes the repeats. Writes go straight
  * to the disk and drop whatever they overlap, so the cache never holds data
  * the volume does not.
  */
 #define NTFS_CACHE_BLOCK_SHIFT 12
 #define NTFS_CACHE_BLOCK_SIZE  (1UL << NTFS_CACHE_BLOCK_SHIFT)
 C_ASSERT(NTFS_CACHE_BLOCK_SIZE == NTFS_METADATA_BLOCK_SIZE);
-#define NTFS_CACHE_SLOTS       4096
-#define NTFS_CACHE_WAYS        2
-#define NTFS_CACHE_SETS        (NTFS_CACHE_SLOTS / NTFS_CACHE_WAYS)
-#define NTFS_CACHE_SET_MASK    (NTFS_CACHE_SETS - 1)
+/*
+ * The cache is sized from the machine's memory: a sixty-fourth of it, from
+ * 16 MB to 256 MB. A fixed 16 MB held only part of the metadata a loaded
+ * system walks (the MFT of a volume with a few hundred thousand files alone is
+ * larger), and each miss is a synchronous disk read. Eight ways with the least
+ * recently used block replaced keep a hot block from being pushed out by
+ * whatever happens to share its set.
+ */
+#define NTFS_CACHE_MIN_SLOTS   4096
+#define NTFS_CACHE_MAX_SLOTS   65536
+#define NTFS_CACHE_MEMORY_SHARE 64
+#define NTFS_CACHE_WAYS        8
+#define NTFS_CACHE_FALLBACK_SLOTS (NTFS_CACHE_WAYS * 8)
+#define NTFS_CACHE_SLOTS       NtfsCacheSlotCount
+#define NTFS_CACHE_SETS        (NtfsCacheSetMask + 1)
+#define NTFS_CACHE_SET_MASK    NtfsCacheSetMask
 #define NTFS_DISK_IO_CHUNK_SIZE 0x100000UL
 
 typedef struct _NTFS_CACHE_SLOT
@@ -118,10 +130,16 @@ typedef struct _NTFS_CACHE_SLOT
     PUCHAR Data;
     PDEVICE_OBJECT Owner; // referenced while the slot is occupied
     ULONGLONG Generation;
+    ULONG LastUse;
     BOOLEAN Dirty;
 } NTFS_CACHE_SLOT;
 
-static NTFS_CACHE_SLOT NtfsCacheSlots[NTFS_CACHE_SLOTS];
+static NTFS_CACHE_SLOT* NtfsCacheSlots;
+static ULONG NtfsCacheSlotCount;
+static ULONG NtfsCacheSetMask;
+static ULONG NtfsCacheClock;
+static NTFS_CACHE_SLOT NtfsCacheFallbackSlots[NTFS_CACHE_FALLBACK_SLOTS];
+static ULONGLONG NtfsCacheFallbackVersions[NTFS_CACHE_FALLBACK_SLOTS / NTFS_CACHE_WAYS];
 static ULONG NtfsCacheDirtyCount = 0;
 
 
@@ -134,7 +152,7 @@ static ULONG NtfsCacheDirtyCount = 0;
 #define NTFS_CACHE_DIRTY_LIMIT 1280
 #define NTFS_CACHE_DIRTY_SLICE 128
 static FAST_MUTEX NtfsCacheMutex;
-static ULONGLONG NtfsCacheWriteVersion[NTFS_CACHE_SETS];
+static ULONGLONG* NtfsCacheWriteVersion;
 /* Serialize disk writebacks without holding the cache mutex at APC_LEVEL. */
 static KMUTEX NtfsCacheWritebackMutex;
 static volatile LONG NtfsCacheReady = 0;
@@ -167,7 +185,7 @@ NtfsCacheDiscardAll(VOID)
     NtfsCacheDirtyCount = 0;
 }
 
-/* Both ways of a block's set, matching slot or NULL. Caller holds the lock. */
+/* The ways of a block's set, matching slot or NULL. Caller holds the lock. */
 static
 NTFS_CACHE_SLOT*
 NtfsCacheProbe(_In_ PDEVICE_OBJECT Owner,
@@ -175,17 +193,28 @@ NtfsCacheProbe(_In_ PDEVICE_OBJECT Owner,
 {
     NTFS_CACHE_SLOT* Set =
         &NtfsCacheSlots[(Block & NTFS_CACHE_SET_MASK) * NTFS_CACHE_WAYS];
+    ULONG Way;
 
-    if (Set[0].Tag == Block && Set[0].Owner == Owner)
-        return &Set[0];
-    if (Set[1].Tag == Block && Set[1].Owner == Owner)
-        return &Set[1];
+    for (Way = 0; Way < NTFS_CACHE_WAYS; Way++)
+    {
+        if (Set[Way].Tag == Block && Set[Way].Owner == Owner)
+            return &Set[Way];
+    }
     return NULL;
 }
 
-/* Where a new block should land: its own slot, else an empty way, else a
- * clean way, else way zero. Preferring clean ways keeps an install from
- * forcing a write-back when its neighbour is hot and modified. */
+/* A block was used: it is the last its set gives up. Caller holds the lock. */
+static
+VOID
+NtfsCacheTouch(_Inout_ NTFS_CACHE_SLOT* Slot)
+{
+    Slot->LastUse = ++NtfsCacheClock;
+}
+
+/* Where a new block should land: its own slot, else an empty way, else the
+ * least recently used clean way, else the least recently used way. Preferring
+ * clean ways keeps an install from forcing a write-back when its neighbour is
+ * hot and modified. */
 static
 NTFS_CACHE_SLOT*
 NtfsCacheVictim(_In_ PDEVICE_OBJECT Owner,
@@ -193,20 +222,54 @@ NtfsCacheVictim(_In_ PDEVICE_OBJECT Owner,
 {
     NTFS_CACHE_SLOT* Set =
         &NtfsCacheSlots[(Block & NTFS_CACHE_SET_MASK) * NTFS_CACHE_WAYS];
+    NTFS_CACHE_SLOT* Clean = NULL;
+    NTFS_CACHE_SLOT* Oldest = &Set[0];
+    ULONG Way;
 
-    if (Set[0].Tag == Block && Set[0].Owner == Owner)
-        return &Set[0];
-    if (Set[1].Tag == Block && Set[1].Owner == Owner)
-        return &Set[1];
-    if (Set[0].Tag == NTFS_CACHE_EMPTY)
-        return &Set[0];
-    if (Set[1].Tag == NTFS_CACHE_EMPTY)
-        return &Set[1];
-    if (!Set[0].Dirty)
-        return &Set[0];
-    if (!Set[1].Dirty)
-        return &Set[1];
-    return &Set[0];
+    for (Way = 0; Way < NTFS_CACHE_WAYS; Way++)
+    {
+        if (Set[Way].Tag == Block && Set[Way].Owner == Owner)
+            return &Set[Way];
+    }
+    for (Way = 0; Way < NTFS_CACHE_WAYS; Way++)
+    {
+        if (Set[Way].Tag == NTFS_CACHE_EMPTY)
+            return &Set[Way];
+    }
+    for (Way = 0; Way < NTFS_CACHE_WAYS; Way++)
+    {
+        ULONG Age = NtfsCacheClock - Set[Way].LastUse;
+
+        if (!Set[Way].Dirty && (!Clean || Age > NtfsCacheClock - Clean->LastUse))
+            Clean = &Set[Way];
+        if (Age > NtfsCacheClock - Oldest->LastUse)
+            Oldest = &Set[Way];
+    }
+    return Clean ? Clean : Oldest;
+}
+
+/* A sixty-fourth of the memory, in whole sets of a power-of-two count */
+static
+ULONG
+NtfsCacheWantedSlots(VOID)
+{
+    PPHYSICAL_MEMORY_RANGE Ranges = MmGetPhysicalMemoryRanges();
+    ULONGLONG Bytes = 0;
+    ULONG Slots = NTFS_CACHE_MIN_SLOTS;
+    ULONG Index;
+
+    if (!Ranges)
+        return Slots;
+    for (Index = 0; Ranges[Index].BaseAddress.QuadPart || Ranges[Index].NumberOfBytes.QuadPart; Index++)
+        Bytes += Ranges[Index].NumberOfBytes.QuadPart;
+    ExFreePool(Ranges);
+
+    while (Slots < NTFS_CACHE_MAX_SLOTS &&
+           ((ULONGLONG)Slots * 2 << NTFS_CACHE_BLOCK_SHIFT) <= Bytes / NTFS_CACHE_MEMORY_SHARE)
+    {
+        Slots *= 2;
+    }
+    return Slots;
 }
 
 static
@@ -215,9 +278,35 @@ NtfsCacheInitialize(VOID)
 {
     if (InterlockedCompareExchange(&NtfsCacheInitializing, 1, 0) == 0)
     {
+        ULONG Slots;
+
         ExInitializeFastMutex(&NtfsCacheMutex);
         KeInitializeMutex(&NtfsCacheWritebackMutex, 0);
-        RtlZeroMemory(NtfsCacheSlots, sizeof(NtfsCacheSlots));
+        for (Slots = NtfsCacheWantedSlots(); Slots > NTFS_CACHE_FALLBACK_SLOTS; Slots /= 2)
+        {
+            NtfsCacheSlots = (NTFS_CACHE_SLOT*)ExAllocatePoolZero(NonPagedPoolNx,
+                                                                  Slots * sizeof(NTFS_CACHE_SLOT),
+                                                                  'CftN');
+            NtfsCacheWriteVersion = (ULONGLONG*)ExAllocatePoolZero(NonPagedPoolNx,
+                                                                   Slots / NTFS_CACHE_WAYS * sizeof(ULONGLONG),
+                                                                   'CftN');
+            if (NtfsCacheSlots && NtfsCacheWriteVersion)
+                break;
+            if (NtfsCacheSlots)
+                ExFreePoolWithTag(NtfsCacheSlots, 'CftN');
+            if (NtfsCacheWriteVersion)
+                ExFreePoolWithTag(NtfsCacheWriteVersion, 'CftN');
+            NtfsCacheSlots = NULL;
+            NtfsCacheWriteVersion = NULL;
+        }
+        if (!NtfsCacheSlots)
+        {
+            Slots = NTFS_CACHE_FALLBACK_SLOTS;
+            NtfsCacheSlots = NtfsCacheFallbackSlots;
+            NtfsCacheWriteVersion = NtfsCacheFallbackVersions;
+        }
+        NtfsCacheSlotCount = Slots;
+        NtfsCacheSetMask = Slots / NTFS_CACHE_WAYS - 1;
         NtfsCacheDiscardAll();
         KeInitializeTimer(&NtfsCacheLazyTimer);
         KeInitializeDpc(&NtfsCacheLazyDpc, NtfsCacheLazyDpcRoutine, NULL);
@@ -488,6 +577,9 @@ NtfsCacheFlushSome(_In_ ULONG Budget)
         BOOLEAN Dirty;
         PDEVICE_OBJECT Owner;
 
+        /* Most slots are clean: look before taking the lock for one */
+        if (!NtfsCacheSlots[Index].Dirty)
+            continue;
         ExAcquireFastMutex(&NtfsCacheMutex);
         Block = NtfsCacheSlots[Index].Tag;
         Dirty = NtfsCacheSlots[Index].Dirty;
@@ -527,6 +619,8 @@ NtfsCacheFlushAll(_In_opt_ PDEVICE_OBJECT OnlyOwner)
         BOOLEAN Dirty;
         PDEVICE_OBJECT Owner;
 
+        if (!NtfsCacheSlots[Index].Dirty)
+            continue;
         ExAcquireFastMutex(&NtfsCacheMutex);
         Block = NtfsCacheSlots[Index].Tag;
         Dirty = NtfsCacheSlots[Index].Dirty;
@@ -684,6 +778,7 @@ NtfsCacheCopyOut(_In_ PDEVICE_OBJECT Owner,
     if (Slot && Slot->Data)
     {
         RtlCopyMemory(Buffer, Slot->Data + BlockOffset, Length);
+        NtfsCacheTouch(Slot);
         Hit = TRUE;
     }
     ExReleaseFastMutex(&NtfsCacheMutex);
@@ -746,6 +841,7 @@ NtfsCacheInstall(_In_ PDEVICE_OBJECT Owner,
     Slot->Owner = Owner;
     Slot->Generation++;
     Slot->Dirty = FALSE;
+    NtfsCacheTouch(Slot);
     ExReleaseFastMutex(&NtfsCacheMutex);
 }
 
