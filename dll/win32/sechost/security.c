@@ -369,6 +369,9 @@ static BOOL print_ace(void *pace, WCHAR **pwptr, ULONG *plen)
 {
     ACCESS_ALLOWED_ACE *piace; /* all the supported ACEs have the same memory layout */
     DWORD *sid_start;
+#ifdef __REACTOS__
+    const BYTE *ace_end;
+#endif
 
     piace = pace;
 
@@ -377,6 +380,29 @@ static BOOL print_ace(void *pace, WCHAR **pwptr, ULONG *plen)
         SetLastError(ERROR_INVALID_ACL);
         return FALSE;
     }
+#ifdef __REACTOS__
+    /* The ACL is not checked with IsValidAcl (see print_acl): everything read must lie within the ACE */
+    ace_end = (const BYTE *)pace + piace->Header.AceSize;
+    sid_start = &piace->SidStart;
+    if (is_object_ace(piace->Header.AceType))
+    {
+        ACCESS_ALLOWED_OBJECT_ACE *objace = pace;
+
+        sid_start++; /* Flags */
+        if (objace->Flags & ACE_OBJECT_TYPE_PRESENT)
+            sid_start += sizeof(GUID) / sizeof(*sid_start);
+        if (objace->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT)
+            sid_start += sizeof(GUID) / sizeof(*sid_start);
+    }
+    if ((const BYTE *)sid_start > ace_end ||
+        (SIZE_T)(ace_end - (const BYTE *)sid_start) < GetSidLengthRequired(0) ||
+        (SIZE_T)(ace_end - (const BYTE *)sid_start) < GetSidLengthRequired(((SID *)sid_start)->SubAuthorityCount) ||
+        ((SID *)sid_start)->SubAuthorityCount > SID_MAX_SUB_AUTHORITIES)
+    {
+        SetLastError(ERROR_INVALID_ACL);
+        return FALSE;
+    }
+#endif
 
     print_string(L"(", -1, pwptr, plen);
     switch (piace->Header.AceType)
