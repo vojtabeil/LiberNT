@@ -329,6 +329,10 @@ IsFirstLogon(
 BOOL
 CreateUserEnvironment(IN PWLSESSION Session);
 
+/* devnodes.c */
+VOID
+StartDeviceEventDelivery(VOID);
+
 /* notify.c */
 BOOL
 InitNotifications(VOID);
@@ -454,6 +458,10 @@ CloseAllDialogWindows(VOID);
 
 /* remote.c */
 struct _REMOTE_CONSOLE_MESSAGE;
+
+VOID
+SetSessionLogon(
+    _In_opt_ PLUID LogonId);
 
 BOOL
 StartRemoteConsole(

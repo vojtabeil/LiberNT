@@ -280,6 +280,26 @@ char* CDECL _strrev(char* str)
 }
 
 /*********************************************************************
+ *              _strset_s (MSVCRT.@)
+ */
+int CDECL _strset_s(char *str, size_t size, int value)
+{
+    char *p = str;
+
+    if(!MSVCRT_CHECK_PMT(str != NULL)) return EINVAL;
+    if(!MSVCRT_CHECK_PMT(size > 0)) return EINVAL;
+
+    while(*p && --size) *p++ = value;
+    if(!size) {
+        str[0] = 0;
+        _invalid_parameter(NULL, NULL, NULL, 0, 0);
+        *_errno() = EINVAL;
+        return EINVAL;
+    }
+    return 0;
+}
+
+/*********************************************************************
  *		_strset (MSVCRT.@)
  */
 char* CDECL _strset(char* str, int value)
@@ -3562,7 +3582,7 @@ int __cdecl _memicmp_l(const void *v1, const void *v2, size_t len, _locale_t loc
 
     while (len--)
     {
-        if ((ret = _tolower_l(*s1, locale) - _tolower_l(*s2, locale)))
+        if ((ret = _tolower_l((unsigned char)*s1, locale) - _tolower_l((unsigned char)*s2, locale)))
             break;
         s1++;
         s2++;

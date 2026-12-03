@@ -3,6 +3,11 @@ include_directories(${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl ${CMAKE_CURREN
 add_rpc_files(client ${REACTOS_SOURCE_DIR}/sdk/include/libernt/idl/seclogon.idl)
 
 list(APPEND SOURCE
+    TokenRegLsaAppMgmt.c
+    InstallTraceGuids.c
+    AuditPolicy.c
+    EventAccess.c
+    CredProtect.c
     BcdStoreAccess.c
     AddMandatoryAce.c
     ControlServiceEx.c
@@ -17,6 +22,11 @@ list(APPEND SOURCE
     DuplicateTokenEx.c
     EnableTraceEx.c
     EnumerateTraceGuidsEx.c
+    SechostExports.c
+    ServiceDynamic.c
+    ServiceWait.c
+    TraceEnable.c
+    TraceQueryInformation.c
     TraceCallback.c
     eventlog.c
     Hash.c
@@ -68,7 +78,6 @@ list(APPEND SOURCE
     ServiceCrash.c
     ServiceControlPipe.c
     ServiceDisplay.c
-    SechostExports.c
     ServiceEnv.c
     ServiceRegistryState.c
     ServiceNetwork.c

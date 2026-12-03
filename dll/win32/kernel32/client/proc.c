@@ -3330,10 +3330,12 @@ CreateProcessInternalW(IN HANDLE hUserToken,
     SIZE_T n;
     WCHAR SaveChar;
     ULONG Length, FileAttribs, CmdQuoteLength;
-    ULONG ResultSize;
+    ULONG ResultSize, ShellLength, ShellSeparatorLength;
     SIZE_T EnvironmentLength, CmdLineLength;
     PWCHAR QuotedCmdLine, AnsiCmdCommand, ExtBuffer, CurrentDirectory;
     PWCHAR NullBuffer, ScanString, NameBuffer, SearchPath, DebuggerCmdLine;
+    PWCHAR BatchShellPath;
+    WCHAR SystemDirectory[MAX_PATH];
     ANSI_STRING AnsiEnv;
     UNICODE_STRING UnicodeEnv, PathName;
     BOOLEAN SearchRetry, QuotesNeeded, CmdLineIsAppName, HasQuotes;
@@ -3427,6 +3429,7 @@ CreateProcessInternalW(IN HANDLE hUserToken,
     DebuggerString.Buffer = NULL;
     HasQuotes = FALSE;
     QuotedCmdLine = NULL;
+    BatchShellPath = NULL;
 
     /* Zero out initial VDM state */
     VdmAnsiEnv.Buffer = NULL;
@@ -4535,9 +4538,32 @@ StartScan:
                 /* Create it as a Unicode String */
                 RtlInitUnicodeString(&DebuggerString, AnsiCmdCommand);
 
+                ShellLength = GetSystemDirectoryW(SystemDirectory, RTL_NUMBER_OF(SystemDirectory));
+                if (!ShellLength || ShellLength >= RTL_NUMBER_OF(SystemDirectory))
+                {
+                    SetLastError(ERROR_PATH_NOT_FOUND);
+                    Result = FALSE;
+                    goto Quickie;
+                }
+
+                ShellSeparatorLength = SystemDirectory[ShellLength - 1] == L'\\' ? 0 : 1;
+                BatchShellPath = RtlAllocateHeap(RtlGetProcessHeap(),
+                                                 0,
+                                                 (ShellLength + ShellSeparatorLength + RTL_NUMBER_OF(L"cmd.exe")) * sizeof(WCHAR));
+                if (!BatchShellPath)
+                {
+                    BaseSetLastNTError(STATUS_NO_MEMORY);
+                    Result = FALSE;
+                    goto Quickie;
+                }
+
+                wcscpy(BatchShellPath, SystemDirectory);
+                if (ShellSeparatorLength) wcscat(BatchShellPath, L"\\");
+                wcscat(BatchShellPath, L"cmd.exe");
+
                 /* Set the command line to this */
                 lpCommandLine = DebuggerString.Buffer;
-                lpApplicationName = NULL;
+                lpApplicationName = BatchShellPath;
                 DPRINT("Retrying with: %S\n", lpCommandLine);
             }
 
@@ -5651,6 +5677,7 @@ Quickie:
 
     /* Unconditionally free all the name parsing buffers we always allocate */
     RtlFreeHeap(RtlGetProcessHeap(), 0, QuotedCmdLine);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, BatchShellPath);
     RtlFreeHeap(RtlGetProcessHeap(), 0, NameBuffer);
     RtlFreeHeap(RtlGetProcessHeap(), 0, CurrentDirectory);
     RtlFreeHeap(RtlGetProcessHeap(), 0, FreeBuffer);

@@ -236,7 +236,7 @@ static DWORD calc_arg_size(MIDL_STUB_MESSAGE *pStubMsg, PFORMAT_STRING pFormat)
 
 void WINAPI NdrRpcSmSetClientToOsf(PMIDL_STUB_MESSAGE pMessage)
 {
-#if 0 /* these functions are not defined yet */
+#ifdef __REACTOS__
     pMessage->pfnAllocate = NdrRpcSmClientAllocate;
     pMessage->pfnFree = NdrRpcSmClientFree;
 #endif
@@ -1455,7 +1455,7 @@ LONG WINAPI NdrStubCall2(
 
     /* use alternate memory allocation routines */
     if (pProcHeader->Oi_flags & Oi_RPCSS_ALLOC_USED)
-#if 0
+#ifdef __REACTOS__
           NdrRpcSsEnableAllocate(&stubMsg);
 #else
           FIXME("Set RPCSS memory allocation routines\n");
@@ -1644,6 +1644,10 @@ LONG WINAPI NdrStubCall2(
     if (pProcHeader->Oi_flags & Oi_FULL_PTR_USED)
         NdrFullPointerXlatFree(stubMsg.FullPtrXlatTables);
 
+#ifdef __REACTOS__
+    if (pProcHeader->Oi_flags & Oi_RPCSS_ALLOC_USED)
+        NdrRpcSsDisableAllocate(&stubMsg);
+#endif
     /* free server function stack */
     free(args);
 
@@ -2228,8 +2232,8 @@ void RPC_ENTRY NdrAsyncServerCall(PRPC_MESSAGE pRpcMsg)
 
     /* use alternate memory allocation routines */
     if (pProcHeader->Oi_flags & Oi_RPCSS_ALLOC_USED)
-#if 0
-          NdrRpcSsEnableAllocate(&stubMsg);
+#ifdef __REACTOS__
+          NdrRpcSsEnableAllocate(async_call_data->pStubMsg);
 #else
           FIXME("Set RPCSS memory allocation routines\n");
 #endif
@@ -2396,6 +2400,10 @@ RPC_STATUS NdrpCompleteAsyncServerCall(RPC_ASYNC_STATE *pAsync, void *Reply)
         NdrFullPointerXlatFree(pStubMsg->FullPtrXlatTables);
 #endif
 
+#ifdef __REACTOS__
+    if (async_call_data->pProcHeader->Oi_flags & Oi_RPCSS_ALLOC_USED)
+        NdrRpcSsDisableAllocate(async_call_data->pStubMsg);
+#endif
     /* free server function stack */
     free(async_call_data->pStubMsg->StackTop);
     I_RpcFree(async_call_data);

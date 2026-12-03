@@ -293,6 +293,10 @@
 292 stdcall LPSAFEARRAY_UserMarshal(ptr ptr ptr)
 293 stdcall LPSAFEARRAY_UserUnmarshal(ptr ptr ptr)
 294 stdcall LPSAFEARRAY_UserFree(ptr ptr)
+@ stub -arch=win64 VARIANT_UserSize64
+@ stub -arch=win64 VARIANT_UserMarshal64
+@ stub -arch=win64 VARIANT_UserUnmarshal64
+@ stub -arch=win64 VARIANT_UserFree64
 @ stdcall -arch=win64 LPSAFEARRAY_UserSize64(ptr long ptr) LPSAFEARRAY_UserSize
 @ stdcall -arch=win64 LPSAFEARRAY_UserMarshal64(ptr ptr ptr) LPSAFEARRAY_UserMarshal
 @ stdcall -arch=win64 LPSAFEARRAY_UserUnmarshal64(ptr ptr ptr) LPSAFEARRAY_UserUnmarshal

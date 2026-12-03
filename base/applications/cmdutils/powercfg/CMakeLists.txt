@@ -1,7 +1,5 @@
-
-add_executable(powercfg_cmd powercfg.c powercfg.rc)
-set_module_type(powercfg_cmd win32cui UNICODE)
-target_link_libraries(powercfg_cmd conutils)
-add_importlibs(powercfg_cmd powrprof advapi32 msvcrt kernel32)
-set_target_properties(powercfg_cmd PROPERTIES OUTPUT_NAME "powercfg")
-add_cd_file(TARGET powercfg_cmd DESTINATION reactos/system32 FOR all)
+add_executable(powercfgexe powercfg.c)
+set_target_properties(powercfgexe PROPERTIES OUTPUT_NAME powercfg)
+set_module_type(powercfgexe win32cui UNICODE)
+add_importlibs(powercfgexe powrprof msvcrt kernel32 ntdll)
+add_cd_file(TARGET powercfgexe DESTINATION reactos/system32 FOR all)

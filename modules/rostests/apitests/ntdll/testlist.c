@@ -24,6 +24,7 @@ extern void func__wcsicmp(void);
 extern void func__wcslwr(void);
 extern void func__wcsnicmp(void);
 extern void func__wcsupr(void);
+extern void func__memicmp(void);
 extern void func_mbstowcs(void);
 extern void func_setjmp(void);
 extern void func_sprintf(void);
@@ -59,6 +60,7 @@ extern void func_load_notifications(void);
 extern void func_memmove(void);
 extern void func_memset(void);
 extern void func_Breakpoint(void);
+extern void func_BusyProcessorInterrupts(void);
 extern void func_ExceptionLoaderList(void);
 extern void func_FastFail(void);
 extern void func_IoCounters(void);
@@ -75,6 +77,8 @@ extern void func_NtCompareTokens(void);
 #if defined(_M_IX86) || defined(_M_AMD64)
 extern void func_NtContinue(void);
 #endif
+extern void func_NtConvertAuxiliaryCounter(void);
+extern void func_NtCopyFileChunk(void);
 #ifdef _M_AMD64
 extern void func_LdrScp(void);
 extern void func_NullGsSelector(void);
@@ -210,6 +214,7 @@ extern void func_RtlGetLengthWithoutTrailingPathSeperators(void);
 extern void func_RtlGetLongestNtPathLength(void);
 extern void func_RtlGetNtProductType(void);
 extern void func_RtlGetVersion(void);
+extern void func_RtlTimeToSecondsSince1980(void);
 extern void func_RtlGetProcessHeaps(void);
 extern void func_RtlHeapApis(void);
 extern void func_RtlGetProductInfo(void);
@@ -244,6 +249,7 @@ extern void func_RtlQueryEnvironmentVariable(void);
 extern void func_RtlQueryEnvironmentVariable_U(void);
 extern void func_RtlQueryRegistryValues(void);
 extern void func_RtlQueryTimeZoneInformation(void);
+extern void func_RtlSecondsSince1980ToTime(void);
 extern void func_RtlReAllocateHeap(void);
 extern void func_RtlSRWLock(void);
 extern void func_RtlRemovePrivileges(void);
@@ -291,6 +297,7 @@ extern void func_RtlWnfAndSqm(void);
 extern void func_WinSqmSession(void);
 extern void func_RtlCheckPortableOperatingSystem(void);
 
+extern void func_RtlEncodableLength(void);
 const struct test winetest_testlist[] =
 {
     { "LdrSystemDllRelocation", func_LdrSystemDllRelocation },
@@ -316,6 +323,7 @@ const struct test winetest_testlist[] =
     { "_wcslwr", func__wcslwr },
     { "_wcsnicmp", func__wcsnicmp },
     { "_wcsupr", func__wcsupr },
+    { "_memicmp", func__memicmp },
     { "mbstowcs", func_mbstowcs },
     { "setjmp", func_setjmp },
     { "sprintf", func_sprintf },
@@ -349,6 +357,7 @@ const struct test winetest_testlist[] =
     { "memset",                         func_memset },
     { "ApiSetMap",                      func_ApiSetMap },
     { "Breakpoint",                     func_Breakpoint },
+    { "BusyProcessorInterrupts",        func_BusyProcessorInterrupts },
     { "ExceptionLoaderList",            func_ExceptionLoaderList },
     { "FastFail",                       func_FastFail },
     { "IoCounters",                     func_IoCounters },
@@ -365,6 +374,8 @@ const struct test winetest_testlist[] =
 #if defined(_M_IX86) || defined(_M_AMD64)
     { "NtContinue",                     func_NtContinue },
 #endif
+    { "NtConvertAuxiliaryCounter",      func_NtConvertAuxiliaryCounter },
+    { "NtCopyFileChunk",                func_NtCopyFileChunk },
 #ifdef _M_AMD64
     { "LdrScp",                         func_LdrScp },
     { "NullGsSelector",                 func_NullGsSelector },
@@ -501,6 +512,7 @@ const struct test winetest_testlist[] =
     { "RtlGetLongestNtPathLength",      func_RtlGetLongestNtPathLength },
     { "RtlGetNtProductType",            func_RtlGetNtProductType },
     { "RtlGetVersion",                  func_RtlGetVersion },
+    { "RtlTimeToSecondsSince1980", func_RtlTimeToSecondsSince1980 },
     { "RtlGetProcessHeaps",             func_RtlGetProcessHeaps },
     { "RtlHeapApis",                    func_RtlHeapApis },
     { "RtlGetProductInfo",              func_RtlGetProductInfo },
@@ -535,6 +547,7 @@ const struct test winetest_testlist[] =
     { "RtlQueryEnvironmentVariable_U",  func_RtlQueryEnvironmentVariable_U },
     { "RtlQueryRegistryValues",         func_RtlQueryRegistryValues },
     { "RtlQueryTimeZoneInformation",    func_RtlQueryTimeZoneInformation },
+    { "RtlSecondsSince1980ToTime", func_RtlSecondsSince1980ToTime },
     { "RtlReAllocateHeap",              func_RtlReAllocateHeap },
     { "RtlSRWLock",                     func_RtlSRWLock },
     { "RtlRemovePrivileges",            func_RtlRemovePrivileges },
@@ -585,5 +598,6 @@ const struct test winetest_testlist[] =
     { "RtlWnfAndSqm", func_RtlWnfAndSqm },
     { "WinSqmSession", func_WinSqmSession },
     { "RtlCheckPortableOperatingSystem", func_RtlCheckPortableOperatingSystem },
+    { "RtlEncodableLength", func_RtlEncodableLength },
     { 0, 0 }
 };

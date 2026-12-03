@@ -14,6 +14,7 @@ extern void func_MenuTheme(void);
 extern void func_NonClientActivate(void);
 extern void func_NonClientBorder(void);
 extern void func_NonClientCaption(void);
+extern void func_NonClientContentBackdrop(void);
 extern void func_NonClientHitTest(void);
 extern void func_PreferredAppMode(void);
 extern void func_SetThemeAppProperties(void);
@@ -26,6 +27,7 @@ extern void func_ThemeRendering(void);
 extern void func_ThemeShellTransition(void);
 extern void func_ThemeSysSize(void);
 
+extern void func_PanningFeedback(void);
 const struct test winetest_testlist[] =
 {
     { "CaptionGlyphs", func_CaptionGlyphs },
@@ -40,6 +42,7 @@ const struct test winetest_testlist[] =
     { "NonClientActivate", func_NonClientActivate },
     { "NonClientBorder", func_NonClientBorder },
     { "NonClientCaption", func_NonClientCaption },
+    { "NonClientContentBackdrop", func_NonClientContentBackdrop },
     { "NonClientHitTest", func_NonClientHitTest },
     { "PreferredAppMode", func_PreferredAppMode },
     { "SetWindowTheme", func_SetWindowTheme },
@@ -51,5 +54,6 @@ const struct test winetest_testlist[] =
     { "ThemeRendering", func_ThemeRendering },
     { "ThemeShellTransition", func_ThemeShellTransition },
     { "ThemeSysSize", func_ThemeSysSize },
+    { "PanningFeedback", func_PanningFeedback },
     { 0, 0 }
 };

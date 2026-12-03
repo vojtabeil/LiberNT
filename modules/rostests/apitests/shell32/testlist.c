@@ -13,18 +13,24 @@ extern void func_KnownFolderName(void);
 extern void func_LocalizedName(void);
 extern void func_SHAssocEnumHandlers(void);
 extern void func_SHGetDriveMedia(void);
+extern void func_DriveBackupAvailability(void);
 extern void func_StockIconResources(void);
 extern void func_Control_RunDLLW(void);
 extern void func_CFSFolder(void);
+extern void func_DesktopPropertiesMnemonic(void);
 extern void func_CheckEscapes(void);
 extern void func_CIDLData(void);
 extern void func_CMyComputer(void);
+extern void func_DriveDesktopShortcut(void);
 extern void func_CommandLineToArgvW(void);
 extern void func_ControlPanelItem(void);
 extern void func_CShellDesktop(void);
+extern void func_DesktopNamespaceMenu(void);
 extern void func_DesktopProperties(void);
 extern void func_DesktopRename(void);
+extern void func_DesktopFolderNotifications(void);
 extern void func_CShellDispatch(void);
+extern void func_DesktopLink(void);
 extern void func_CShellLink(void);
 extern void func_CUserNotification(void);
 extern void func_DragDrop(void);
@@ -36,12 +42,14 @@ extern void func_FolderOptionsControlPanel(void);
 extern void func_GetDisplayNameOf(void);
 extern void func_GUIDFromString(void);
 extern void func_IconPositions(void);
+extern void func_ExplorerLabelLanguage(void);
 extern void func_ImageAssociations(void);
 extern void func_ILCreateFromPath(void);
 extern void func_ILIsEqual(void);
 extern void func_Int64ToString(void);
 extern void func_IShellFolderViewCB(void);
 extern void func_LockServer(void);
+extern void func_DesktopNetworkFind(void);
 extern void func_menu(void);
 extern void func_OpenAs_RunDLL(void);
 extern void func_PathIsEqualOrSubFolder(void);
@@ -80,6 +88,7 @@ extern void func_SHGetAttributesFromDataObject(void);
 extern void func_SHOpenFolderAndSelectItems(void);
 extern void func_SHGetComputerDisplayNameW(void);
 extern void func_SHGetFileInfo(void);
+extern void func_DesktopShortcutCaption(void);
 extern void func_SHGetUnreadMailCountW(void);
 extern void func_SHGetUserDisplayName(void);
 extern void func_SHIsBadInterfacePtr(void);
@@ -91,11 +100,14 @@ extern void func_SHRestricted(void);
 extern void func_SHSetUnreadMailCountW(void);
 extern void func_StrRStr(void);
 extern void func_UsersFilesFolder(void);
+extern void func_DesktopRenameAvailability(void);
+extern void func_StartButtonExplorerMenu(void);
 extern void func_StartMenuPin(void);
 
 extern void func_Win81Ordinals(void);
 
 extern void func_LargeFileSize(void);
+extern void func_DeleteLongPath(void);
 extern void func_ModernShell(void);
 extern void func_Thumbnails(void);
 extern void func_ShellItemProperties(void);
@@ -107,6 +119,7 @@ extern void func_PreviewHandler(void);
 const struct test winetest_testlist[] =
 {
     { "LargeFileSize", func_LargeFileSize },
+    { "DeleteLongPath", func_DeleteLongPath },
     { "ModernShell", func_ModernShell },
     { "Thumbnails", func_Thumbnails },
     { "ShellItemProperties", func_ShellItemProperties },
@@ -115,6 +128,7 @@ const struct test winetest_testlist[] =
     { "RunFileDlg", func_RunFileDlg },
     { "PreviewHandler", func_PreviewHandler },
     { "WindowPropertyStore", func_WindowPropertyStore },
+    { "StartButtonExplorerMenu", func_StartButtonExplorerMenu },
     { "StartMenuPin", func_StartMenuPin },
     { "AddCommas", func_AddCommas },
     { "AssocCreateElement", func_AssocCreateElement },
@@ -126,18 +140,24 @@ const struct test winetest_testlist[] =
     { "LocalizedName", func_LocalizedName },
     { "SHAssocEnumHandlers", func_SHAssocEnumHandlers },
     { "SHGetDriveMedia", func_SHGetDriveMedia },
+    { "DriveBackupAvailability", func_DriveBackupAvailability },
     { "StockIconResources", func_StockIconResources },
     { "Control_RunDLLW", func_Control_RunDLLW },
     { "CFSFolder", func_CFSFolder },
+    { "DesktopPropertiesMnemonic", func_DesktopPropertiesMnemonic },
     { "CheckEscapes", func_CheckEscapes },
     { "CIDLData", func_CIDLData },
     { "CMyComputer", func_CMyComputer },
+    { "DriveDesktopShortcut", func_DriveDesktopShortcut },
     { "CommandLineToArgvW", func_CommandLineToArgvW },
     { "ControlPanelItem", func_ControlPanelItem },
     { "CShellDesktop", func_CShellDesktop },
+    { "DesktopNamespaceMenu", func_DesktopNamespaceMenu },
     { "DesktopProperties", func_DesktopProperties },
     { "DesktopRename", func_DesktopRename },
+    { "DesktopFolderNotifications", func_DesktopFolderNotifications },
     { "CShellDispatch", func_CShellDispatch },
+    { "DesktopLink", func_DesktopLink },
     { "CShellLink", func_CShellLink },
     //{ "CUserNotification", func_CUserNotification }, // Test is broken on Win 2003
     { "DragDrop", func_DragDrop },
@@ -149,12 +169,14 @@ const struct test winetest_testlist[] =
     { "GetDisplayNameOf", func_GetDisplayNameOf },
     { "GUIDFromString", func_GUIDFromString },
     { "IconPositions", func_IconPositions },
+    { "ExplorerLabelLanguage", func_ExplorerLabelLanguage },
     { "ImageAssociations", func_ImageAssociations },
     { "ILCreateFromPath", func_ILCreateFromPath },
     { "ILIsEqual", func_ILIsEqual },
     { "Int64ToString", func_Int64ToString },
     { "IShellFolderViewCB", func_IShellFolderViewCB },
     { "LockServer", func_LockServer },
+    { "DesktopNetworkFind", func_DesktopNetworkFind },
     { "menu", func_menu },
     //{ "OpenAs_RunDLL", func_OpenAs_RunDLL }, // Test hangs on Win 2003
     { "PathIsEqualOrSubFolder", func_PathIsEqualOrSubFolder },
@@ -193,6 +215,7 @@ const struct test winetest_testlist[] =
     { "SHOpenFolderAndSelectItems", func_SHOpenFolderAndSelectItems },
     { "SHGetComputerDisplayNameW", func_SHGetComputerDisplayNameW },
     { "SHGetFileInfo", func_SHGetFileInfo },
+    { "DesktopShortcutCaption", func_DesktopShortcutCaption },
     { "SHGetUnreadMailCountW", func_SHGetUnreadMailCountW },
     { "SHGetUserDisplayName", func_SHGetUserDisplayName },
     { "SHIsBadInterfacePtr", func_SHIsBadInterfacePtr },
@@ -204,6 +227,7 @@ const struct test winetest_testlist[] =
     { "SHSetUnreadMailCountW", func_SHSetUnreadMailCountW },
     { "StrRStr", func_StrRStr },
     { "UsersFilesFolder", func_UsersFilesFolder },
+    { "DesktopRenameAvailability", func_DesktopRenameAvailability },
 
     { "Win81Ordinals", func_Win81Ordinals },
     { 0, 0 }

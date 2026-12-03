@@ -2030,7 +2030,15 @@ static HRESULT wined3d_swapchain_state_init(struct wined3d_swapchain_state *stat
     {
         RECT client_rect;
 
-        GetClientRect(window, &client_rect);
+        if (!GetClientRect(window, &client_rect))
+        {
+            if (!state->desc.backbuffer_width || !state->desc.backbuffer_height)
+            {
+                WARN("Window %p has no client rect to size the back buffer from.\n", window);
+                return WINED3DERR_INVALIDCALL;
+            }
+            SetRectEmpty(&client_rect);
+        }
         TRACE("Client rect %s.\n", wine_dbgstr_rect(&client_rect));
 
         if (!state->desc.backbuffer_width)
@@ -2166,7 +2174,10 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         FIXME("Unimplemented swap effect %#x.\n", desc->swap_effect);
 
     if (FAILED(hr = wined3d_swapchain_desc_validate_flags(desc)))
+    {
+        wined3d_mutex_unlock();
         return hr;
+    }
 
     window = desc->device_window ? desc->device_window : device->create_parms.focus_window;
     TRACE("Using target window %p.\n", window);

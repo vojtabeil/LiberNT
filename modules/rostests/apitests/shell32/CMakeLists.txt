@@ -13,6 +13,7 @@ list(APPEND SOURCE
     LocalizedName.cpp
     SHAssocEnumHandlers.cpp
     SHGetDriveMedia.cpp
+    DriveBackupAvailability.cpp
     StockIconResources.c
     CFSFolder.cpp
     CheckEscapes.cpp
@@ -94,6 +95,7 @@ list(APPEND SOURCE
 
 list(APPEND PCH_SKIP_SOURCE
     LargeFileSize.c
+    DeleteLongPath.c
     ModernShell.c
     StartMenuPin.c
     Win81Ordinals.c

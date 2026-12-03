@@ -1058,6 +1058,47 @@ extern BOOLEAN
 HalpQueryAcpiRootPointer(
     _Out_ PPHYSICAL_ADDRESS Address);
 
+#define HALP_ARM64_PROFILE_MINIMUM_INTERVAL 10000
+#define HALP_ARM64_PROFILE_MAXIMUM_INTERVAL 1000000
+#define HALP_ARM64_PROFILE_DEFAULT_INTERVAL 100000
+
+static ULONG HalpArm64ProfileInterval;
+
+static
+NTSTATUS
+HalpQueryProfileSource(
+    _In_ ULONG BufferSize,
+    _Inout_ PVOID Buffer,
+    _Out_opt_ PULONG ReturnedLength)
+{
+    PHAL_PROFILE_SOURCE_INFORMATION_EX Extended = Buffer;
+    PHAL_PROFILE_SOURCE_INFORMATION Information = Buffer;
+    BOOLEAN Supported;
+
+    if (Buffer == NULL || BufferSize < sizeof(*Information))
+        return STATUS_INFO_LENGTH_MISMATCH;
+
+    Supported = (Information->Source == ProfileTime);
+    if (BufferSize >= sizeof(*Extended))
+    {
+        Extended->Supported = Supported;
+        Extended->Interval = Supported ? HalpArm64ProfileInterval : 0;
+        Extended->DefInterval = Supported ? HALP_ARM64_PROFILE_DEFAULT_INTERVAL : 0;
+        Extended->MinInterval = Supported ? HALP_ARM64_PROFILE_MINIMUM_INTERVAL : 0;
+        Extended->MaxInterval = Supported ? HALP_ARM64_PROFILE_MAXIMUM_INTERVAL : 0;
+        if (ReturnedLength)
+            *ReturnedLength = sizeof(*Extended);
+    }
+    else
+    {
+        Information->Supported = Supported;
+        Information->Interval = Supported ? HalpArm64ProfileInterval : 0;
+        if (ReturnedLength)
+            *ReturnedLength = sizeof(*Information);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 NTAPI
 HaliQuerySystemInformation(
@@ -1071,6 +1112,9 @@ HaliQuerySystemInformation(
 
     switch (InformationClass)
     {
+        case HalProfileSourceInformation:
+            return HalpQueryProfileSource(BufferSize, Buffer, ReturnedLength);
+
         case HalAcpiAuditInformation:
         {
             HAL_ACPI_ROOT_POINTER_INFORMATION *Info;
@@ -2670,6 +2714,37 @@ HalpArm64GetDmaAdapter(
     _In_ PDEVICE_DESCRIPTION DeviceDescription,
     _Out_ PULONG NumberOfMapRegisters);
 
+static
+NTSTATUS
+NTAPI
+HalpArm64QueryAuxiliaryCounterFrequency(
+    _Out_opt_ PULONG64 AuxiliaryCounterFrequency)
+{
+    if (AuxiliaryCounterFrequency != NULL)
+        *AuxiliaryCounterFrequency = HalpReadCntfrq();
+    return STATUS_SUCCESS;
+}
+
+/* The performance counter is the architectural counter itself, so both sides of a conversion are the same count */
+static
+NTSTATUS
+NTAPI
+HalpArm64ConvertCounter(
+    _In_ ULONG64 Value,
+    _Out_ PULONG64 Converted,
+    _Out_opt_ PULONG64 ConversionError)
+{
+    if (ConversionError != NULL)
+        *ConversionError = 0;
+    if (Value == 0)
+    {
+        *Converted = 0;
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Converted = Value;
+    return STATUS_SUCCESS;
+}
+
 CODE_SEG("INIT")
 BOOLEAN
 NTAPI
@@ -2685,6 +2760,9 @@ HalInitSystem(
         return TRUE;
     }
     HalpSecondaryInitializeDispatch();
+    HalTimerQueryAuxiliaryCounterFrequency = HalpArm64QueryAuxiliaryCounterFrequency;
+    HalTimerConvertPerformanceCounterToAuxiliaryCounter = HalpArm64ConvertCounter;
+    HalTimerConvertAuxiliaryCounterToPerformanceCounter = HalpArm64ConvertCounter;
 
     if (BootPhase != 0)
     {
@@ -6430,7 +6508,7 @@ HalSetEnvironmentVariable(
  * last profile is removed.
  */
 static volatile LONG HalpArm64ProfileSources = 0;   /* bitmask of active KPROFILE_SOURCEs */
-static ULONG HalpArm64ProfileInterval = 100000;     /* requested interval, 100ns units */
+static ULONG HalpArm64ProfileInterval = HALP_ARM64_PROFILE_DEFAULT_INTERVAL;     /* requested interval, 100ns units */
 static LONG HalpArm64ProfileAccum[MAXIMUM_PROCESSORS];
 
 BOOLEAN
@@ -6467,8 +6545,10 @@ HalSetProfileInterval(
      * resolution request can shorten it to the 1 ms NT minimum that
      * HalSetTimeIncrement accepts. A tick longer than the interval yields one
      * sample per tick; longer intervals accumulate in HalArm64ProfileSample. */
-    if (Interval < 10000)
-        Interval = 10000;
+    if (Interval < HALP_ARM64_PROFILE_MINIMUM_INTERVAL)
+        Interval = HALP_ARM64_PROFILE_MINIMUM_INTERVAL;
+    else if (Interval > HALP_ARM64_PROFILE_MAXIMUM_INTERVAL)
+        Interval = HALP_ARM64_PROFILE_MAXIMUM_INTERVAL;
 
     HalpArm64ProfileInterval = (ULONG)Interval;
     return Interval;

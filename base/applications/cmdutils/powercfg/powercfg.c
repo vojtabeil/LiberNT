@@ -1,553 +1,625 @@
 /*
- * PROJECT:     LiberNT Power Configuration command line tool
+ * PROJECT:     LiberNT power configuration utility
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     powercfg: lists, selects and changes the power schemes
- * COPYRIGHT:   Copyright 2026 LiberNT Project
- *
- * The schemes, their settings and the active scheme are kept by powrprof
- * (PowerGetActiveScheme, PowerSetActiveScheme, Power*ValueIndex); this tool
- * is the command line over them, with the Windows syntax and output format:
- *   /list, /getactivescheme, /setactive, /change, /query,
- *   /setacvalueindex, /setdcvalueindex
- * Without it, "powercfg" in PowerShell resolved to powercfg.cpl and opened
- * the Control Panel applet, which waited for a user who was not there.
+ * PURPOSE:     Lists the power plans and changes the active plan and its settings from the command line
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF
  */
 
+#include <windows.h>
+#include <powrprof.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 
-#include <windef.h>
-#include <winbase.h>
-#include <winreg.h>
-#include <powrprof.h>
-#include <strsafe.h>
+#include "aliases.h"
 
-#include <conutils.h>
+#define POWERCFG_GUID_LENGTH 36
 
-static const GUID SchemeMin = { 0x8C5E7FDA, 0xE8BF, 0x4A96, { 0x9A, 0x85, 0xA6, 0xE2, 0x3A, 0x8C, 0x63, 0x5C } };
-static const GUID SchemeMax = { 0xA1841308, 0x3541, 0x4FAB, { 0xBC, 0x81, 0xF7, 0x15, 0x56, 0xF2, 0x0B, 0x4A } };
-static const GUID SchemeBalanced = { 0x381B4222, 0xF694, 0x41F0, { 0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E } };
+ULONG NTAPI RtlNtStatusToDosError(LONG Status);
+#define POWERCFG_MAX_ITEMS 64
+#define POWERCFG_NAME_LENGTH 256
 
-static const GUID SubVideo = { 0x7516B95F, 0xF776, 0x4464, { 0x8C, 0x53, 0x06, 0x16, 0x7F, 0x40, 0xCC, 0x99 } };
-static const GUID SubSleep = { 0x238C9FA8, 0x0AAD, 0x41ED, { 0x83, 0xF4, 0x97, 0xBE, 0x24, 0x2C, 0x8F, 0x20 } };
-static const GUID SubDisk = { 0x0012EE47, 0x9041, 0x4B5D, { 0x9B, 0x77, 0x53, 0x5F, 0xBA, 0x8B, 0x14, 0x42 } };
-static const GUID SubProcessor = { 0x54533251, 0x82BE, 0x4824, { 0x96, 0xC1, 0x47, 0xB6, 0x0B, 0x74, 0x0D, 0x00 } };
-
-static const GUID VideoIdle = { 0x3C0BC021, 0xC8A8, 0x4E07, { 0xA9, 0x73, 0x6B, 0x14, 0xCB, 0xCB, 0x2B, 0x7E } };
-static const GUID StandbyIdle = { 0x29F6C1DB, 0x86DA, 0x48C5, { 0x9F, 0xDB, 0xF2, 0xB6, 0x7B, 0x1F, 0x44, 0xDA } };
-static const GUID HibernateIdle = { 0x9D7815A6, 0x7EE4, 0x497E, { 0x88, 0x88, 0x51, 0x5A, 0x05, 0xF0, 0x23, 0x64 } };
-static const GUID DiskIdle = { 0x6738E2C4, 0xE8A5, 0x4A42, { 0xB1, 0x6A, 0xE0, 0x40, 0xE7, 0x69, 0x75, 0x6E } };
-static const GUID ProcThrottleMin = { 0x893DEE8E, 0x2BEF, 0x41E0, { 0x89, 0xC6, 0xB5, 0x5D, 0x09, 0x29, 0x96, 0x4C } };
-static const GUID ProcThrottleMax = { 0xBC5038F7, 0x23E0, 0x4960, { 0x96, 0xDA, 0x33, 0xAB, 0xAF, 0x59, 0x35, 0xEC } };
-
-typedef struct _ALIAS
-{
-    const GUID *Guid;
-    PCWSTR Alias;
-    PCWSTR Name;
-} ALIAS;
-
-static const ALIAS Schemes[] =
-{
-    { &SchemeMin, L"SCHEME_MIN", L"High performance" },
-    { &SchemeMax, L"SCHEME_MAX", L"Power saver" },
-    { &SchemeBalanced, L"SCHEME_BALANCED", L"Balanced" },
-};
-
-static const ALIAS Subgroups[] =
-{
-    { &SubDisk, L"SUB_DISK", L"Hard disk" },
-    { &SubSleep, L"SUB_SLEEP", L"Sleep" },
-    { &SubProcessor, L"SUB_PROCESSOR", L"Processor power management" },
-    { &SubVideo, L"SUB_VIDEO", L"Display" },
-};
-
-typedef struct _SETTING
-{
-    const GUID *Subgroup;
-    const GUID *Guid;
-    PCWSTR Alias;
-    PCWSTR Name;
-    DWORD Maximum;
-    PCWSTR Units;
-} SETTING;
-
-static const SETTING Settings[] =
-{
-    { &SubDisk, &DiskIdle, L"DISKIDLE", L"Turn off hard disk after", 0xFFFFFFFF, L"Seconds" },
-    { &SubSleep, &StandbyIdle, L"STANDBYIDLE", L"Sleep after", 0xFFFFFFFF, L"Seconds" },
-    { &SubSleep, &HibernateIdle, L"HIBERNATEIDLE", L"Hibernate after", 0xFFFFFFFF, L"Seconds" },
-    { &SubProcessor, &ProcThrottleMin, L"PROCTHROTTLEMIN", L"Minimum processor state", 100, L"%" },
-    { &SubProcessor, &ProcThrottleMax, L"PROCTHROTTLEMAX", L"Maximum processor state", 100, L"%" },
-    { &SubVideo, &VideoIdle, L"VIDEOIDLE", L"Turn off display after", 0xFFFFFFFF, L"Seconds" },
-};
-
-/* /change names: the subgroup and setting each one writes, and AC or DC */
-typedef struct _CHANGE
+typedef struct _POWERCFG_TIMEOUT
 {
     PCWSTR Name;
-    const GUID *Subgroup;
-    const GUID *Setting;
+    PCWSTR Subgroup;
+    PCWSTR Setting;
     BOOL Ac;
-} CHANGE;
+} POWERCFG_TIMEOUT;
 
-static const CHANGE Changes[] =
+/* /change takes minutes and stores seconds */
+static const POWERCFG_TIMEOUT PowerCfgTimeouts[] =
 {
-    { L"monitor-timeout-ac", &SubVideo, &VideoIdle, TRUE },
-    { L"monitor-timeout-dc", &SubVideo, &VideoIdle, FALSE },
-    { L"disk-timeout-ac", &SubDisk, &DiskIdle, TRUE },
-    { L"disk-timeout-dc", &SubDisk, &DiskIdle, FALSE },
-    { L"standby-timeout-ac", &SubSleep, &StandbyIdle, TRUE },
-    { L"standby-timeout-dc", &SubSleep, &StandbyIdle, FALSE },
-    { L"hibernate-timeout-ac", &SubSleep, &HibernateIdle, TRUE },
-    { L"hibernate-timeout-dc", &SubSleep, &HibernateIdle, FALSE },
+    {L"monitor-timeout-ac", L"SUB_VIDEO", L"VIDEOIDLE", TRUE},
+    {L"monitor-timeout-dc", L"SUB_VIDEO", L"VIDEOIDLE", FALSE},
+    {L"disk-timeout-ac", L"SUB_DISK", L"DISKIDLE", TRUE},
+    {L"disk-timeout-dc", L"SUB_DISK", L"DISKIDLE", FALSE},
+    {L"standby-timeout-ac", L"SUB_SLEEP", L"STANDBYIDLE", TRUE},
+    {L"standby-timeout-dc", L"SUB_SLEEP", L"STANDBYIDLE", FALSE},
+    {L"hibernate-timeout-ac", L"SUB_SLEEP", L"HIBERNATEIDLE", TRUE},
+    {L"hibernate-timeout-dc", L"SUB_SLEEP", L"HIBERNATEIDLE", FALSE},
 };
-
-static void
-FormatGuid(_Out_writes_(37) PWSTR Buffer, _In_ const GUID *Guid)
-{
-    StringCchPrintfW(Buffer, 37, L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                     Guid->Data1, Guid->Data2, Guid->Data3,
-                     Guid->Data4[0], Guid->Data4[1], Guid->Data4[2], Guid->Data4[3],
-                     Guid->Data4[4], Guid->Data4[5], Guid->Data4[6], Guid->Data4[7]);
-}
 
 static int
-HexDigit(WCHAR Char)
+InvalidParameters(VOID)
 {
-    if (Char >= L'0' && Char <= L'9')
-        return Char - L'0';
-    if (Char >= L'a' && Char <= L'f')
-        return Char - L'a' + 10;
-    if (Char >= L'A' && Char <= L'F')
-        return Char - L'A' + 10;
-    return -1;
+    wprintf(L"Invalid Parameters -- try \"/?\" for help\n");
+    return 1;
 }
 
-/* xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx, with or without braces */
 static BOOL
-ParseGuid(_In_ PCWSTR Text, _Out_ GUID *Guid)
+ParseGuid(
+    PCWSTR Text,
+    GUID *Guid)
 {
-    BYTE Bytes[16];
-    SIZE_T Length = wcslen(Text);
-    UINT i, Byte = 0;
+    unsigned int Words[10];
+    unsigned long Data1;
+    size_t Length;
+    WCHAR Trailing;
+    int Index;
 
-    if (Length == 38 && Text[0] == L'{' && Text[37] == L'}')
-    {
+    if (*Text == L'{')
         Text++;
-        Length = 36;
-    }
-    if (Length != 36)
+    Length = wcslen(Text);
+    if (Length < POWERCFG_GUID_LENGTH || (Length > POWERCFG_GUID_LENGTH && Text[POWERCFG_GUID_LENGTH] != L'}'))
         return FALSE;
-    for (i = 0; i < 36;)
+    for (Index = 0; Index < POWERCFG_GUID_LENGTH; Index++)
     {
-        int High, Low;
-
-        if (i == 8 || i == 13 || i == 18 || i == 23)
-        {
-            if (Text[i] != L'-')
-                return FALSE;
-            i++;
-            continue;
-        }
-        High = HexDigit(Text[i]);
-        Low = HexDigit(Text[i + 1]);
-        if (High < 0 || Low < 0)
+        if ((Index == 8 || Index == 13 || Index == 18 || Index == 23) ? (Text[Index] != L'-') : !iswxdigit(Text[Index]))
             return FALSE;
-        Bytes[Byte++] = (BYTE)((High << 4) | Low);
-        i += 2;
     }
-    Guid->Data1 = ((DWORD)Bytes[0] << 24) | ((DWORD)Bytes[1] << 16) | ((DWORD)Bytes[2] << 8) | Bytes[3];
-    Guid->Data2 = (WORD)((Bytes[4] << 8) | Bytes[5]);
-    Guid->Data3 = (WORD)((Bytes[6] << 8) | Bytes[7]);
-    CopyMemory(Guid->Data4, &Bytes[8], 8);
+    if (swscanf(Text, L"%8lx-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x%c", &Data1, &Words[0], &Words[1], &Words[2], &Words[3],
+                &Words[4], &Words[5], &Words[6], &Words[7], &Words[8], &Words[9], &Trailing) < 11)
+    {
+        return FALSE;
+    }
+    Guid->Data1 = Data1;
+    Guid->Data2 = (USHORT)Words[0];
+    Guid->Data3 = (USHORT)Words[1];
+    for (Index = 0; Index < 8; Index++)
+        Guid->Data4[Index] = (UCHAR)Words[Index + 2];
     return TRUE;
 }
 
-static const ALIAS *
-FindAlias(_In_ const ALIAS *Table, _In_ SIZE_T Count, _In_ const GUID *Guid)
+static VOID
+FormatGuid(
+    const GUID *Guid,
+    WCHAR Text[POWERCFG_GUID_LENGTH + 1])
 {
-    SIZE_T i;
-
-    for (i = 0; i < Count; i++)
-    {
-        if (IsEqualGUID(Table[i].Guid, Guid))
-            return &Table[i];
-    }
-    return NULL;
+    _snwprintf(Text, POWERCFG_GUID_LENGTH + 1, L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", Guid->Data1,
+               Guid->Data2, Guid->Data3,
+               Guid->Data4[0], Guid->Data4[1], Guid->Data4[2], Guid->Data4[3], Guid->Data4[4], Guid->Data4[5],
+               Guid->Data4[6], Guid->Data4[7]);
+    Text[POWERCFG_GUID_LENGTH] = UNICODE_NULL;
 }
 
-static const SETTING *
-FindSetting(_In_ const GUID *Subgroup, _In_ const GUID *Setting)
-{
-    SIZE_T i;
-
-    for (i = 0; i < _countof(Settings); i++)
-    {
-        if (IsEqualGUID(Settings[i].Subgroup, Subgroup) && IsEqualGUID(Settings[i].Guid, Setting))
-            return &Settings[i];
-    }
-    return NULL;
-}
-
-/* A GUID or one of the table's aliases; SCHEME_CURRENT is handled by the caller */
+/* A plan, subgroup or setting is named by its GUID or its alias; SCHEME_CURRENT is the active plan */
 static BOOL
-ResolveAlias(_In_ PCWSTR Text, _In_ const ALIAS *Table, _In_ SIZE_T Count, _Out_ GUID *Guid)
+ResolveGuid(
+    PCWSTR Text,
+    GUID *Guid)
 {
-    SIZE_T i;
+    GUID *Active;
+    UINT Index;
 
-    for (i = 0; i < Count; i++)
+    if (!_wcsicmp(Text, L"SCHEME_CURRENT"))
     {
-        if (_wcsicmp(Text, Table[i].Alias) == 0)
-        {
-            *Guid = *Table[i].Guid;
-            return TRUE;
-        }
+        if (PowerGetActiveScheme(NULL, &Active) != ERROR_SUCCESS)
+            return FALSE;
+        *Guid = *Active;
+        LocalFree(Active);
+        return TRUE;
+    }
+    for (Index = 0; Index < _countof(PowerCfgAliases); Index++)
+    {
+        if (!_wcsicmp(Text, PowerCfgAliases[Index].Alias))
+            return ParseGuid(PowerCfgAliases[Index].Guid, Guid);
     }
     return ParseGuid(Text, Guid);
 }
 
 static BOOL
-ResolveSettingAlias(_In_ PCWSTR Text, _Out_ GUID *Guid)
+ParseValue(
+    PCWSTR Text,
+    DWORD *Value)
 {
-    SIZE_T i;
+    PWSTR End;
+    unsigned long Parsed;
 
-    for (i = 0; i < _countof(Settings); i++)
-    {
-        if (_wcsicmp(Text, Settings[i].Alias) == 0)
-        {
-            *Guid = *Settings[i].Guid;
-            return TRUE;
-        }
-    }
-    return ParseGuid(Text, Guid);
+    if (!*Text)
+        return FALSE;
+    Parsed = wcstoul(Text, &End, 0);
+    if (*End)
+        return FALSE;
+    *Value = (DWORD)Parsed;
+    return TRUE;
 }
 
-static DWORD
-GetActive(_Out_ GUID *Scheme)
+/* /GETACTIVESCHEME ends its one line without a line break */
+static VOID
+PrintScheme(
+    const GUID *Scheme,
+    BOOL Active,
+    BOOL LineBreak)
+{
+    WCHAR Text[POWERCFG_GUID_LENGTH + 1];
+    WCHAR Name[256];
+    DWORD Size = sizeof(Name);
+
+    FormatGuid(Scheme, Text);
+    if (PowerReadFriendlyName(NULL, Scheme, NULL, NULL, (UCHAR *)Name, &Size) != ERROR_SUCCESS)
+        Name[0] = UNICODE_NULL;
+    wprintf(L"Power Scheme GUID: %s  (%s)%s%s", Text, Name, Active ? L" *" : L"", LineBreak ? L"\n" : L"");
+}
+
+static int
+ListSchemes(VOID)
 {
     GUID *Active = NULL;
-    DWORD Error;
+    GUID Scheme;
+    DWORD Size;
+    ULONG Index;
 
-    Error = PowerGetActiveScheme(NULL, &Active);
-    if (Error != ERROR_SUCCESS)
-        return Error;
-    *Scheme = *Active;
-    LocalFree(Active);
-    return ERROR_SUCCESS;
-}
-
-static BOOL
-ResolveScheme(_In_ PCWSTR Text, _Out_ GUID *Scheme)
-{
-    if (_wcsicmp(Text, L"SCHEME_CURRENT") == 0)
-        return GetActive(Scheme) == ERROR_SUCCESS;
-    return ResolveAlias(Text, Schemes, _countof(Schemes), Scheme);
-}
-
-static void
-SchemeName(_In_ const GUID *Scheme, _Out_writes_(cchName) PWSTR Name, _In_ DWORD cchName)
-{
-    const ALIAS *Alias;
-    DWORD Size = cchName * sizeof(WCHAR);
-
-    if (PowerReadFriendlyName(NULL, Scheme, NULL, NULL, (PUCHAR)Name, &Size) == ERROR_SUCCESS && Name[0])
-        return;
-    Alias = FindAlias(Schemes, _countof(Schemes), Scheme);
-    StringCchCopyW(Name, cchName, Alias ? Alias->Name : L"");
-}
-
-static void
-PrintSchemeLine(_In_ const GUID *Scheme, _In_ BOOL MarkActive)
-{
-    WCHAR GuidText[37], Name[128];
-
-    FormatGuid(GuidText, Scheme);
-    SchemeName(Scheme, Name, _countof(Name));
-    ConPrintf(StdOut, L"Power Scheme GUID: %s  (%s)%s\n", GuidText, Name, MarkActive ? L" *" : L"");
-}
-
-static int
-Fail(_In_ DWORD Error)
-{
-    if (Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND)
-        ConPrintf(StdErr, L"The power scheme, subgroup or setting specified does not exist.\n");
-    else if (Error == ERROR_ACCESS_DENIED)
-        ConPrintf(StdErr, L"You do not have permission to enable this setting.\n");
-    else
-        ConPrintf(StdErr, L"An unexpected error condition has occurred (error %lu).\n", Error);
-    return 1;
-}
-
-static int
-InvalidParameters(void)
-{
-    ConPrintf(StdErr, L"Invalid Parameters -- try \"/?\" for help\n");
-    return 1;
-}
-
-static int
-DoList(void)
-{
-    GUID Active, Scheme;
-    DWORD Index, Size;
-    BOOL HaveActive = (GetActive(&Active) == ERROR_SUCCESS);
-
-    ConPrintf(StdOut, L"\nExisting Power Schemes (* Active)\n-----------------------------------\n");
-    for (Index = 0;; Index++)
+    if (PowerGetActiveScheme(NULL, &Active) != ERROR_SUCCESS)
+        Active = NULL;
+    wprintf(L"\nExisting Power Schemes (* Active)\n-----------------------------------\n");
+    for (Index = 0; ; Index++)
     {
         Size = sizeof(Scheme);
         if (PowerEnumerate(NULL, NULL, NULL, ACCESS_SCHEME, Index, (UCHAR *)&Scheme, &Size) != ERROR_SUCCESS)
             break;
-        PrintSchemeLine(&Scheme, HaveActive && IsEqualGUID(&Scheme, &Active));
+        PrintScheme(&Scheme, Active && IsEqualGUID(&Scheme, Active), TRUE);
     }
+    if (Active)
+        LocalFree(Active);
     return 0;
 }
 
 static int
-DoGetActive(void)
+ShowActiveScheme(VOID)
 {
-    GUID Active;
-    DWORD Error = GetActive(&Active);
+    GUID *Active;
 
-    if (Error != ERROR_SUCCESS)
-        return Fail(Error);
-    PrintSchemeLine(&Active, FALSE);
+    if (PowerGetActiveScheme(NULL, &Active) != ERROR_SUCCESS)
+        return InvalidParameters();
+    PrintScheme(Active, FALSE, FALSE);
+    LocalFree(Active);
     return 0;
 }
 
 static int
-DoSetActive(_In_ PCWSTR Text)
+SetActiveScheme(
+    PCWSTR Text)
 {
     GUID Scheme;
-    DWORD Error;
 
-    if (!ResolveScheme(Text, &Scheme))
+    if (!ResolveGuid(Text, &Scheme) || PowerSetActiveScheme(NULL, &Scheme) != ERROR_SUCCESS)
         return InvalidParameters();
-    Error = PowerSetActiveScheme(NULL, &Scheme);
-    return (Error == ERROR_SUCCESS) ? 0 : Fail(Error);
+    return 0;
 }
 
-static DWORD
-WriteIndex(_In_ const GUID *Scheme, _In_ const GUID *Subgroup, _In_ const GUID *Setting, _In_ BOOL Ac, _In_ DWORD Value)
-{
-    return Ac ? PowerWriteACValueIndex(NULL, Scheme, Subgroup, Setting, Value)
-              : PowerWriteDCValueIndex(NULL, Scheme, Subgroup, Setting, Value);
-}
-
-/* A change to the active scheme takes effect when the scheme is applied again, as on Windows */
-static DWORD
-ReapplyIfActive(_In_ const GUID *Scheme)
-{
-    GUID Active;
-
-    if (GetActive(&Active) == ERROR_SUCCESS && IsEqualGUID(&Active, Scheme))
-        return PowerSetActiveScheme(NULL, Scheme);
-    return ERROR_SUCCESS;
-}
-
-static BOOL
-ParseNumber(_In_ PCWSTR Text, _Out_ DWORD *Value)
-{
-    PWSTR End;
-    unsigned long Number;
-
-    if (!Text[0])
-        return FALSE;
-    Number = wcstoul(Text, &End, 0);
-    if (*End)
-        return FALSE;
-    *Value = (DWORD)Number;
-    return TRUE;
-}
-
+/* The value is stored in the plan; /setactive applies it */
 static int
-DoChange(_In_ PCWSTR Name, _In_ PCWSTR ValueText)
-{
-    GUID Scheme;
-    DWORD Minutes, Error;
-    SIZE_T i;
-
-    if (!ParseNumber(ValueText, &Minutes) || Minutes > 0xFFFFFFFF / 60)
-        return InvalidParameters();
-    for (i = 0; i < _countof(Changes); i++)
-    {
-        if (_wcsicmp(Name, Changes[i].Name) == 0)
-            break;
-    }
-    if (i == _countof(Changes))
-        return InvalidParameters();
-    Error = GetActive(&Scheme);
-    if (Error == ERROR_SUCCESS)
-        Error = WriteIndex(&Scheme, Changes[i].Subgroup, Changes[i].Setting, Changes[i].Ac, Minutes * 60);
-    if (Error == ERROR_SUCCESS)
-        Error = ReapplyIfActive(&Scheme);
-    return (Error == ERROR_SUCCESS) ? 0 : Fail(Error);
-}
-
-static int
-DoSetValueIndex(_In_ BOOL Ac, _In_ PCWSTR SchemeText, _In_ PCWSTR SubgroupText, _In_ PCWSTR SettingText, _In_ PCWSTR ValueText)
+SetValueIndex(
+    BOOL Ac,
+    PCWSTR SchemeText,
+    PCWSTR SubgroupText,
+    PCWSTR SettingText,
+    PCWSTR ValueText)
 {
     GUID Scheme, Subgroup, Setting;
     DWORD Value, Error;
 
-    if (!ResolveScheme(SchemeText, &Scheme) ||
-        !ResolveAlias(SubgroupText, Subgroups, _countof(Subgroups), &Subgroup) ||
-        !ResolveSettingAlias(SettingText, &Setting) ||
-        !ParseNumber(ValueText, &Value))
+    if (!ResolveGuid(SchemeText, &Scheme) || !ResolveGuid(SubgroupText, &Subgroup) ||
+        !ResolveGuid(SettingText, &Setting) || !ParseValue(ValueText, &Value))
     {
         return InvalidParameters();
     }
-    Error = WriteIndex(&Scheme, &Subgroup, &Setting, Ac, Value);
-    if (Error == ERROR_SUCCESS)
-        Error = ReapplyIfActive(&Scheme);
-    return (Error == ERROR_SUCCESS) ? 0 : Fail(Error);
+    Error = Ac ? PowerWriteACValueIndex(NULL, &Scheme, &Subgroup, &Setting, Value)
+               : PowerWriteDCValueIndex(NULL, &Scheme, &Subgroup, &Setting, Value);
+    return (Error == ERROR_SUCCESS) ? 0 : InvalidParameters();
 }
 
-static void
-PrintSubgroupHeader(_In_ const GUID *Subgroup)
+static int
+ChangeTimeout(
+    PCWSTR Name,
+    PCWSTR MinutesText)
 {
-    WCHAR GuidText[37];
-    const ALIAS *Alias = FindAlias(Subgroups, _countof(Subgroups), Subgroup);
+    GUID *Active, Subgroup, Setting;
+    DWORD Minutes, Error;
+    UINT Index;
 
-    FormatGuid(GuidText, Subgroup);
-    ConPrintf(StdOut, L"  Subgroup GUID: %s  (%s)\n", GuidText, Alias ? Alias->Name : L"");
+    for (Index = 0; Index < _countof(PowerCfgTimeouts); Index++)
+    {
+        if (!_wcsicmp(Name, PowerCfgTimeouts[Index].Name))
+            break;
+    }
+    if (Index == _countof(PowerCfgTimeouts) || !ParseValue(MinutesText, &Minutes) || Minutes > MAXDWORD / 60 ||
+        !ResolveGuid(PowerCfgTimeouts[Index].Subgroup, &Subgroup) || !ResolveGuid(PowerCfgTimeouts[Index].Setting, &Setting) ||
+        PowerGetActiveScheme(NULL, &Active) != ERROR_SUCCESS)
+    {
+        return InvalidParameters();
+    }
+    Error = PowerCfgTimeouts[Index].Ac ? PowerWriteACValueIndex(NULL, Active, &Subgroup, &Setting, Minutes * 60)
+                                       : PowerWriteDCValueIndex(NULL, Active, &Subgroup, &Setting, Minutes * 60);
+    if (Error == ERROR_SUCCESS)
+        Error = PowerSetActiveScheme(NULL, Active);
+    LocalFree(Active);
+    return (Error == ERROR_SUCCESS) ? 0 : InvalidParameters();
+}
+
+static int
+ListAliases(VOID)
+{
+    UINT Index;
+
+    wprintf(L"\n");
+    for (Index = 0; Index < _countof(PowerCfgAliasListing); Index++)
+        wprintf(L"%s\n", PowerCfgAliasListing[Index]);
+    wprintf(L"\n");
+    return 0;
+}
+
+static PCWSTR
+FindAlias(
+    const GUID *Guid)
+{
+    WCHAR Text[POWERCFG_GUID_LENGTH + 1];
+    UINT Index;
+
+    FormatGuid(Guid, Text);
+    for (Index = 0; Index < _countof(PowerCfgAliases); Index++)
+    {
+        if (!_wcsicmp(Text, PowerCfgAliases[Index].Guid))
+            return PowerCfgAliases[Index].Alias;
+    }
+    return NULL;
+}
+
+/* A plan, subgroup or setting line names the item when it has a name, then its alias one level deeper */
+static VOID
+PrintItem(
+    PCWSTR Indent,
+    PCWSTR Label,
+    const GUID *Guid,
+    PCWSTR Name)
+{
+    WCHAR Text[POWERCFG_GUID_LENGTH + 1];
+    PCWSTR Alias;
+
+    FormatGuid(Guid, Text);
+    if (Name[0])
+        wprintf(L"%s%s GUID: %s  (%s)\n", Indent, Label, Text, Name);
+    else
+        wprintf(L"%s%s GUID: %s  \n", Indent, Label, Text);
+    Alias = FindAlias(Guid);
     if (Alias)
-        ConPrintf(StdOut, L"    GUID Alias: %s\n", Alias->Alias);
+        wprintf(L"%s  GUID Alias: %s\n", Indent, Alias);
 }
 
-static DWORD
-PrintSetting(_In_ const GUID *Scheme, _In_ const SETTING *Setting)
+static VOID
+ReadName(
+    const GUID *Scheme,
+    const GUID *Subgroup,
+    const GUID *Setting,
+    WCHAR Name[POWERCFG_NAME_LENGTH])
 {
-    WCHAR GuidText[37];
-    DWORD Ac, Dc, Error;
+    DWORD Size = POWERCFG_NAME_LENGTH * sizeof(WCHAR);
 
-    Error = PowerReadACValueIndex(NULL, Scheme, Setting->Subgroup, Setting->Guid, &Ac);
-    if (Error == ERROR_SUCCESS)
-        Error = PowerReadDCValueIndex(NULL, Scheme, Setting->Subgroup, Setting->Guid, &Dc);
-    if (Error != ERROR_SUCCESS)
-        return Error;
-    FormatGuid(GuidText, Setting->Guid);
-    ConPrintf(StdOut, L"    Power Setting GUID: %s  (%s)\n", GuidText, Setting->Name);
-    ConPrintf(StdOut, L"      GUID Alias: %s\n", Setting->Alias);
-    ConPrintf(StdOut, L"      Minimum Possible Setting:        0x%08lx\n", 0UL);
-    ConPrintf(StdOut, L"      Maximum Possible Setting:        0x%08lx\n", Setting->Maximum);
-    ConPrintf(StdOut, L"      Possible Settings increment:     0x%08lx\n", 1UL);
-    ConPrintf(StdOut, L"      Possible Settings units:         %s\n", Setting->Units);
-    ConPrintf(StdOut, L"    Current AC Power Setting Index: 0x%08lx\n", Ac);
-    ConPrintf(StdOut, L"    Current DC Power Setting Index: 0x%08lx\n\n", Dc);
-    return ERROR_SUCCESS;
+    if (PowerReadFriendlyName(NULL, Scheme, Subgroup, Setting, (UCHAR *)Name, &Size) != ERROR_SUCCESS)
+        Name[0] = UNICODE_NULL;
+    Name[POWERCFG_NAME_LENGTH - 1] = UNICODE_NULL;
 }
 
 static int
-DoQuery(_In_opt_ PCWSTR SchemeText, _In_opt_ PCWSTR SubgroupText, _In_opt_ PCWSTR SettingText)
+CompareGuids(
+    const void *First,
+    const void *Second)
 {
-    GUID Scheme, Subgroup, SettingGuid;
-    const SETTING *Setting;
-    SIZE_T s, i;
-    DWORD Error;
-    BOOL Printed = FALSE;
+    WCHAR FirstText[POWERCFG_GUID_LENGTH + 1], SecondText[POWERCFG_GUID_LENGTH + 1];
 
-    if (SchemeText ? !ResolveScheme(SchemeText, &Scheme) : (GetActive(&Scheme) != ERROR_SUCCESS))
-        return InvalidParameters();
-    if (SubgroupText && !ResolveAlias(SubgroupText, Subgroups, _countof(Subgroups), &Subgroup))
-        return InvalidParameters();
-    if (SettingText)
-    {
-        if (!SubgroupText || !ResolveSettingAlias(SettingText, &SettingGuid))
-            return InvalidParameters();
-        Setting = FindSetting(&Subgroup, &SettingGuid);
-        if (!Setting)
-            return Fail(ERROR_FILE_NOT_FOUND);
-    }
-
-    PrintSchemeLine(&Scheme, FALSE);
-    for (s = 0; s < _countof(Subgroups); s++)
-    {
-        BOOL Header = FALSE;
-
-        if (SubgroupText && !IsEqualGUID(Subgroups[s].Guid, &Subgroup))
-            continue;
-        for (i = 0; i < _countof(Settings); i++)
-        {
-            if (!IsEqualGUID(Settings[i].Subgroup, Subgroups[s].Guid))
-                continue;
-            if (SettingText && !IsEqualGUID(Settings[i].Guid, &SettingGuid))
-                continue;
-            if (!Header)
-            {
-                PrintSubgroupHeader(Subgroups[s].Guid);
-                Header = TRUE;
-            }
-            Error = PrintSetting(&Scheme, &Settings[i]);
-            if (Error != ERROR_SUCCESS)
-                return Fail(Error);
-            Printed = TRUE;
-        }
-    }
-    if (SubgroupText && !Printed)
-        return Fail(ERROR_FILE_NOT_FOUND);
-    return 0;
+    FormatGuid(First, FirstText);
+    FormatGuid(Second, SecondText);
+    return wcscmp(FirstText, SecondText);
 }
 
-static int
-Usage(void)
+/* Subgroups and settings come in the order of their GUIDs */
+static ULONG
+Enumerate(
+    const GUID *Scheme,
+    const GUID *Subgroup,
+    POWER_DATA_ACCESSOR Access,
+    GUID Items[POWERCFG_MAX_ITEMS])
 {
-    ConPrintf(StdOut,
-        L"\nPOWERCFG <COMMAND LINE OPTIONS>\n\n"
-        L"Description:\n"
-        L"  Enables users to control power settings on a local system.\n\n"
-        L"Command Line Options:\n"
-        L" /LIST, /L          Lists all power schemes.\n"
-        L" /QUERY, /Q [SCHEME [SUB [SETTING]]]\n"
-        L"                    Displays the contents of a power scheme.\n"
-        L" /CHANGE, /X SETTING VALUE\n"
-        L"                    Modifies a setting value in the current power scheme.\n"
-        L"                    SETTING: monitor-timeout-ac/-dc, disk-timeout-ac/-dc,\n"
-        L"                    standby-timeout-ac/-dc, hibernate-timeout-ac/-dc;\n"
-        L"                    VALUE in minutes (0 = never).\n"
-        L" /SETACTIVE, /S SCHEME\n"
-        L"                    Makes the specified power scheme active on the system.\n"
-        L" /GETACTIVESCHEME   Retrieves the currently active power scheme.\n"
-        L" /SETACVALUEINDEX SCHEME SUB SETTING VALUE\n"
-        L" /SETDCVALUEINDEX SCHEME SUB SETTING VALUE\n"
-        L"                    Sets the value of a setting when on AC or DC power.\n"
-        L" /?, -HELP          Displays this help.\n\n"
-        L"Aliases: SCHEME_MIN, SCHEME_MAX, SCHEME_BALANCED, SCHEME_CURRENT, SUB_VIDEO,\n"
-        L"VIDEOIDLE, SUB_SLEEP, STANDBYIDLE, HIBERNATEIDLE, SUB_DISK, DISKIDLE,\n"
-        L"SUB_PROCESSOR, PROCTHROTTLEMIN, PROCTHROTTLEMAX.\n");
-    return 0;
+    DWORD Size;
+    ULONG Count;
+
+    for (Count = 0; Count < POWERCFG_MAX_ITEMS; Count++)
+    {
+        Size = sizeof(GUID);
+        if (PowerEnumerate(NULL, Scheme, Subgroup, Access, Count, (UCHAR *)&Items[Count], &Size) != ERROR_SUCCESS)
+            break;
+    }
+    qsort(Items, Count, sizeof(GUID), CompareGuids);
+    return Count;
 }
 
 static BOOL
-IsOption(_In_ PCWSTR Arg, _In_ PCWSTR Long, _In_opt_ PCWSTR Short)
+Listed(
+    const GUID *Guid,
+    const GUID *Items,
+    ULONG Count)
 {
-    if (Arg[0] != L'/' && Arg[0] != L'-')
-        return FALSE;
-    Arg++;
-    return _wcsicmp(Arg, Long) == 0 || (Short && _wcsicmp(Arg, Short) == 0);
+    ULONG Index;
+
+    for (Index = 0; Index < Count; Index++)
+    {
+        if (IsEqualGUID(Guid, &Items[Index]))
+            return TRUE;
+    }
+    return FALSE;
 }
 
-int wmain(int argc, wchar_t *argv[])
+static BOOL
+Visible(
+    const GUID *Subgroup,
+    const GUID *Setting)
 {
-    ConInitStdStreams();
+    return !(PowerReadSettingAttributes(Subgroup, Setting) & POWER_ATTRIBUTE_HIDE);
+}
 
-    if (argc < 2 || IsOption(argv[1], L"?", L"help"))
+/* A setting shows its range when it has one, otherwise the names of its possible values */
+static VOID
+PrintSetting(
+    const GUID *Scheme,
+    const GUID *Subgroup,
+    const GUID *Setting)
+{
+    WCHAR Name[POWERCFG_NAME_LENGTH];
+    DWORD Minimum, Maximum, Increment, Ac = 0, Dc = 0, Size;
+    ULONG Index;
+
+    ReadName(Scheme, Subgroup, Setting, Name);
+    PrintItem(L"    ", L"Power Setting", Setting, Name);
+    if (PowerReadValueMin(NULL, Subgroup, Setting, &Minimum) == ERROR_SUCCESS)
+    {
+        if (PowerReadValueMax(NULL, Subgroup, Setting, &Maximum) != ERROR_SUCCESS)
+            Maximum = 0;
+        if (PowerReadValueIncrement(NULL, Subgroup, Setting, &Increment) != ERROR_SUCCESS)
+            Increment = 0;
+        Size = sizeof(Name);
+        if (PowerReadValueUnitsSpecifier(NULL, Subgroup, Setting, (UCHAR *)Name, &Size) != ERROR_SUCCESS)
+            Name[0] = UNICODE_NULL;
+        Name[POWERCFG_NAME_LENGTH - 1] = UNICODE_NULL;
+        wprintf(L"      Minimum Possible Setting: 0x%08lx\n", Minimum);
+        wprintf(L"      Maximum Possible Setting: 0x%08lx\n", Maximum);
+        wprintf(L"      Possible Settings increment: 0x%08lx\n", Increment);
+        wprintf(L"      Possible Settings units: %s\n", Name);
+    }
+    else
+    {
+        for (Index = 0; ; Index++)
+        {
+            Size = sizeof(Name);
+            if (PowerReadPossibleFriendlyName(NULL, Subgroup, Setting, Index, (UCHAR *)Name, &Size) != ERROR_SUCCESS)
+                break;
+            Name[POWERCFG_NAME_LENGTH - 1] = UNICODE_NULL;
+            wprintf(L"      Possible Setting Index: %03lu\n", Index);
+            wprintf(L"      Possible Setting Friendly Name: %s\n", Name);
+        }
+    }
+    PowerReadACValueIndex(NULL, Scheme, Subgroup, Setting, &Ac);
+    PowerReadDCValueIndex(NULL, Scheme, Subgroup, Setting, &Dc);
+    wprintf(L"    Current AC Power Setting Index: 0x%08lx\n", Ac);
+    wprintf(L"    Current DC Power Setting Index: 0x%08lx\n\n", Dc);
+}
+
+static int
+NotFound(VOID)
+{
+    wprintf(L"The power scheme, subgroup or setting specified does not exist.\n");
+    return 1;
+}
+
+/* /Q leaves out the hidden settings and the subgroups left empty; /QH shows them */
+static int
+Query(
+    BOOL Hidden,
+    int argc,
+    WCHAR **argv)
+{
+    GUID Scheme, Subgroup, Setting;
+    GUID Subgroups[POWERCFG_MAX_ITEMS], Settings[POWERCFG_MAX_ITEMS];
+    WCHAR Name[POWERCFG_NAME_LENGTH];
+    ULONG SubgroupCount, SettingCount, SubgroupIndex, SettingIndex, Shown;
+
+    if (argc > 3)
+        return InvalidParameters();
+    if (!ResolveGuid(argc >= 1 ? argv[0] : L"SCHEME_CURRENT", &Scheme) ||
+        (argc >= 2 && !ResolveGuid(argv[1], &Subgroup)) || (argc == 3 && !ResolveGuid(argv[2], &Setting)))
+    {
+        return NotFound();
+    }
+
+    SubgroupCount = Enumerate(&Scheme, NULL, ACCESS_SUBGROUP, Subgroups);
+    if (argc >= 2)
+    {
+        if (!Listed(&Subgroup, Subgroups, SubgroupCount))
+            return NotFound();
+        Subgroups[0] = Subgroup;
+        SubgroupCount = 1;
+    }
+    if (argc == 3)
+    {
+        SettingCount = Enumerate(&Scheme, &Subgroup, ACCESS_INDIVIDUAL_SETTING, Settings);
+        if (!Listed(&Setting, Settings, SettingCount))
+            return NotFound();
+    }
+
+    ReadName(&Scheme, NULL, NULL, Name);
+    PrintItem(L"", L"Power Scheme", &Scheme, Name);
+    for (SubgroupIndex = 0; SubgroupIndex < SubgroupCount; SubgroupIndex++)
+    {
+        if (argc == 3)
+        {
+            Settings[0] = Setting;
+            SettingCount = 1;
+        }
+        else
+        {
+            SettingCount = Enumerate(&Scheme, &Subgroups[SubgroupIndex], ACCESS_INDIVIDUAL_SETTING, Settings);
+        }
+        for (SettingIndex = 0, Shown = 0; SettingIndex < SettingCount; SettingIndex++)
+        {
+            if (argc != 3 && !Hidden && !Visible(&Subgroups[SubgroupIndex], &Settings[SettingIndex]))
+                continue;
+            if (Shown++ == 0)
+            {
+                ReadName(&Scheme, &Subgroups[SubgroupIndex], NULL, Name);
+                PrintItem(L"  ", L"Subgroup", &Subgroups[SubgroupIndex], Name);
+            }
+            PrintSetting(&Scheme, &Subgroups[SubgroupIndex], &Settings[SettingIndex]);
+        }
+    }
+    return 0;
+}
+
+/* The sleep states in the order they are listed, each with whether this machine has it */
+static int
+AvailableSleepStates(VOID)
+{
+    SYSTEM_POWER_CAPABILITIES Caps;
+    PCWSTR Names[7] = {L"Standby (S1)", L"Standby (S2)", L"Standby (S3)", L"Hibernate", L"Standby (S0 Low Power Idle)",
+                       L"Hybrid Sleep", L"Fast Startup"};
+    BOOL Available[7];
+    BOOL Hibernate, Any = FALSE, Pass;
+    UINT Index;
+
+    if (!GetPwrCapabilities(&Caps))
+        return InvalidParameters();
+    Hibernate = Caps.SystemS4 && Caps.HiberFilePresent;
+    Available[0] = Caps.SystemS1 && !Caps.AoAc;
+    Available[1] = Caps.SystemS2 && !Caps.AoAc;
+    Available[2] = Caps.SystemS3 && !Caps.AoAc;
+    Available[3] = Hibernate;
+    Available[4] = Caps.AoAc;
+    Available[5] = Available[2] && Hibernate;
+    Available[6] = Hibernate;
+
+    for (Pass = TRUE; ; Pass = FALSE)
+    {
+        for (Index = 0, Any = FALSE; Index < _countof(Names); Index++)
+            Any |= (Available[Index] == Pass);
+        if (Any)
+        {
+            wprintf(Pass ? L"The following sleep states are available on this system:\n"
+                         : L"The following sleep states are not available on this system:\n");
+            for (Index = 0; Index < _countof(Names); Index++)
+            {
+                if (Available[Index] != Pass)
+                    continue;
+                /* TODO: the reasons a state is not available need the power state disable reasons, not provided */
+                wprintf(Pass ? L"    %s\n" : L"    %s\n\n", Names[Index]);
+            }
+            if (Pass)
+                wprintf(L"\n");
+        }
+        if (!Pass)
+            break;
+    }
+    wprintf(L"\n");
+    return 0;
+}
+
+/* /HIBERNATE ON reserves the hibernation file, OFF removes it */
+static int
+SetHibernation(
+    PCWSTR State)
+{
+    WCHAR Message[512];
+    BOOLEAN Reserve;
+    LONG Status;
+
+    if (!_wcsicmp(State, L"on"))
+        Reserve = TRUE;
+    else if (!_wcsicmp(State, L"off"))
+        Reserve = FALSE;
+    else
+    {
+        wprintf(L"Hibernation state must be \"on\" or \"off\"\n");
+        return 1;
+    }
+
+    Status = CallNtPowerInformation(SystemReserveHiberFile, &Reserve, sizeof(Reserve), NULL, 0);
+    if (Status >= 0)
+        return 0;
+    if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, RtlNtStatusToDosError(Status), 0,
+                        Message, _countof(Message), NULL))
+    {
+        _snwprintf(Message, _countof(Message), L"0x%08lx", Status);
+        Message[_countof(Message) - 1] = UNICODE_NULL;
+    }
+    /* FIXME: the items that prevent hibernation are not listed after the error */
+    wprintf(L"Hibernation failed with the following error: %s\n", Message);
+    return 1;
+}
+
+static int
+Usage(VOID)
+{
+    wprintf(L"\nPOWERCFG /COMMAND [ARGUMENTS]\n\n"
+            L"Shows and changes the power plans of this computer.\n\n"
+            L"  /LIST, /L                 Show every power plan; * marks the active one.\n"
+            L"  /GETACTIVESCHEME          Show the active power plan.\n"
+            L"  /SETACTIVE, /S <plan>     Make a power plan active.\n"
+            L"  /CHANGE, /X <name> <min>  Set a monitor, disk, standby or hibernate timeout of the active plan.\n"
+            L"  /SETACVALUEINDEX <plan> <subgroup> <setting> <value>\n"
+            L"                            Set a setting of a plan for mains power.\n"
+            L"  /SETDCVALUEINDEX <plan> <subgroup> <setting> <value>\n"
+            L"                            Set a setting of a plan for battery power.\n"
+            L"  /QUERY, /Q [<plan> [<subgroup> [<setting>]]]\n"
+            L"                            Show the settings of a plan; /QH shows the hidden ones as well.\n"
+            L"  /ALIASES                  Show the names that stand for plan, subgroup and setting GUIDs.\n"
+            L"  /AVAILABLESLEEPSTATES, /A Show which sleep states this computer has.\n"
+            L"  /HIBERNATE, /H on|off     Turn hibernation on or off.\n");
+    return 0;
+}
+
+int
+wmain(
+    int argc,
+    WCHAR **argv)
+{
+    PCWSTR Command;
+
+    if (argc < 2 || (argv[1][0] != L'/' && argv[1][0] != L'-'))
+        return InvalidParameters();
+    Command = argv[1] + 1;
+
+    if (!_wcsicmp(Command, L"?") || !_wcsicmp(Command, L"help"))
         return Usage();
-    if (IsOption(argv[1], L"list", L"l") && argc == 2)
-        return DoList();
-    if (IsOption(argv[1], L"getactivescheme", NULL) && argc == 2)
-        return DoGetActive();
-    if (IsOption(argv[1], L"setactive", L"s") && argc == 3)
-        return DoSetActive(argv[2]);
-    if (IsOption(argv[1], L"change", L"x") && argc == 4)
-        return DoChange(argv[2], argv[3]);
-    if (IsOption(argv[1], L"query", L"q") && argc <= 5)
-        return DoQuery(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL, argc > 4 ? argv[4] : NULL);
-    if (IsOption(argv[1], L"setacvalueindex", NULL) && argc == 6)
-        return DoSetValueIndex(TRUE, argv[2], argv[3], argv[4], argv[5]);
-    if (IsOption(argv[1], L"setdcvalueindex", NULL) && argc == 6)
-        return DoSetValueIndex(FALSE, argv[2], argv[3], argv[4], argv[5]);
+    if ((!_wcsicmp(Command, L"list") || !_wcsicmp(Command, L"l")) && argc == 2)
+        return ListSchemes();
+    if (!_wcsicmp(Command, L"getactivescheme") && argc == 2)
+        return ShowActiveScheme();
+    if ((!_wcsicmp(Command, L"setactive") || !_wcsicmp(Command, L"s")) && argc == 3)
+        return SetActiveScheme(argv[2]);
+    if (!_wcsicmp(Command, L"setacvalueindex") && argc == 6)
+        return SetValueIndex(TRUE, argv[2], argv[3], argv[4], argv[5]);
+    if (!_wcsicmp(Command, L"setdcvalueindex") && argc == 6)
+        return SetValueIndex(FALSE, argv[2], argv[3], argv[4], argv[5]);
+    if ((!_wcsicmp(Command, L"change") || !_wcsicmp(Command, L"x")) && argc == 4)
+        return ChangeTimeout(argv[2], argv[3]);
+    if (!_wcsicmp(Command, L"aliases") && argc == 2)
+        return ListAliases();
+    if (!_wcsicmp(Command, L"query") || !_wcsicmp(Command, L"q"))
+        return Query(FALSE, argc - 2, argv + 2);
+    if (!_wcsicmp(Command, L"qh"))
+        return Query(TRUE, argc - 2, argv + 2);
+    if ((!_wcsicmp(Command, L"availablesleepstates") || !_wcsicmp(Command, L"a")) && argc == 2)
+        return AvailableSleepStates();
+    if ((!_wcsicmp(Command, L"hibernate") || !_wcsicmp(Command, L"h")) && argc == 3)
+        return SetHibernation(argv[2]);
+    /* TODO: /HIBERNATE SIZE and TYPE, /REQUESTS, /DEVICEQUERY and the report commands are not provided */
     return InvalidParameters();
 }
