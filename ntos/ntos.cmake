@@ -480,6 +480,7 @@ elseif(ARCH STREQUAL "amd64")
         ${REACTOS_SOURCE_DIR}/ntos/mm/arch/amd64/cfgpage.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/boot.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/ctxswitch.S
+        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/hvcall.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/trap.S
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/usercall_asm.S)
     list(APPEND SOURCE
@@ -490,6 +491,7 @@ elseif(ARCH STREQUAL "amd64")
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/cpu.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/except.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/freeze.c
+        ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/hypervisor.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/interrupt.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/ipi.c
         ${REACTOS_SOURCE_DIR}/ntos/ke/amd64/irql.c

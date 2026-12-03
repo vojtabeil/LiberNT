@@ -125,6 +125,16 @@ KiClearDpcThreadState(
 #define HV_RELAXED_TIMING_RECOMMENDED 0x00000020
 #define HV_X2APIC_MSRS_RECOMMENDED    0x00000100
 
+#define HV_X64_MSR_GUEST_OS_ID          0x40000000
+#define HV_X64_MSR_HYPERCALL            0x40000001
+#define HV_X64_MSR_VP_INDEX             0x40000002
+#define HV_GUEST_OS_ID_LIBERNT          0x8000000A000065F4ULL
+#define HV_HYPERCALL_ENABLE             0x0000000000000001ULL
+#define HV_HYPERCALL_PRESERVED          0x0000000000000FFEULL
+#define HV_ACCESS_HYPERCALL_MSRS        0x00000020
+#define HV_ACCESS_VP_INDEX              0x00000040
+#define HV_REMOTE_TLB_FLUSH_RECOMMENDED 0x00000004
+
 #define KD_BREAKPOINT_TYPE        UCHAR
 #define KD_BREAKPOINT_SIZE        sizeof(UCHAR)
 #define KD_BREAKPOINT_VALUE       0xCC
@@ -474,6 +484,15 @@ VOID MiAmd64FlushTargets(_In_ ULONG64 Targets, _In_ ULONG64 Address, _In_ ULONG6
 VOID MiAmd64ProcessTlbRequest(_In_ ULONG Source);
 BOOLEAN MiAmd64PrepareProcessorTlb(_In_ ULONG Cpu);
 VOID KiSendMemoryIpi(_In_ ULONG Word, _In_ ULONG64 Targets);
+
+VOID KiHvInitializeTbFlush(VOID);
+VOID KiHvPrepareProcessor(_In_ ULONG Cpu);
+VOID KiHvInitializeProcessor(_In_ ULONG Cpu);
+ULONG KiHvQueryTbFlushRecommendations(VOID);
+ULONG KiHvQueryVpIndex(_In_ ULONG Cpu);
+PULONG64 KiHvQueryHypercallInput(_In_ ULONG Cpu);
+ULONG64 KiHvFlushHypercall(_In_ ULONG Cpu, _In_ ULONG64 Control);
+VOID KiHvStopTbFlushHypercalls(_In_ ULONG64 Result);
 
 NTHALAPI ULONG NTAPI HalQueryMaximumProcessorCount(VOID);
 NTHALAPI VOID NTAPI HalpRequestIpi(_In_ ULONG Word, _In_ KAFFINITY TargetSet);

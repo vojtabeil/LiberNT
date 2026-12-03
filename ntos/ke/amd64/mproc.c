@@ -76,6 +76,8 @@ KeStartAllProcessors(VOID)
         GroupSize *= 2;
     KeSetMaximumGroupSize(GroupSize);
 
+    KiHvInitializeTbFlush();
+
     /* Start at 1, the boot processor is already running */
     for (ProcessorCount = 1; ProcessorCount < MaximumProcessors; ++ProcessorCount)
     {
@@ -84,6 +86,7 @@ KeStartAllProcessors(VOID)
 
         if (!MiAmd64PrepareProcessorTlb(ProcessorCount))
             break;
+        KiHvPrepareProcessor(ProcessorCount);
 
         APInfo = ExAllocatePoolZero(NonPagedPool, sizeof(*APInfo), TAG_KERNEL);
         if (!APInfo)

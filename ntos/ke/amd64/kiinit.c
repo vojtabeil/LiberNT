@@ -675,6 +675,7 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     InitialThread->ApcState.Process = (PVOID)LoaderBlock->Process;
 
     KiInitializeCpu(Pcr);
+    KiHvInitializeProcessor(Cpu);
     KiAmd64BootMark(BootMarkProcessor);
 
     if (Cpu == 0)
