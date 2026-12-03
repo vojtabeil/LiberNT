@@ -317,6 +317,13 @@ AtaPortIdentifyDevice(
                   sizeof(DevExt->IdentifyDeviceData));
     DevExt->DeviceType = DeviceType;
 
+    /* On Hyper-V the VMBus IDE accelerator may serve this disk instead (hvide.h) */
+    if (DeviceType == DEV_ATA &&
+        !AtaHvKeepAtaDisk(PortData->PortNumber, DevExt->Device.AtaScsiAddress.TargetId))
+    {
+        return DEV_STATUS_NO_DEVICE;
+    }
+
     if (IsSameDevice)
         return DEV_STATUS_SAME_DEVICE;
 

@@ -13,6 +13,7 @@ list(APPEND SOURCE
     dev_timings.c
     enum.c
     fdo.c
+    hyperv.c
     ioctl.c
     pdo.c
     portstate.c

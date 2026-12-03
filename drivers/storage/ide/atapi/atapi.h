@@ -673,6 +673,12 @@ AtaOpenRegistryKey(
     _In_ PUNICODE_STRING KeyName,
     _In_ BOOLEAN Create);
 
+/* hyperv.c */
+BOOLEAN
+AtaHvKeepAtaDisk(
+    _In_ ULONG Controller,
+    _In_ ULONG Device);
+
 CODE_SEG("PAGE")
 VOID
 AtaGetRegistryKey(
