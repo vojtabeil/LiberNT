@@ -17,7 +17,8 @@ AddKeyToBothDirInfo(_In_     PBTreeKey Key,
                     _In_     FILE_INFORMATION_CLASS InformationClass,
                     _Inout_  PVOID Buffer,
                     _Inout_  PULONG BufferLength,
-                    _Out_    PULONG EntryLength = NULL)
+                    _Out_    PULONG EntryLength = NULL,
+                    _In_opt_ PCUNICODE_STRING LongName = NULL)
 {
     FILE_ID_BOTH_DIR_INFORMATION Info = {};
     PFileNameEx FileNameData;
@@ -64,8 +65,8 @@ AddKeyToBothDirInfo(_In_     PBTreeKey Key,
 
     Status = NtfsDirectoryStoreInfo(InformationClass,
                                     &Info,
-                                    FileNameData->Name,
-                                    GetWStrLength(FileNameData->NameLength),
+                                    LongName ? LongName->Buffer : FileNameData->Name,
+                                    LongName ? LongName->Length : GetWStrLength(FileNameData->NameLength),
                                     Buffer,
                                     BufferLength,
                                     &EntrySize);
@@ -126,9 +127,17 @@ Directory::IsEligibleForFileDir(PBTreeKey Key,
     return TRUE;
 }
 
+/*
+ * CheckShortName: a long name the filter does not match may still be found by
+ * its short name, which is read from the file record. Only an exact name asks
+ * for that; a wildcard search finds short names by their own index entries
+ * (MatchDirectShortName), so it does not read the record of every file whose
+ * long name does not match.
+ */
 BOOLEAN
 Directory::IsEligibleForFileDir(PIndexEntry Entry,
-                                PUNICODE_STRING FileNameFilter)
+                                PUNICODE_STRING FileNameFilter,
+                                BOOLEAN CheckShortName)
 {
     PFileNameEx FileNameData;
 
@@ -143,7 +152,8 @@ Directory::IsEligibleForFileDir(PIndexEntry Entry,
         UCHAR ShortNameLength;
         UNICODE_STRING ShortNameString;
 
-        if (!DirectEnumeration ||
+        if (!CheckShortName ||
+            !DirectEnumeration ||
             FileNameData->NameType != NAME_TYPE_WIN32 ||
             !NT_SUCCESS(FindDirectShortName(Entry,
                                             ShortName,
@@ -170,6 +180,80 @@ Directory::IsEligibleForFileDir(PIndexEntry Entry,
     }
 
     return FileNameData->NameType != NAME_TYPE_DOS;
+}
+
+/*
+ * A wildcard search also finds a file by its short name. The short name has an
+ * index entry of its own, so it is matched there, and the file record is read
+ * only for a short name that matches, to report the file under its long name.
+ * Matched stays FALSE when the long name matches too: the long name's own entry
+ * reports the file then.
+ */
+NTSTATUS
+Directory::MatchDirectShortName(_In_ PIndexEntry Entry,
+                                _In_ PUNICODE_STRING FileNameFilter,
+                                _Out_writes_bytes_(NTFS_MAX_FILE_NAME_LENGTH * sizeof(WCHAR)) PWCHAR LongNameBuffer,
+                                _Out_ PUNICODE_STRING LongName,
+                                _Out_ PBOOLEAN Matched)
+{
+    PFileNameEx FileNameData;
+    UNICODE_STRING DosName;
+    UNICODE_STRING Link;
+    PFileRecord File;
+    ULONGLONG FileNumber;
+    NTSTATUS Status;
+
+    *Matched = FALSE;
+    RtlZeroMemory(LongName, sizeof(*LongName));
+    if (!FileNameFilter || (Entry->Flags & INDEX_ENTRY_END))
+        return STATUS_SUCCESS;
+
+    FileNameData = (PFileNameEx)Entry->IndexStream;
+    if (FileNameData->NameType != NAME_TYPE_DOS ||
+        !DoesFileNameMatch(FileNameFilter, Entry))
+    {
+        return STATUS_SUCCESS;
+    }
+
+    FileNumber = GetFRNFromFileRef(Entry->Data.Directory.IndexedFile);
+    if (FileNumber <= NTFS_LAST_RESERVED_FILE_RECORD && !DiskVolume->ShowMetadataFiles)
+        return STATUS_SUCCESS;
+    if (FileNumber > MAXULONG)
+        return STATUS_FILE_CORRUPT_ERROR;
+
+    Status = DiskVolume->MFT->GetFileRecord((ULONG)FileNumber, &File);
+    if (Status == STATUS_NOT_FOUND)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    DosName = NtfsMakeCountedUnicodeString(FileNameData->Name,
+                                           FileNameData->NameLength * sizeof(WCHAR));
+    Status = DiskVolume->MFT->GetLinkName(File,
+                                          FileNameData->ParentFileReference,
+                                          &DosName,
+                                          &Link);
+    if (NT_SUCCESS(Status) && Link.Length > NTFS_MAX_FILE_NAME_LENGTH * sizeof(WCHAR))
+        Status = STATUS_FILE_CORRUPT_ERROR;
+    if (NT_SUCCESS(Status))
+    {
+        BOOLEAN OnlyName = Link.Length == DosName.Length &&
+                           RtlCompareMemory(Link.Buffer, DosName.Buffer, Link.Length) == Link.Length;
+
+        RtlCopyMemory(LongNameBuffer, Link.Buffer, Link.Length);
+        LongName->Buffer = LongNameBuffer;
+        LongName->Length = Link.Length;
+        LongName->MaximumLength = Link.Length;
+        *Matched = OnlyName ||
+                   !NtfsIsNameInExpression(FileNameFilter,
+                                           LongName,
+                                           TRUE,
+                                           DiskVolume->GetUpcaseTable());
+        if (!*Matched)
+            RtlZeroMemory(LongName, sizeof(*LongName));
+    }
+    delete File;
+    return Status == STATUS_NOT_FOUND ? STATUS_SUCCESS : Status;
 }
 
 NTSTATUS
@@ -777,6 +861,7 @@ Directory::GetFileBothDirInfoDirect(
     BOOLEAN ExactName = FileNameFilter && !NameContainsWildCards(FileNameFilter);
     BOOLEAN ExactLookedUp = FALSE;
     WCHAR ExactBuffer[NTFS_MAX_FILE_NAME_LENGTH];
+    WCHAR LongNameBuffer[NTFS_MAX_FILE_NAME_LENGTH];
     UNICODE_STRING ExactTarget = {};
     NTSTATUS Status;
 
@@ -864,9 +949,17 @@ Directory::GetFileBothDirInfoDirect(
         if (!NT_SUCCESS(Status))
             break;
 
-        if (IsEligibleForFileDir(
-                IndexEntry,
-                FileNameFilter))
+        BOOLEAN Eligible = IsEligibleForFileDir(IndexEntry, FileNameFilter, ExactName);
+        UNICODE_STRING LongName = {};
+
+        if (!Eligible && !ExactName && FileNameFilter)
+        {
+            Status = MatchDirectShortName(IndexEntry, FileNameFilter, LongNameBuffer, &LongName, &Eligible);
+            if (!NT_SUCCESS(Status))
+                break;
+        }
+
+        if (Eligible)
         {
             BTreeKey Key = {};
             PFileNameEx EmittedName = (PFileNameEx)IndexEntry->IndexStream;
@@ -874,14 +967,16 @@ Directory::GetFileBothDirInfoDirect(
                 EmittedName->NameType == NAME_TYPE_WIN32;
 
             Key.Entry = IndexEntry;
+            /* Reported under its long name, its short name being this entry's own */
             Status = AddKeyToBothDirInfo(
                 &Key,
-                NULL,
+                LongName.Buffer ? &Key : NULL,
                 FALSE,
                 InformationClass,
                 Buffer,
                 BufferLength,
-                &EntrySize);
+                &EntrySize,
+                LongName.Buffer ? &LongName : NULL);
             if (Status == STATUS_BUFFER_OVERFLOW)
             {
                 DirectEnumerationFrame* Frame;

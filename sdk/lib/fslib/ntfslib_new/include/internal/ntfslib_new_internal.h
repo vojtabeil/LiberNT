@@ -2026,7 +2026,15 @@ private:
                          PUNICODE_STRING FileNameFilter);
     BOOLEAN
     IsEligibleForFileDir(PIndexEntry Entry,
-                         PUNICODE_STRING FileNameFilter);
+                         PUNICODE_STRING FileNameFilter,
+                         BOOLEAN CheckShortName = TRUE);
+    NTSTATUS
+    MatchDirectShortName(
+        _In_ PIndexEntry Entry,
+        _In_ PUNICODE_STRING FileNameFilter,
+        _Out_writes_bytes_(NTFS_MAX_FILE_NAME_LENGTH * sizeof(WCHAR)) PWCHAR LongNameBuffer,
+        _Out_ PUNICODE_STRING LongName,
+        _Out_ PBOOLEAN Matched);
 
 } *PDirectory;
 
