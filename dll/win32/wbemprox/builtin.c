@@ -2566,6 +2566,14 @@ static UINT get_smbios_processor_threads( const struct smbios_header *hdr )
     if (SMBIOS_HAS_FIELD( hdr, struct smbios_processor, thread_count )) return proc->thread_count;
     return 0;
 }
+
+/* Firmware can list empty sockets too (Hyper-V Gen1 lists 64); Windows leaves them out */
+static BOOL is_smbios_processor_populated( const struct smbios_header *hdr )
+{
+    const struct smbios_processor *proc = (const struct smbios_processor *)hdr;
+
+    return !SMBIOS_HAS_FIELD( hdr, struct smbios_processor, status ) || (proc->status & 0x40);
+}
 #endif
 
 static UINT get_physical_processor_count( const char *buf, UINT len, UINT *num_logical )
@@ -2574,14 +2582,19 @@ static UINT get_physical_processor_count( const char *buf, UINT len, UINT *num_l
 #ifndef __REACTOS__
     const struct smbios_processor *proc;
 #else
-    UINT threads;
+    UINT threads, index = 0;
     BOOL threads_unknown = FALSE;
 #endif
     UINT thread_count = 0, package_count = 0;
 
+#ifdef __REACTOS__
+    while ((hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, index++, buf, len )))
+#else
     while ((hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, package_count, buf, len )))
+#endif
     {
 #ifdef __REACTOS__
+        if (!is_smbios_processor_populated( hdr )) continue;
         if (!(threads = get_smbios_processor_threads( hdr ))) threads_unknown = TRUE;
         thread_count += threads;
 #else
@@ -6321,7 +6334,11 @@ static UINT get_processor_currentclockspeed( UINT index )
     if ((info = malloc( size )))
     {
         status = NtPowerInformation( ProcessorInformation, NULL, 0, info, size );
+#ifdef __REACTOS__
+        if (!status && index < NtCurrentTeb()->Peb->NumberOfProcessors) ret = info[index].CurrentMhz;
+#else
         if (!status) ret = info[index].CurrentMhz;
+#endif
         free( info );
     }
     return ret;
@@ -6335,7 +6352,11 @@ static UINT get_processor_maxclockspeed( UINT index )
     if ((info = malloc( size )))
     {
         status = NtPowerInformation( ProcessorInformation, NULL, 0, info, size );
+#ifdef __REACTOS__
+        if (!status && index < NtCurrentTeb()->Peb->NumberOfProcessors) ret = info[index].MaxMhz;
+#else
         if (!status) ret = info[index].MaxMhz;
+#endif
         free( info );
     }
     return ret;
@@ -6490,6 +6511,9 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
     const struct smbios_processor *proc;
     struct record_processor *rec;
     UINT i, len, offset = 0, num_rows = 0, num_packages;
+#ifdef __REACTOS__
+    UINT index;
+#endif
     enum fill_status status = FILL_STATUS_UNFILTERED;
     SYSTEM_CPU_INFORMATION info;
     char *buf;
@@ -6519,11 +6543,12 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
 #endif
 
 #ifdef __REACTOS__
-    for (i = 0; i < num_packages; i++)
+    for (i = 0, index = 0; i < num_packages && (hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, index, buf, len )); index++)
     {
-        UINT count;
+        UINT count, cpu;
 
-        if (!(hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, i, buf, len ))) continue;
+        if (!is_smbios_processor_populated( hdr )) continue;
+        cpu = i++;
         proc = (const struct smbios_processor *)hdr;
 
         rec = (struct record_processor *)(table->data + offset);
@@ -6532,18 +6557,18 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
         else
             rec->addresswidth       = wcscmp( get_osarchitecture(), L"64-bit" ) ? 32 : 64;
         rec->architecture           = info.ProcessorArchitecture;
-        rec->caption                = get_processor_caption( i );
+        rec->caption                = get_processor_caption( cpu );
         rec->cpu_status             = SMBIOS_HAS_FIELD( hdr, struct smbios_processor, status ) ? proc->status : 1;
-        rec->currentclockspeed      = get_processor_currentclockspeed( i );
+        rec->currentclockspeed      = get_processor_currentclockspeed( cpu );
         rec->datawidth              = rec->addresswidth;
-        rec->description            = get_processor_caption( i );
-        swprintf( device_id, ARRAY_SIZE( device_id ), L"CPU%u", i );
+        rec->description            = get_processor_caption( cpu );
+        swprintf( device_id, ARRAY_SIZE( device_id ), L"CPU%u", cpu );
         rec->device_id              = wcsdup( device_id );
         rec->family                 = SMBIOS_HAS_FIELD( hdr, struct smbios_processor, family ) ? proc->family : 2;
         rec->level                  = info.ProcessorLevel;
-        rec->manufacturer           = get_processor_manufacturer( i, buf, len );
-        rec->maxclockspeed          = get_processor_maxclockspeed( i );
-        rec->name                   = get_processor_name( i, buf, len );
+        rec->manufacturer           = get_processor_manufacturer( index, buf, len );
+        rec->maxclockspeed          = get_processor_maxclockspeed( cpu );
+        rec->name                   = get_processor_name( index, buf, len );
         if (!(count = get_smbios_processor_cores( hdr ))) count = max( get_processor_core_count() / num_packages, 1 );
         rec->num_cores              = count;
         if (!(count = get_smbios_processor_threads( hdr )))
