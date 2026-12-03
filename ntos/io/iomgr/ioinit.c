@@ -75,6 +75,7 @@ static PSECURITY_DESCRIPTOR IopUnrestrictedPublicSd = NULL;
 static PSECURITY_DESCRIPTOR IopRestrictedPublicOpenSd = NULL;
 static PSECURITY_DESCRIPTOR IopUnrestrictedPublicOpenSd = NULL;
 static PSECURITY_DESCRIPTOR IopSystemDefaultSd = NULL;
+static PSECURITY_DESCRIPTOR IopNamedDevicePublicSd = NULL;
 
 typedef struct _IOP_SD_ENTRY
 {
@@ -117,6 +118,15 @@ static const IOP_SD_ENTRY IopSystemDefaultAces[] =
     {&SeLocalSystemSid, GENERIC_ALL},
     {&SeAliasAdminsSid, GENERIC_ALL},
     {&SeWorldSid, GENERIC_READ | GENERIC_EXECUTE}
+};
+
+/* A named device of a type that is not disk-like and that its driver did not secure */
+static const IOP_SD_ENTRY IopNamedDevicePublicAces[] =
+{
+    {&SeLocalSystemSid, GENERIC_ALL},
+    {&SeAliasAdminsSid, GENERIC_ALL},
+    {&SeWorldSid, GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE},
+    {&SeRestrictedSid, GENERIC_READ | GENERIC_EXECUTE}
 };
 
 /* PRIVATE FUNCTIONS **********************************************************/
@@ -477,6 +487,13 @@ IopCreateSecurityDescriptors(VOID)
                                         SeLocalSystemSid,
                                         NULL,
                                         &IopSystemDefaultSd);
+    if (!NT_SUCCESS(Status)) return FALSE;
+
+    Status = IopBuildSecurityDescriptor(IopNamedDevicePublicAces,
+                                        RTL_NUMBER_OF(IopNamedDevicePublicAces),
+                                        SeLocalSystemSid,
+                                        NULL,
+                                        &IopNamedDevicePublicSd);
     return NT_SUCCESS(Status);
 }
 
@@ -562,12 +579,17 @@ IopCreateDefaultDeviceSecurityDescriptor(
         /* As on Windows, a named device of any other type that its driver did not secure
          * (IoCreateDeviceSecure, registry Security) opens for read, write and execute to
          * everyone; drivers that rely on that check access in their create dispatch
-         * (Message Queuing's mqac.sys is opened read/write by NETWORK SERVICE) */
-        Type = RestrictedPublicOpen;
+         * (Message Queuing's mqac.sys is opened read/write by NETWORK SERVICE). This is
+         * not the disk-like public-open descriptor, which grants everyone execute only */
+        if (IopNamedDevicePublicSd == NULL) return STATUS_UNSUCCESSFUL;
+        Source = IopNamedDevicePublicSd;
+        goto Copy;
     }
 
     Status = IopCreateSecurityDescriptorPerType(Type, &Source);
     if (!NT_SUCCESS(Status)) return Status;
+
+Copy:
 
     Length = RtlLengthSecurityDescriptor(Source);
     if (Length > SIZE_OF_SUBSET_SD) return STATUS_BUFFER_TOO_SMALL;
