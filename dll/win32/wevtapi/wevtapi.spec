@@ -5,9 +5,9 @@
 @ stdcall EvtCreateBookmark(wstr)
 @ stdcall EvtCreateRenderContext(long ptr long)
 @ stdcall EvtExportLog(ptr wstr wstr wstr long)
-@ stub EvtFormatMessage
+@ stdcall EvtFormatMessage(ptr ptr long long ptr long long ptr ptr)
 @ stdcall EvtGetChannelConfigProperty(ptr long long long ptr ptr)
-@ stub EvtGetEventInfo
+@ stdcall EvtGetEventInfo(ptr long long ptr ptr)
 @ stub EvtGetEventMetadataProperty
 @ stub EvtGetExtendedStatus
 @ stub EvtGetLogInfo
@@ -34,7 +34,7 @@
 @ stub EvtOpenEventMetadataEnum
 @ stdcall EvtOpenLog(ptr wstr long)
 @ stub EvtOpenPublisherEnum
-@ stub EvtOpenPublisherMetadata
+@ stdcall EvtOpenPublisherMetadata(ptr wstr wstr long long)
 @ stdcall EvtOpenSession(long ptr long long)
 @ stdcall EvtQuery(ptr wstr wstr long)
 @ stdcall EvtRender(ptr ptr long long ptr ptr ptr)
