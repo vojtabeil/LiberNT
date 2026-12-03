@@ -183,6 +183,9 @@ AtaFdoDestroyPortThread(
     ObDereferenceObject(PortData->Worker.Thread);
 
     PortData->Worker.Thread = NULL;
+
+    /* The port DPCs must not run after the port data is gone */
+    KeFlushQueuedDpcs();
 }
 
 static
@@ -319,6 +322,7 @@ AtaFdoStartDevice(
 
     InitializeListHead(&PortData->PortQueueList);
     KeInitializeEvent(&PortData->QueueStoppedEvent, NotificationEvent, FALSE);
+    KeInitializeDpc(&PortData->QueueStoppedDpc, AtaPortQueueStoppedDpc, PortData);
 
     KeInitializeDpc(&PortData->Worker.Dpc, AtaPortWorkerSignalDpc, PortData);
     KeInitializeDpc(&PortData->Worker.NotificationDpc, AtaStorageNotificationlDpc, PortData);

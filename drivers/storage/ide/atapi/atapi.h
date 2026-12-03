@@ -392,6 +392,7 @@ typedef struct _ATAPORT_PORT_DATA
     PCHANNEL_DOWNGRADE_INTERFACE_SPEED DowngradeInterfaceSpeed;
     PCONTROLLER_ATTACH_CHANNEL AttachChannel;
     KEVENT QueueStoppedEvent;
+    KDPC QueueStoppedDpc;
     ULONG MaximumTransferLength;
     ULONG MaximumPhysicalPages;
     ULONG MaxTargetId;
@@ -888,6 +889,7 @@ AtaPdoCreateDevice(
 
 KSTART_ROUTINE AtaPortWorkerThread;
 KDEFERRED_ROUTINE AtaPortWorkerSignalDpc;
+KDEFERRED_ROUTINE AtaPortQueueStoppedDpc;
 REQUEST_COMPLETION_ROUTINE AtaPortCompleteInternalRequest;
 PORT_NOTIFICATION AtaPortNotification;
 
