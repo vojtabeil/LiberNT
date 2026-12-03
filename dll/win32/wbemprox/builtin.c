@@ -2139,6 +2139,11 @@ struct smbios_memdevice
 
 #define RSMB (('R' << 24) | ('S' << 16) | ('M' << 8) | 'B')
 
+#ifdef __REACTOS__
+#define SMBIOS_HAS_FIELD(hdr, type, field) \
+    ((hdr)->length >= offsetof(type, field) + sizeof(((const type *)0)->field))
+#endif
+
 static const struct smbios_header *find_smbios_entry( enum smbios_type type, unsigned int index,
                                                       const char *buf, UINT len )
 {
@@ -2541,28 +2546,53 @@ static enum fill_status fill_cdromdrive( struct table *table, const struct expr 
 }
 #endif
 
+#ifdef __REACTOS__
+static UINT get_smbios_processor_cores( const struct smbios_header *hdr )
+{
+    const struct smbios_processor *proc = (const struct smbios_processor *)hdr;
+
+    if (SMBIOS_HAS_FIELD( hdr, struct smbios_processor, core_count2 ) && proc->core_count == 0xff)
+        return proc->core_count2;
+    if (SMBIOS_HAS_FIELD( hdr, struct smbios_processor, core_count )) return proc->core_count;
+    return 0;
+}
+
+static UINT get_smbios_processor_threads( const struct smbios_header *hdr )
+{
+    const struct smbios_processor *proc = (const struct smbios_processor *)hdr;
+
+    if (SMBIOS_HAS_FIELD( hdr, struct smbios_processor, thread_count2 ) && proc->thread_count == 0xff)
+        return proc->thread_count2;
+    if (SMBIOS_HAS_FIELD( hdr, struct smbios_processor, thread_count )) return proc->thread_count;
+    return 0;
+}
+#endif
+
 static UINT get_physical_processor_count( const char *buf, UINT len, UINT *num_logical )
 {
     const struct smbios_header *hdr;
+#ifndef __REACTOS__
     const struct smbios_processor *proc;
+#else
+    UINT threads;
+    BOOL threads_unknown = FALSE;
+#endif
     UINT thread_count = 0, package_count = 0;
 
     while ((hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, package_count, buf, len )))
     {
-        proc = (const struct smbios_processor *)hdr;
 #ifdef __REACTOS__
-        thread_count += (hdr->length >= sizeof(*proc)) ? proc->thread_count2 : proc->thread_count;
+        if (!(threads = get_smbios_processor_threads( hdr ))) threads_unknown = TRUE;
+        thread_count += threads;
 #else
+        proc = (const struct smbios_processor *)hdr;
         thread_count += proc->thread_count2;
 #endif
         package_count++;
     }
 #ifdef __REACTOS__
-    if (!package_count)
-    {
-        thread_count = NtCurrentTeb()->Peb->NumberOfProcessors;
-        package_count = 1;
-    }
+    if (!package_count) package_count = 1;
+    if (!thread_count || threads_unknown) thread_count = NtCurrentTeb()->Peb->NumberOfProcessors;
 #endif
     if (num_logical) *num_logical = thread_count;
     return package_count;
@@ -2726,7 +2756,12 @@ static WCHAR *get_compsysproduct_uuid( const char *buf, UINT len )
     const BYTE *ptr;
     WCHAR *ret = NULL;
 
+#ifdef __REACTOS__
+    if (!(hdr = find_smbios_entry( SMBIOS_TYPE_SYSTEM, 0, buf, len )) ||
+        !SMBIOS_HAS_FIELD( hdr, struct smbios_system, uuid )) goto done;
+#else
     if (!(hdr = find_smbios_entry( SMBIOS_TYPE_SYSTEM, 0, buf, len )) || hdr->length < sizeof(*system)) goto done;
+#endif
     system = (const struct smbios_system *)hdr;
     if (!memcmp( system->uuid, none, sizeof(none) ) || !(ret = malloc( 37 * sizeof(WCHAR) ))) goto done;
 
@@ -6224,10 +6259,27 @@ done:
     return status;
 }
 
+#ifdef __REACTOS__
+static WCHAR *get_processor_reg_str( UINT index, const WCHAR *value, const WCHAR *fallback )
+{
+    WCHAR name[64], *ret;
+
+    swprintf( name, ARRAY_SIZE(name), L"Hardware\\Description\\System\\CentralProcessor\\%u", index );
+    ret = get_reg_str( HKEY_LOCAL_MACHINE, name, value );
+    if (!ret && index) ret = get_reg_str( HKEY_LOCAL_MACHINE, L"Hardware\\Description\\System\\CentralProcessor\\0", value );
+    if (!ret && fallback) ret = wcsdup( fallback );
+    return ret;
+}
+#endif
+
 static WCHAR *get_processor_manufacturer( UINT index, const char *buf, UINT len )
 {
     WCHAR *ret = get_smbios_string( SMBIOS_TYPE_PROCESSOR, index, offsetof(struct smbios_processor, vendor), buf, len );
+#ifdef __REACTOS__
+    if (!ret) ret = get_processor_reg_str( index, L"VendorIdentifier", L"Unknown" );
+#else
     if (!ret) ret = wcsdup( L"Unknown" );
+#endif
     return ret;
 }
 static const WCHAR *get_osarchitecture(void)
@@ -6253,7 +6305,11 @@ static WCHAR *get_processor_caption( UINT index )
 static WCHAR *get_processor_name( UINT index, const char *buf, UINT len )
 {
     WCHAR *ret = get_smbios_string( SMBIOS_TYPE_PROCESSOR, index, offsetof(struct smbios_processor, version), buf, len );
+#ifdef __REACTOS__
+    if (!ret) ret = get_processor_reg_str( index, L"ProcessorNameString", L"Unknown CPU" );
+#else
     if (!ret) ret = wcsdup( L"Unknown CPU" );
+#endif
     return ret;
 }
 static UINT get_processor_currentclockspeed( UINT index )
@@ -6367,13 +6423,6 @@ static enum fill_status fill_cache_memory( struct table *table, const struct exp
 }
 
 #ifdef __REACTOS__
-static WCHAR *get_processor_reg_str( const WCHAR *value, const WCHAR *fallback )
-{
-    WCHAR *ret = get_reg_str( HKEY_LOCAL_MACHINE, L"Hardware\\Description\\System\\CentralProcessor\\0", value );
-    if (!ret) ret = wcsdup( fallback );
-    return ret;
-}
-
 static UINT get_processor_core_count(void)
 {
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *buffer, *entry;
@@ -6412,9 +6461,9 @@ static enum fill_status fill_processor_without_smbios( struct table *table, cons
     rec->device_id              = wcsdup( L"CPU0" );
     rec->family                 = 2;
     rec->level                  = info->ProcessorLevel;
-    rec->manufacturer           = get_processor_reg_str( L"VendorIdentifier", L"Unknown" );
+    rec->manufacturer           = get_processor_reg_str( 0, L"VendorIdentifier", L"Unknown" );
     rec->maxclockspeed          = get_processor_maxclockspeed( 0 );
-    rec->name                   = get_processor_reg_str( L"ProcessorNameString", L"Unknown CPU" );
+    rec->name                   = get_processor_reg_str( 0, L"ProcessorNameString", L"Unknown CPU" );
     rec->num_cores              = get_processor_core_count();
     rec->num_logical_processors = NtCurrentTeb()->Peb->NumberOfProcessors;
     rec->processor_id           = wcsdup( L"0000000000000000" );
@@ -6469,14 +6518,56 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
     }
 #endif
 
+#ifdef __REACTOS__
     for (i = 0; i < num_packages; i++)
     {
-#ifdef __REACTOS__
-        if (!(hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, i, buf, len )) ||
-            hdr->length < FIELD_OFFSET(struct smbios_processor, family2))
+        UINT count;
+
+        if (!(hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, i, buf, len ))) continue;
+        proc = (const struct smbios_processor *)hdr;
+
+        rec = (struct record_processor *)(table->data + offset);
+        if (SMBIOS_HAS_FIELD( hdr, struct smbios_processor, characteristics ))
+            rec->addresswidth       = (proc->characteristics & 4) ? 64 : 32;
+        else
+            rec->addresswidth       = wcscmp( get_osarchitecture(), L"64-bit" ) ? 32 : 64;
+        rec->architecture           = info.ProcessorArchitecture;
+        rec->caption                = get_processor_caption( i );
+        rec->cpu_status             = SMBIOS_HAS_FIELD( hdr, struct smbios_processor, status ) ? proc->status : 1;
+        rec->currentclockspeed      = get_processor_currentclockspeed( i );
+        rec->datawidth              = rec->addresswidth;
+        rec->description            = get_processor_caption( i );
+        swprintf( device_id, ARRAY_SIZE( device_id ), L"CPU%u", i );
+        rec->device_id              = wcsdup( device_id );
+        rec->family                 = SMBIOS_HAS_FIELD( hdr, struct smbios_processor, family ) ? proc->family : 2;
+        rec->level                  = info.ProcessorLevel;
+        rec->manufacturer           = get_processor_manufacturer( i, buf, len );
+        rec->maxclockspeed          = get_processor_maxclockspeed( i );
+        rec->name                   = get_processor_name( i, buf, len );
+        if (!(count = get_smbios_processor_cores( hdr ))) count = max( get_processor_core_count() / num_packages, 1 );
+        rec->num_cores              = count;
+        if (!(count = get_smbios_processor_threads( hdr )))
+            count = max( NtCurrentTeb()->Peb->NumberOfProcessors / num_packages, 1 );
+        rec->num_logical_processors = count;
+        swprintf( processor_id, ARRAY_SIZE( processor_id ), L"%016I64X",
+                  SMBIOS_HAS_FIELD( hdr, struct smbios_processor, id ) ? proc->id : 0 );
+        rec->processor_id           = wcsdup( processor_id );
+        rec->processortype          = SMBIOS_HAS_FIELD( hdr, struct smbios_processor, type ) ? proc->type : 3;
+        rec->revision               = info.ProcessorRevision;
+        rec->unique_id              = NULL;
+        rec->version                = wcsdup( version );
+        if (!match_row( table, num_rows, cond, &status ))
+        {
+            free_row_values( table, num_rows );
+            continue;
+        }
+        offset += sizeof(*rec);
+        num_rows++;
+    }
 #else
+    for (i = 0; i < num_packages; i++)
+    {
         if (!(hdr = find_smbios_entry( SMBIOS_TYPE_PROCESSOR, i, buf, len )) || hdr->length < sizeof(*proc))
-#endif
             continue;
         proc = (const struct smbios_processor *)hdr;
 
@@ -6495,13 +6586,8 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
         rec->manufacturer           = get_processor_manufacturer( i, buf, len );
         rec->maxclockspeed          = get_processor_maxclockspeed( i );
         rec->name                   = get_processor_name( i, buf, len );
-#ifdef __REACTOS__
-        rec->num_cores              = (hdr->length >= sizeof(*proc)) ? proc->core_count2 : proc->core_count;
-        rec->num_logical_processors = (hdr->length >= sizeof(*proc)) ? proc->thread_count2 : proc->thread_count;
-#else
         rec->num_cores              = proc->core_count2;
         rec->num_logical_processors = proc->thread_count2;
-#endif
         swprintf( processor_id, ARRAY_SIZE( processor_id ), L"%016I64X", proc->id );
         rec->processor_id           = wcsdup( processor_id );
         rec->processortype          = proc->type;
@@ -6515,6 +6601,7 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
         offset += sizeof(*rec);
         num_rows++;
     }
+#endif
 
     free( buf );
 

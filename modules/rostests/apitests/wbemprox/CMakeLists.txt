@@ -4,6 +4,7 @@ list(APPEND SOURCE
     decoupled.c
     Firmware.c
     PhysicalMemory.c
+    Processor.c
     Projection.c
     repository.c
     testlist.c)
