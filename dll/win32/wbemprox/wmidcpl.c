@@ -902,10 +902,21 @@ typedef struct _WMI_COM_PROVIDER
     WCHAR *Key;
     IWbemServices *Provider;
     IWbemContext *Context;
+    BOOL Initializing;  /* being loaded by InitThread; Provider and Context are not set yet */
+    DWORD InitThread;
 } WMI_COM_PROVIDER;
 
+/*
+ * The list and each entry's Initializing flag are guarded by the lock; it is never held while a
+ * provider runs, since IWbemProviderInit::Initialize may itself ask for providers. Threads that
+ * want a provider another thread is initializing wait on the condition variable.
+ */
 static WMI_COM_PROVIDER *WmiComProviders;
 static SRWLOCK WmiComProvidersLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE WmiComProvidersReady = CONDITION_VARIABLE_INIT;
+
+/* How long a request waits for another thread to finish initializing the provider it needs */
+#define WMI_COM_PROVIDER_INIT_WAIT (5 * 60 * 1000)
 
 typedef struct _WMI_SELF_SECURITY
 {
@@ -1059,13 +1070,12 @@ WmiCallContextLeave(WMI_SELF_SECURITY *Security, IUnknown *Previous)
 }
 
 static HRESULT
-WmiComProviderLoad(const WCHAR *Namespace, const WCHAR *Name, const WCHAR *Key, WMI_COM_PROVIDER **Result)
+WmiComProviderLoad(const WCHAR *Namespace, const WCHAR *Name, WMI_COM_PROVIDER *Entry)
 {
     IWbemClassObject *Registration = NULL;
     IWbemProviderInit *Init = NULL;
     IWbemServices *Services = NULL;
     WMI_COLLECTOR *Collector = NULL;
-    WMI_COM_PROVIDER *Entry = NULL;
     WMI_SELF_SECURITY Security;
     IUnknown *Unknown = NULL, *Previous;
     WCHAR *Scope = NULL;
@@ -1084,9 +1094,7 @@ WmiComProviderLoad(const WCHAR *Namespace, const WCHAR *Name, const WCHAR *Key, 
         hr = CoCreateInstance(&Clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&Unknown);
     if (FAILED(hr) && hr != WBEM_E_PROVIDER_NOT_FOUND)
         hr = WBEM_E_PROVIDER_LOAD_FAILURE;
-    if (SUCCEEDED(hr) && !(Entry = calloc(1, sizeof(*Entry))))
-        hr = WBEM_E_OUT_OF_MEMORY;
-    if (SUCCEEDED(hr) && (!(Entry->Key = _wcsdup(Key)) || !(Scope = WmiFullNamespace(Namespace))))
+    if (SUCCEEDED(hr) && !(Scope = WmiFullNamespace(Namespace)))
         hr = WBEM_E_OUT_OF_MEMORY;
     if (SUCCEEDED(hr) && FAILED(IUnknown_QueryInterface(Unknown, &IID_IWbemServices, (void **)&Entry->Provider)))
         hr = WBEM_E_PROVIDER_NOT_CAPABLE;
@@ -1107,17 +1115,15 @@ WmiComProviderLoad(const WCHAR *Namespace, const WCHAR *Name, const WCHAR *Key, 
             WmiCallContextLeave(&Security, Previous);
         }
     }
-    if (FAILED(hr) && Entry)
+    if (FAILED(hr))
     {
         if (Entry->Provider)
             IWbemServices_Release(Entry->Provider);
         if (Entry->Context)
             IWbemContext_Release(Entry->Context);
-        free(Entry->Key);
-        free(Entry);
-        Entry = NULL;
+        Entry->Provider = NULL;
+        Entry->Context = NULL;
     }
-    *Result = Entry;
     if (Collector)
         WmiCollectorRelease(Collector);
     if (Services)
@@ -1136,30 +1142,90 @@ WmiComProviderLoad(const WCHAR *Namespace, const WCHAR *Name, const WCHAR *Key, 
 static HRESULT
 WmiComProviderGet(const WCHAR *Namespace, const WCHAR *Name, WMI_COM_PROVIDER **Result)
 {
-    WMI_COM_PROVIDER *Entry;
+    WMI_COM_PROVIDER *Entry, **Link;
     WCHAR *Key = WmiRegistrationKey(Namespace, Name);
     HRESULT hr = S_OK;
 
+    *Result = NULL;
     if (!Key)
         return WBEM_E_OUT_OF_MEMORY;
-    /* Loading and initializing runs under the lock: a provider is initialized once per process */
+    /*
+     * A provider is initialized once per process. The thread that initializes it publishes an entry
+     * marked as initializing and runs the provider without the lock; others that want the same
+     * provider wait for it, and a provider that asks for itself while it initializes fails to load
+     * rather than waiting for itself.
+     */
     AcquireSRWLockExclusive(&WmiComProvidersLock);
-    for (Entry = WmiComProviders; Entry; Entry = Entry->Next)
-        if (!_wcsicmp(Entry->Key, Key))
-            break;
-    if (!Entry)
+    for (;;)
     {
-        hr = WmiComProviderLoad(Namespace, Name, Key, &Entry);
-        if (SUCCEEDED(hr))
+        for (Entry = WmiComProviders; Entry; Entry = Entry->Next)
+            if (!_wcsicmp(Entry->Key, Key))
+                break;
+        if (!Entry || !Entry->Initializing)
+            break;
+        if (Entry->InitThread == GetCurrentThreadId())
         {
-            Entry->Next = WmiComProviders;
-            WmiComProviders = Entry;
+            hr = WBEM_E_PROVIDER_LOAD_FAILURE;
+            break;
+        }
+        if (!SleepConditionVariableSRW(&WmiComProvidersReady, &WmiComProvidersLock, WMI_COM_PROVIDER_INIT_WAIT, 0))
+        {
+            hr = WBEM_E_PROVIDER_LOAD_FAILURE;
+            break;
         }
     }
+    if (FAILED(hr))
+    {
+        ReleaseSRWLockExclusive(&WmiComProvidersLock);
+        free(Key);
+        return hr;
+    }
+    if (Entry)
+    {
+        ReleaseSRWLockExclusive(&WmiComProvidersLock);
+        free(Key);
+        *Result = Entry;
+        return S_OK;
+    }
+    if (!(Entry = calloc(1, sizeof(*Entry))))
+    {
+        ReleaseSRWLockExclusive(&WmiComProvidersLock);
+        free(Key);
+        return WBEM_E_OUT_OF_MEMORY;
+    }
+    Entry->Key = Key;
+    Entry->Initializing = TRUE;
+    Entry->InitThread = GetCurrentThreadId();
+    Entry->Next = WmiComProviders;
+    WmiComProviders = Entry;
     ReleaseSRWLockExclusive(&WmiComProvidersLock);
-    free(Key);
+
+    hr = WmiComProviderLoad(Namespace, Name, Entry);
+
+    AcquireSRWLockExclusive(&WmiComProvidersLock);
+    Entry->Initializing = FALSE;
+    if (FAILED(hr))
+    {
+        /* Unpublish it: a later request loads the provider again */
+        for (Link = &WmiComProviders; *Link; Link = &(*Link)->Next)
+        {
+            if (*Link == Entry)
+            {
+                *Link = Entry->Next;
+                break;
+            }
+        }
+    }
+    WakeAllConditionVariable(&WmiComProvidersReady);
+    ReleaseSRWLockExclusive(&WmiComProvidersLock);
+    if (FAILED(hr))
+    {
+        free(Entry->Key);
+        free(Entry);
+        return hr;
+    }
     *Result = Entry;
-    return hr;
+    return S_OK;
 }
 
 static HRESULT
