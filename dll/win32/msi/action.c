@@ -7168,6 +7168,10 @@ static UINT ITERATE_WriteEnvironmentString( MSIRECORD *rec, LPVOID param )
             res = ERROR_OUTOFMEMORY;
             goto done;
         }
+#ifdef __REACTOS__
+        /* RegQueryValueExW may have set 'type' (REG_NONE) for a value that does not exist yet */
+        type = wcschr( newval, '%' ) ? REG_EXPAND_SZ : REG_SZ;
+#endif
     }
     else
     {
@@ -8153,6 +8157,49 @@ static void enable_shutdown_privilege(void)
     CloseHandle( token );
 }
 
+/* Windows runs an installation in the Windows Installer service, which sees the environment variables
+ * earlier installations wrote to the registry (a custom action such as "[%VAR]\\tool.exe" relies on
+ * that); here the engine runs in the calling process, which may have started before them. Add the
+ * registry's variables this process lacks; the ones it has are kept. */
+static void add_registry_environment(void)
+{
+    static const WCHAR *paths[] = { L"System\\CurrentControlSet\\Control\\Session Manager\\Environment", L"Environment" };
+    HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    WCHAR *name, *data, *expanded;
+    DWORD i, index, name_len, data_len, type;
+    HKEY key;
+
+    name = malloc( 16384 * sizeof(WCHAR) );
+    data = malloc( 32768 * sizeof(WCHAR) );
+    expanded = malloc( 32768 * sizeof(WCHAR) );
+    if (!name || !data || !expanded) goto done;
+
+    for (i = 0; i < ARRAY_SIZE(paths); i++)
+    {
+        if (RegOpenKeyExW( roots[i], paths[i], 0, KEY_READ, &key )) continue;
+        for (index = 0;; index++)
+        {
+            name_len = 16384;
+            data_len = 32767 * sizeof(WCHAR);
+            LONG res = RegEnumValueW( key, index, name, &name_len, NULL, &type, (BYTE *)data, &data_len );
+            if (res == ERROR_NO_MORE_ITEMS) break;
+            if (res || (type != REG_SZ && type != REG_EXPAND_SZ) || !name[0]) continue;
+            data[data_len / sizeof(WCHAR)] = 0;
+            if (GetEnvironmentVariableW( name, NULL, 0 ) || GetLastError() != ERROR_ENVVAR_NOT_FOUND) continue;
+            if (type == REG_EXPAND_SZ && ExpandEnvironmentStringsW( data, expanded, 32768 ) - 1 < 32767)
+                SetEnvironmentVariableW( name, expanded );
+            else
+                SetEnvironmentVariableW( name, data );
+            TRACE("added %s from the registry\n", debugstr_w(name));
+        }
+        RegCloseKey( key );
+    }
+done:
+    free( name );
+    free( data );
+    free( expanded );
+}
+
 static UINT restart_after_install( MSIPACKAGE *package, UINT rc )
 {
     WCHAR *reboot, *prompt, *product;
@@ -8220,6 +8267,7 @@ UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
 
 #ifdef __REACTOS__
     enable_shutdown_privilege();
+    add_registry_environment();
 #endif
 
     if (szPackagePath)
