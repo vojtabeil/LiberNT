@@ -126,7 +126,8 @@ KeInitializeProfile(
 
     Profile->Buffer = NULL;
     Profile->Segment = 0;
-    Profile->Affinity = Affinity;
+    /* No processors named means all of them, as the caller of NtCreateProfile is told */
+    Profile->Affinity = Affinity ? Affinity : KeActiveProcessors.Bitmap[0];
     Profile->Source = ProfileSource;
     Profile->Started = FALSE;
 }
