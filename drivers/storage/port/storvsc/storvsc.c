@@ -101,6 +101,7 @@ typedef struct _STORVSC_EXTENSION
     USHORT Version;
     ULONG MaxTransfer;
     KEVENT ControlEvent;
+    KSPIN_LOCK ReceiveLock;
     UCHAR ControlResponse[STORVSC_PACKET_SIZE];
     UCHAR Receive[STORVSC_RECEIVE_SIZE];
 } STORVSC_EXTENSION, *PSTORVSC_EXTENSION;
@@ -227,8 +228,7 @@ StorvscCompleteSrb(
 
 static
 VOID
-NTAPI
-StorvscChannelCallback(
+StorvscDrainChannel(
     _In_opt_ PVOID Context)
 {
     PSTORVSC_EXTENSION Extension = Context;
@@ -284,6 +284,33 @@ StorvscChannelCallback(
                 StorPortNotification(BusChangeDetected, Extension, 0);
         }
     }
+}
+
+/*
+ * The VMBus callback and the polled dump path share the receive buffer.
+ * Above DISPATCH_LEVEL the other processors are frozen, so no lock is taken.
+ */
+static
+VOID
+NTAPI
+StorvscChannelCallback(
+    _In_opt_ PVOID Context)
+{
+    PSTORVSC_EXTENSION Extension = Context;
+    KIRQL Irql;
+
+    if (Extension == NULL)
+        return;
+
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL)
+    {
+        StorvscDrainChannel(Extension);
+        return;
+    }
+
+    KeAcquireSpinLock(&Extension->ReceiveLock, &Irql);
+    StorvscDrainChannel(Extension);
+    KeReleaseSpinLock(&Extension->ReceiveLock, Irql);
 }
 
 static
@@ -436,6 +463,7 @@ StorvscFindAdapter(
     *Reserved3 = FALSE;
     RtlZeroMemory(Extension, sizeof(*Extension));
     KeInitializeEvent(&Extension->ControlEvent, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&Extension->ReceiveLock);
 
     if (StorPortGetDeviceObjects(Extension, &AdapterDevice, &PhysicalDevice, &LowerDevice) != STOR_STATUS_SUCCESS ||
         PhysicalDevice == NULL)
@@ -506,8 +534,18 @@ NTAPI
 StorvscHwInterrupt(
     _In_ PVOID DeviceExtension)
 {
-    UNREFERENCED_PARAMETER(DeviceExtension);
-    return FALSE;
+    /*
+     * Completions normally arrive through the VMBus channel callback, and
+     * StorPort never calls this routine, since the adapter has no interrupt.
+     * The crash dump, hibernation and boot log paths poll it, often with
+     * the VMBus interrupt off or its DPC unable to run on this processor:
+     * read the completions from the ring here.
+     */
+    if (KeGetCurrentIrql() < DISPATCH_LEVEL)
+        return FALSE;
+
+    StorvscChannelCallback(DeviceExtension);
+    return TRUE;
 }
 
 static
