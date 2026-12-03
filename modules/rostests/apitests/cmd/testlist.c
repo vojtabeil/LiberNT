@@ -8,6 +8,7 @@ extern void func_dir(void);
 extern void func_echo(void);
 extern void func_exit(void);
 extern void func_fc(void);
+extern void func_find(void);
 extern void func_pushd(void);
 extern void func_script(void);
 extern void func_tree(void);
@@ -22,6 +23,7 @@ const struct test winetest_testlist[] =
     { "echo", func_echo },
     { "exit", func_exit },
     { "fc", func_fc },
+    { "find", func_find },
     { "pushd", func_pushd },
     { "script", func_script },
     { "tree", func_tree },

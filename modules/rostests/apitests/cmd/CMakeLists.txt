@@ -4,6 +4,7 @@ list(APPEND SOURCE
     confirm.c
     dir.c
     fc.c
+    find.c
     script.c
     tree.c
     where.c

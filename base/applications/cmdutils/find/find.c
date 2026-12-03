@@ -9,6 +9,9 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <io.h>
 
 #include <windef.h>
 #include <winbase.h>
@@ -20,6 +23,18 @@
 #include "resource.h"
 
 #define FIND_LINE_BUFFER_SIZE 4096
+#define FIND_READ_BUFFER_SIZE 4096
+
+typedef struct _FIND_STREAM
+{
+    int fd;
+    BOOL bUnicode;
+    BOOL bEnd;
+    wint_t Pending;
+    DWORD dwLength;
+    DWORD dwPosition;
+    BYTE Buffer[FIND_READ_BUFFER_SIZE];
+} FIND_STREAM, *PFIND_STREAM;
 
 static BOOL bInvertSearch = FALSE;
 static BOOL bCountLines = FALSE;
@@ -86,6 +101,134 @@ StrStrCase(
     }
 }
 
+static BOOL
+FillStreamBuffer(
+    IN OUT PFIND_STREAM pStream,
+    IN DWORD dwNeeded)
+{
+    int iRead;
+
+    while (!pStream->bEnd && pStream->dwLength - pStream->dwPosition < dwNeeded)
+    {
+        MoveMemory(pStream->Buffer, pStream->Buffer + pStream->dwPosition,
+                   pStream->dwLength - pStream->dwPosition);
+        pStream->dwLength -= pStream->dwPosition;
+        pStream->dwPosition = 0;
+
+        iRead = _read(pStream->fd, pStream->Buffer + pStream->dwLength,
+                      sizeof(pStream->Buffer) - pStream->dwLength);
+        if (iRead <= 0)
+            pStream->bEnd = TRUE;
+        else
+            pStream->dwLength += iRead;
+    }
+    return pStream->dwLength - pStream->dwPosition >= dwNeeded;
+}
+
+static VOID
+OpenFindStream(
+    OUT PFIND_STREAM pStream,
+    IN FILE* pFile)
+{
+    HANDLE hFile;
+
+    ZeroMemory(pStream, FIELD_OFFSET(FIND_STREAM, Buffer));
+    pStream->fd = _fileno(pFile);
+    pStream->Pending = WEOF;
+    _setmode(pStream->fd, _O_BINARY);
+
+    hFile = (HANDLE)_get_osfhandle(pStream->fd);
+    if (GetFileType(hFile) == FILE_TYPE_CHAR)
+        return;
+
+    FillStreamBuffer(pStream, 1);
+    if (pStream->dwLength >= 2 && pStream->Buffer[0] == 0xFF && pStream->Buffer[1] == 0xFE)
+    {
+        pStream->bUnicode = TRUE;
+        pStream->dwPosition = 2;
+    }
+    else if (pStream->dwLength >= 2 && IsTextUnicode(pStream->Buffer, pStream->dwLength, NULL))
+    {
+        pStream->bUnicode = TRUE;
+    }
+}
+
+static wint_t
+ReadStreamChar(
+    IN OUT PFIND_STREAM pStream)
+{
+    wint_t wc = pStream->Pending;
+    char mbs[2];
+    int len = 1;
+    WCHAR wch;
+
+    if (wc != WEOF)
+    {
+        pStream->Pending = WEOF;
+        return wc;
+    }
+
+    if (pStream->bUnicode)
+    {
+        if (!FillStreamBuffer(pStream, sizeof(WCHAR)))
+            return WEOF;
+        wc = pStream->Buffer[pStream->dwPosition] | (pStream->Buffer[pStream->dwPosition + 1] << 8);
+        pStream->dwPosition += sizeof(WCHAR);
+        return wc;
+    }
+
+    if (!FillStreamBuffer(pStream, 1))
+        return WEOF;
+    mbs[0] = (char)pStream->Buffer[pStream->dwPosition++];
+
+    /* A Ctrl-Z ends a text file */
+    if (mbs[0] == 0x1A)
+    {
+        pStream->bEnd = TRUE;
+        pStream->dwPosition = pStream->dwLength;
+        return WEOF;
+    }
+
+    if (isleadbyte((unsigned char)mbs[0]) && FillStreamBuffer(pStream, 1))
+    {
+        mbs[1] = (char)pStream->Buffer[pStream->dwPosition++];
+        len = 2;
+    }
+    if (mbtowc(&wch, mbs, len) == -1)
+        return WEOF;
+    return wch;
+}
+
+static BOOL
+ReadStreamLine(
+    IN OUT PFIND_STREAM pStream,
+    OUT PWSTR pszLine,
+    IN SIZE_T cchLine)
+{
+    SIZE_T cch = 0;
+    wint_t wc, wcNext;
+
+    while (cch < cchLine - 1)
+    {
+        wc = ReadStreamChar(pStream);
+        if (wc == WEOF)
+            break;
+        if (wc == L'\r')
+        {
+            wcNext = ReadStreamChar(pStream);
+            if (wcNext == L'\n')
+                wc = L'\n';
+            else
+                pStream->Pending = wcNext;
+        }
+        pszLine[cch++] = (WCHAR)wc;
+        if (wc == L'\n')
+            break;
+    }
+    pszLine[cch] = UNICODE_NULL;
+    return cch != 0;
+}
+
 /**
  * @name FindString
  * @implemented
@@ -115,6 +258,10 @@ FindString(
     BOOL bSubstringFound;
     int iReturnValue = 1;
     WCHAR szLineBuffer[FIND_LINE_BUFFER_SIZE];
+    SIZE_T cchLine;
+    FIND_STREAM Stream;
+
+    OpenFindStream(&Stream, pStream);
 
     if (pszFilePath != NULL)
     {
@@ -125,7 +272,7 @@ FindString(
 
     /* Loop through every line in the file */
     // FIXME: What if the string we search for crosses the boundary of our szLineBuffer ?
-    while (fgetws(szLineBuffer, _countof(szLineBuffer), pStream) != NULL)
+    while (ReadStreamLine(&Stream, szLineBuffer, _countof(szLineBuffer)))
     {
         ++lLineNumber;
 
@@ -149,6 +296,9 @@ FindString(
                     ConPrintf(StdOut, L"[%ld]", lLineNumber);
                 }
                 ConPrintf(StdOut, L"%s", szLineBuffer);
+                cchLine = wcslen(szLineBuffer);
+                if (Stream.bEnd && (cchLine == 0 || szLineBuffer[cchLine - 1] != L'\n'))
+                    ConPrintf(StdOut, L"\n");
             }
         }
     }
@@ -315,7 +465,7 @@ int wmain(int argc, WCHAR* argv[])
                 }
 
                 // FIXME: Windows' find.exe supports searching inside binary files.
-                pOpenedFile = _wfopen(szFullFilePath, L"r");
+                pOpenedFile = _wfopen(szFullFilePath, L"rb");
                 if (pOpenedFile == NULL)
                 {
                     ConResPrintf(StdErr, IDS_CANNOT_OPEN, szFullFilePath);
