@@ -1011,7 +1011,9 @@ HalGetAdapter(IN PDEVICE_DESCRIPTION DeviceDescription,
     /*
      * Calculate the number of map registers.
      *
-     * - For EISA and PCI scatter/gather no map registers are needed.
+     * - A scatter/gather bus master that reaches all of memory needs no
+     *   map registers, whatever bus it is on: EISA, PCI, or Internal for
+     *   the virtual (VMBus, paravirtual) adapters StorPort describes.
      * - For ISA slave scatter/gather one map register is needed.
      * - For all other cases the number of map registers depends on
      *   DeviceDescription->MaximumLength.
@@ -1019,7 +1021,8 @@ HalGetAdapter(IN PDEVICE_DESCRIPTION DeviceDescription,
     MaximumLength = DeviceDescription->MaximumLength & MAXLONG;
     if ((DeviceDescription->ScatterGather) &&
         ((DeviceDescription->InterfaceType == Eisa) ||
-         (DeviceDescription->InterfaceType == PCIBus)) &&
+         (DeviceDescription->InterfaceType == PCIBus) ||
+         (DeviceDescription->Master && DeviceDescription->InterfaceType != Isa)) &&
         (HalpGetDeviceMaximumPhysicalAddress(DeviceDescription) >= HalpGetHighestPhysicalAddress()))
     {
         MapRegisters = 0;
