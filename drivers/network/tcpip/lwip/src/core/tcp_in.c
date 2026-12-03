@@ -1930,8 +1930,11 @@ tcp_receive(struct tcp_pcb *pcb)
     }
   } else {
     /* Segments with length 0 is taken care of here. Segments that
-       fall out of the window are ACKed. */
-    if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd - 1)) {
+       fall out of the window are ACKed. With a zero window, a segment
+       at rcv_nxt is acceptable (RFC 9293 3.10.7.4): acknowledging it
+       would answer every ACK of a peer whose window is closed too. */
+    if ((pcb->rcv_wnd == 0) ? (seqno != pcb->rcv_nxt) :
+        !TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd - 1)) {
       tcp_ack_now(pcb);
     }
   }
