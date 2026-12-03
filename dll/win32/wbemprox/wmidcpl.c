@@ -911,6 +911,8 @@ typedef struct _WMI_SELF_SECURITY
 {
     IServerSecurity IServerSecurity_iface;
     BOOL Impersonating;
+    BOOL TokenKnown;    /* the thread's token on entry could be read */
+    HANDLE SavedToken;  /* the thread's impersonation token on entry, or NULL */
 } WMI_SELF_SECURITY;
 
 static inline WMI_SELF_SECURITY *
@@ -957,15 +959,40 @@ WmiSelfSecurity_QueryBlanket(IServerSecurity *Iface, DWORD *AuthnSvc, DWORD *Aut
     return S_OK;
 }
 
+/*
+ * The client of these calls is whoever this thread was acting for when the call was made: the
+ * impersonation token the thread carried on entry, or the process when it carried none. Impersonating
+ * the client puts that token back on the thread, and reverting returns the thread to it as well:
+ * neither may leave the thread running as the process while a less privileged caller is being
+ * served.
+ */
 static HRESULT WINAPI
 WmiSelfSecurity_ImpersonateClient(IServerSecurity *Iface)
 {
     WMI_SELF_SECURITY *Security = WmiSelfSecurityFromIface(Iface);
 
-    if (!Security->Impersonating && !ImpersonateSelf(SecurityImpersonation))
+    if (!Security->TokenKnown)
+        return E_ACCESSDENIED;
+    if (Security->SavedToken)
+    {
+        if (!SetThreadToken(NULL, Security->SavedToken))
+            return HRESULT_FROM_WIN32(GetLastError());
+    }
+    else if (!Security->Impersonating && !ImpersonateSelf(SecurityImpersonation))
+    {
         return HRESULT_FROM_WIN32(GetLastError());
+    }
     Security->Impersonating = TRUE;
     return S_OK;
+}
+
+static void
+WmiSelfSecurityRestore(WMI_SELF_SECURITY *Security)
+{
+    if (!Security->TokenKnown)
+        return;
+    /* Nothing better can be done if this fails; it cannot for a token this thread already held */
+    SetThreadToken(NULL, Security->SavedToken);
 }
 
 static HRESULT WINAPI
@@ -974,7 +1001,7 @@ WmiSelfSecurity_RevertToSelf(IServerSecurity *Iface)
     WMI_SELF_SECURITY *Security = WmiSelfSecurityFromIface(Iface);
 
     if (Security->Impersonating)
-        RevertToSelf();
+        WmiSelfSecurityRestore(Security);
     Security->Impersonating = FALSE;
     return S_OK;
 }
@@ -1001,6 +1028,18 @@ WmiCallContextEnter(WMI_SELF_SECURITY *Security, IUnknown **Previous)
 {
     Security->IServerSecurity_iface.lpVtbl = &WmiSelfSecurityVtbl;
     Security->Impersonating = FALSE;
+    Security->SavedToken = NULL;
+    Security->TokenKnown = TRUE;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_DUPLICATE, TRUE,
+                         &Security->SavedToken))
+    {
+        Security->SavedToken = NULL;
+        if (GetLastError() != ERROR_NO_TOKEN)
+        {
+            /* The thread acts for someone this process cannot even look at: never act for more */
+            Security->TokenKnown = FALSE;
+        }
+    }
     *Previous = NULL;
     CoSwitchCallContext((IUnknown *)&Security->IServerSecurity_iface, Previous);
 }
@@ -1010,8 +1049,12 @@ WmiCallContextLeave(WMI_SELF_SECURITY *Security, IUnknown *Previous)
 {
     IUnknown *Ours;
 
-    if (Security->Impersonating)
-        RevertToSelf();
+    /* Whatever the provider did to the thread's token, hand the thread back as it came in */
+    WmiSelfSecurityRestore(Security);
+    if (Security->SavedToken)
+        CloseHandle(Security->SavedToken);
+    Security->SavedToken = NULL;
+    Security->Impersonating = FALSE;
     CoSwitchCallContext(Previous, &Ours);
 }
 
