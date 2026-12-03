@@ -30,6 +30,9 @@ HvHypercallX86(
 
 #define HV_HYPERCALL_CODE_PAGE ((PVOID)HvHypercallCode)
 #define HvHypercall HvHypercallX86
+#define HvAttachHypercallPage() STATUS_SUCCESS
+#define HvDetachHypercallPage() ((VOID)0)
+#define HvOwnsHypercallPage() TRUE
 #else
 ULONG64
 NTAPI
@@ -38,8 +41,45 @@ HvHypercallPage(
     _In_ ULONG64 Input,
     _In_ ULONG64 Output);
 
+typedef ULONG64 (NTAPI *PHV_HYPERCALL)(ULONG64 Control, ULONG64 Input, ULONG64 Output);
+
 #define HV_HYPERCALL_CODE_PAGE ((PVOID)HvHypercallPage)
-#define HvHypercall HvHypercallPage
+static PHV_HYPERCALL HvHypercall = HvHypercallPage;
+static PVOID HvSharedHypercallPage;
+
+static
+NTSTATUS
+HvAttachHypercallPage(VOID)
+{
+    PHYSICAL_ADDRESS Pa;
+    ULONG64 Value = __readmsr(HV_X64_MSR_HYPERCALL);
+
+    ASSERT(HvSharedHypercallPage == NULL);
+    if (!(Value & 1))
+        return STATUS_SUCCESS;
+
+    Pa.QuadPart = (LONGLONG)(Value & ~(ULONG64)(PAGE_SIZE - 1));
+    HvSharedHypercallPage = MmMapIoSpaceEx(Pa, PAGE_SIZE, PAGE_EXECUTE_READ);
+    if (HvSharedHypercallPage == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    HvHypercall = (PHV_HYPERCALL)HvSharedHypercallPage;
+    return STATUS_SUCCESS;
+}
+
+static
+VOID
+HvDetachHypercallPage(VOID)
+{
+    if (HvSharedHypercallPage == NULL)
+        return;
+
+    HvHypercall = HvHypercallPage;
+    MmUnmapIoSpace(HvSharedHypercallPage, PAGE_SIZE);
+    HvSharedHypercallPage = NULL;
+}
+
+#define HvOwnsHypercallPage() (HvSharedHypercallPage == NULL)
 #endif
 
 static PVOID HvPages;
@@ -76,6 +116,7 @@ HvInitialize(
     KAFFINITY OldAffinity;
     ULONG64 Value;
     PUCHAR Pages;
+    NTSTATUS Status;
 
     if (((ULONG_PTR)HV_HYPERCALL_CODE_PAGE & (PAGE_SIZE - 1)) != 0)
     {
@@ -83,10 +124,17 @@ HvInitialize(
         return STATUS_DATA_ERROR;
     }
 
+    Status = HvAttachHypercallPage();
+    if (!NT_SUCCESS(Status))
+        return Status;
+
     Highest.QuadPart = -1;
     Pages = MmAllocateContiguousMemory(HV_PAGE_COUNT * PAGE_SIZE, Highest);
     if (Pages == NULL)
+    {
+        HvDetachHypercallPage();
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     RtlZeroMemory(Pages, HV_PAGE_COUNT * PAGE_SIZE);
     HvPages = Pages;
@@ -105,9 +153,12 @@ HvInitialize(
     if (__readmsr(HV_X64_MSR_GUEST_OS_ID) == 0)
         __writemsr(HV_X64_MSR_GUEST_OS_ID, HV_GUEST_OS_ID_LIBERNT);
 
-    Value = __readmsr(HV_X64_MSR_HYPERCALL);
-    Value = (Value & 0xFFE) | ((ULONG64)HypercallPa.QuadPart & ~(ULONG64)(PAGE_SIZE - 1)) | 1;
-    __writemsr(HV_X64_MSR_HYPERCALL, Value);
+    if (HvOwnsHypercallPage())
+    {
+        Value = __readmsr(HV_X64_MSR_HYPERCALL);
+        Value = (Value & 0xFFE) | ((ULONG64)HypercallPa.QuadPart & ~(ULONG64)(PAGE_SIZE - 1)) | 1;
+        __writemsr(HV_X64_MSR_HYPERCALL, Value);
+    }
 
     Bus->VpIndex = (ULONG)__readmsr(HV_X64_MSR_VP_INDEX);
 
@@ -141,8 +192,10 @@ HvShutdown(
     __writemsr(HV_X64_MSR_SINT0 + VMBUS_MESSAGE_SINT, HV_SINT_MASKED);
     __writemsr(HV_X64_MSR_SIMP, __readmsr(HV_X64_MSR_SIMP) & ~1ULL);
     __writemsr(HV_X64_MSR_SIEFP, __readmsr(HV_X64_MSR_SIEFP) & ~1ULL);
-    __writemsr(HV_X64_MSR_HYPERCALL, __readmsr(HV_X64_MSR_HYPERCALL) & ~1ULL);
+    if (HvOwnsHypercallPage())
+        __writemsr(HV_X64_MSR_HYPERCALL, __readmsr(HV_X64_MSR_HYPERCALL) & ~1ULL);
     KeRevertToUserAffinityThreadEx(OldAffinity);
+    HvDetachHypercallPage();
 
     Bus->HypervisorReady = FALSE;
     Bus->MessagePage = NULL;
