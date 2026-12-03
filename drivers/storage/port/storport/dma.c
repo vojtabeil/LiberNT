@@ -72,6 +72,25 @@ PortInitializeDma(
     if (!FdoExtension->DmaAdapter)
         return STATUS_NOT_SUPPORTED;
 
+    /*
+     * A transfer needs one map register per page it spans. Advertise no
+     * more pages than the adapter has, or larger requests fail to get their
+     * scatter/gather list and the class driver falls back to one page at a
+     * time.
+     */
+    if (MapRegisters != 0 &&
+        (Config->NumberOfPhysicalBreaks == SP_UNINITIALIZED_VALUE ||
+         Config->NumberOfPhysicalBreaks >= MapRegisters))
+    {
+        DbgPrint("StorPort: %lu map registers limit the transfer to %lu pages\n", MapRegisters, MapRegisters);
+        Config->NumberOfPhysicalBreaks = MapRegisters - 1;
+        if (Config->MaximumTransferLength == SP_UNINITIALIZED_VALUE ||
+            Config->MaximumTransferLength > (MapRegisters - 1) * PAGE_SIZE)
+        {
+            Config->MaximumTransferLength = (MapRegisters - 1) * PAGE_SIZE;
+        }
+    }
+
     FdoExtension->DataDma64 = Data64;
     FdoExtension->CommonBufferAdapter = FdoExtension->DmaAdapter;
     if (Data64 && !Common64)
