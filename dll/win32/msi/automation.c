@@ -2220,6 +2220,39 @@ static HRESULT InstallerImpl_ProductState(WORD wFlags,
     return S_OK;
 }
 
+static HRESULT InstallerImpl_FeatureState(WORD wFlags,
+                                          DISPPARAMS* pDispParams,
+                                          VARIANT* pVarResult,
+                                          EXCEPINFO* pExcepInfo,
+                                          UINT* puArgErr)
+{
+    HRESULT hr;
+    VARIANTARG varg0, varg1;
+
+    if (!(wFlags & DISPATCH_PROPERTYGET))
+        return DISP_E_MEMBERNOTFOUND;
+
+    VariantInit(&varg0);
+    hr = DispGetParam(pDispParams, 0, VT_BSTR, &varg0, puArgErr);
+    if (FAILED(hr))
+        return hr;
+
+    VariantInit(&varg1);
+    hr = DispGetParam(pDispParams, 1, VT_BSTR, &varg1, puArgErr);
+    if (FAILED(hr))
+    {
+        VariantClear(&varg0);
+        return hr;
+    }
+
+    V_VT(pVarResult) = VT_I4;
+    V_I4(pVarResult) = MsiQueryFeatureStateW(V_BSTR(&varg0), V_BSTR(&varg1));
+
+    VariantClear(&varg1);
+    VariantClear(&varg0);
+    return S_OK;
+}
+
 static HRESULT InstallerImpl_ProductInfo(WORD wFlags,
                                          DISPPARAMS* pDispParams,
                                          VARIANT* pVarResult,
@@ -2408,6 +2441,10 @@ static HRESULT installer_invoke(
 
         case DISPID_INSTALLER_PRODUCTSTATE:
             return InstallerImpl_ProductState(wFlags, pDispParams,
+                                              pVarResult, pExcepInfo, puArgErr);
+
+        case DISPID_INSTALLER_FEATURESTATE:
+            return InstallerImpl_FeatureState(wFlags, pDispParams,
                                               pVarResult, pExcepInfo, puArgErr);
 
         case DISPID_INSTALLER_PRODUCTINFO:
