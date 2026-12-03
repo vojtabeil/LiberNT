@@ -890,6 +890,7 @@ RtlpUnwindInternal(
     ULONG_PTR StackLow, StackHigh;
     ULONG64 ImageBase, EstablisherFrame;
     ULONG64 NestedFrame = 0;
+    ULONG ExceptionFlags;
     CONTEXT UnwindContext;
 
     /* Get the current stack limits */
@@ -899,6 +900,21 @@ RtlpUnwindInternal(
     if (TargetFrame != NULL)
     {
         StackHigh = (ULONG64)TargetFrame + 1;
+    }
+
+    /* Keep the exception flags in a local and store them in the exception
+       record before each handler call, as Windows does. A handler may change
+       the record: on a rethrow the CLR copies the record of the exception it
+       caught, flags included, into the new one. That must not turn the rest
+       of the dispatch into an unwind. */
+    if (HandlerType == UNW_FLAG_EHANDLER)
+    {
+        ExceptionFlags = ExceptionRecord->ExceptionFlags &
+                         ~(EXCEPTION_UNWIND | EXCEPTION_NESTED_CALL);
+    }
+    else
+    {
+        ExceptionFlags = ExceptionRecord->ExceptionFlags;
     }
 
     /* Copy the context */
@@ -976,7 +992,7 @@ RtlpUnwindInternal(
             if (EstablisherFrame == (ULONG64)TargetFrame)
             {
                 /* Set flag to inform the language handler */
-                ExceptionRecord->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
+                ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
             }
 
             /* Log the exception if it's enabled */
@@ -999,18 +1015,26 @@ RtlpUnwindInternal(
             do
             {
                 /* Call the language specific handler */
+                ExceptionRecord->ExceptionFlags = ExceptionFlags;
                 Disposition = RtlpExecuteHandlerForUnwind(ExceptionRecord,
                                                           (PVOID)EstablisherFrame,
                                                           ContextRecord,
                                                           &DispatcherContext);
 
+                /* A handler can only make the exception non-continuable */
+                if (HandlerType == UNW_FLAG_EHANDLER)
+                {
+                    ExceptionFlags |= (ExceptionRecord->ExceptionFlags &
+                                       EXCEPTION_NONCONTINUABLE);
+                }
+
                 /* Clear exception flags for the next iteration */
-                ExceptionRecord->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND |
-                                                     EXCEPTION_COLLIDED_UNWIND);
+                ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND |
+                                    EXCEPTION_COLLIDED_UNWIND);
 
                 if (EstablisherFrame == NestedFrame)
                 {
-                    ExceptionRecord->ExceptionFlags &= ~EXCEPTION_NESTED_CALL;
+                    ExceptionFlags &= ~EXCEPTION_NESTED_CALL;
                     NestedFrame = 0;
                 }
 
@@ -1020,7 +1044,7 @@ RtlpUnwindInternal(
                     if (Disposition == ExceptionContinueExecution)
                     {
                         /* Check if it was non-continuable */
-                        if (ExceptionRecord->ExceptionFlags & EXCEPTION_NONCONTINUABLE)
+                        if (ExceptionFlags & EXCEPTION_NONCONTINUABLE)
                         {
                             __debugbreak();
                             RtlRaiseStatus(EXCEPTION_NONCONTINUABLE_EXCEPTION);
@@ -1031,7 +1055,7 @@ RtlpUnwindInternal(
                     }
                     else if (Disposition == ExceptionNestedException)
                     {
-                        ExceptionRecord->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+                        ExceptionFlags |= EXCEPTION_NESTED_CALL;
                         if (DispatcherContext.EstablisherFrame > NestedFrame)
                         {
                             NestedFrame = DispatcherContext.EstablisherFrame;
@@ -1077,11 +1101,11 @@ RtlpUnwindInternal(
                        unwind. */
                     if (HandlerType == UNW_FLAG_UHANDLER)
                     {
-                        ExceptionRecord->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+                        ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
                     }
                     if (EstablisherFrame == (ULONG64)TargetFrame)
                     {
-                        ExceptionRecord->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
+                        ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
                     }
                     continue;
                 }

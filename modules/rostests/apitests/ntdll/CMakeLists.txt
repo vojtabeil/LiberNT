@@ -59,6 +59,7 @@ set(ALPC_SOURCE
     TpAlpc.c)
 
 list(APPEND SOURCE
+    DispatchFlags.c
     RtlEncodableLength.c
     ThreadLastSystemCall.c
     LdrSystemDllRelocation.c

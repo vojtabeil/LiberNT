@@ -281,6 +281,7 @@ extern void func_SystemProcessExtension(void);
 extern void func_SystemTimeAtBoot(void);
 extern void func_TimerResolution(void);
 extern void func_SehHandlerLocals(void);
+extern void func_DispatchFlags(void);
 extern void func_UserHiveLinks(void);
 extern void func_WorkingSetWatch(void);
 #if defined(_M_IX86) || defined(_M_AMD64)
@@ -575,6 +576,7 @@ const struct test winetest_testlist[] =
     { "SystemTimeAtBoot",               func_SystemTimeAtBoot },
     { "TimerResolution",                func_TimerResolution },
     { "SehHandlerLocals",               func_SehHandlerLocals },
+    { "DispatchFlags",                  func_DispatchFlags },
     { "UserHiveLinks",                  func_UserHiveLinks },
     { "WorkingSetWatch",                func_WorkingSetWatch },
 #if defined(_M_IX86) || defined(_M_AMD64)
