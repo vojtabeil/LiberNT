@@ -400,6 +400,8 @@ extern ULONG KiAdjustDpcThreshold;
 
 extern ULONG KiIdealDpcRate;
 
+extern ULONG KiDisableHypervisorTbFlush;
+
 extern ULONG KeThreadDpcEnable;
 
 extern LARGE_INTEGER KiTimeIncrementReciprocal;

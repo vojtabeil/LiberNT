@@ -102,6 +102,7 @@ static ULONG CmpMinimumDpcRateLength = sizeof(ULONG);
 static ULONG CmpAdjustDpcThresholdLength = sizeof(ULONG);
 static ULONG CmpIdealDpcRateLength = sizeof(ULONG);
 static ULONG CmpEnforceWriteProtectionLength = sizeof(ULONG);
+static ULONG CmpDisableHypervisorTbFlushLength = sizeof(ULONG);
 extern ULONG MmEnforceWriteProtection;
 static ULONG CmpKdWin2000MaskLength = sizeof(ULONG);
 #define CMP_KD_MASK_LENGTH(Name) static ULONG CmpKd##Name##MaskLength = sizeof(ULONG);
@@ -185,6 +186,13 @@ CM_SYSTEM_CONTROL_VECTOR CmControlVector[] =
         L"EnforceWriteProtection",
         &MmEnforceWriteProtection,
         &CmpEnforceWriteProtectionLength,
+        &DummyData
+    },
+    {
+        L"Session Manager\\kernel",
+        L"DisableHypervisorTbFlush",
+        &KiDisableHypervisorTbFlush,
+        &CmpDisableHypervisorTbFlushLength,
         &DummyData
     },
     {

@@ -20,6 +20,8 @@ PLOADER_PARAMETER_BLOCK KeLoaderBlock;
    layer as each one starts, and read by everything that has an alternative. */
 ULONG64 KeFeatureBits;
 
+ULONG KiDisableHypervisorTbFlush;
+
 /* What the processors are, as the version reporting interfaces describe them. */
 USHORT KeProcessorArchitecture;
 USHORT KeProcessorLevel;

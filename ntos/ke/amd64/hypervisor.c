@@ -95,6 +95,7 @@ CODE_SEG("INIT")
 VOID
 KiHvInitializeTbFlush(VOID)
 {
+    PCHAR Options = KeLoaderBlock != NULL ? KeLoaderBlock->LoadOptions : NULL;
     ULONG Privileges, Recommendations;
     ULONG64 PagePa, Value;
 
@@ -107,6 +108,12 @@ KiHvInitializeTbFlush(VOID)
         (Privileges & (HV_ACCESS_HYPERCALL_MSRS | HV_ACCESS_VP_INDEX)) !=
             (HV_ACCESS_HYPERCALL_MSRS | HV_ACCESS_VP_INDEX))
     {
+        return;
+    }
+
+    if (KiDisableHypervisorTbFlush != 0 || (Options != NULL && strstr(Options, "NOHVTBFLUSH") != NULL))
+    {
+        DbgPrint("TLB shootdown: Hyper-V flush hypercalls disabled by configuration\n");
         return;
     }
 
