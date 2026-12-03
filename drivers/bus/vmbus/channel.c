@@ -109,6 +109,15 @@ VmbChannelGetInterfaceType(
     *InterfaceType = Channel->InterfaceType;
 }
 
+VOID
+NTAPI
+VmbChannelGetInterfaceInstance(
+    _In_ PVMBUS_CHANNEL Channel,
+    _Out_ GUID *InterfaceInstance)
+{
+    *InterfaceInstance = Channel->InterfaceInstance;
+}
+
 NTSTATUS
 NTAPI
 VmbChannelCreateGpadl(

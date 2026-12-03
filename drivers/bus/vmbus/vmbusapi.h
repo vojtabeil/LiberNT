@@ -59,6 +59,12 @@ VmbChannelGetInterfaceType(
     _In_ PVMBUS_CHANNEL Channel,
     _Out_ GUID *InterfaceType);
 
+VOID
+NTAPI
+VmbChannelGetInterfaceInstance(
+    _In_ PVMBUS_CHANNEL Channel,
+    _Out_ GUID *InterfaceInstance);
+
 NTSTATUS
 NTAPI
 VmbChannelOpen(

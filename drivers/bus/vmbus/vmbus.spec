@@ -8,3 +8,4 @@
 @ stdcall VmbChannelSendGpaDirect(ptr int64 ptr long long long ptr long)
 @ stdcall VmbChannelGetInterfaceType(ptr ptr)
 @ stdcall VmbChannelGetMmioMegabytes(ptr)
+@ stdcall VmbChannelGetInterfaceInstance(ptr ptr)
