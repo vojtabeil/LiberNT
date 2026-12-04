@@ -67,7 +67,6 @@ typedef struct _CHILD_SHARED
     LONG AddResult;
     LONG Failures;
     PERF_COUNTER_IDENTITY Identity;
-    ULONG WnodeSize;
     ULONG BufferSize;
     WCHAR Machine[MAX_COMPUTERNAME_LENGTH + 1];
     WCHAR Name[16];
@@ -930,29 +929,26 @@ TestStopInCallback(void)
 static ULONG WINAPI
 ChildCallback(ULONG RequestCode, PVOID Buffer, ULONG BufferSize)
 {
-    const WNODE_HEADER *Wnode = Buffer;
     const PERF_COUNTER_IDENTITY *Identity;
-    const BYTE *Payload;
+    const BYTE *Payload = Buffer;
 
     if (RequestCode < ARRAYSIZE(ChildShared->Calls))
         InterlockedIncrement(&ChildShared->Calls[RequestCode]);
-    if (!Buffer || BufferSize < sizeof(*Wnode))
+    if (!Buffer || !BufferSize)
         return ERROR_SUCCESS;
-    ChildShared->WnodeSize = Wnode->BufferSize;
     ChildShared->BufferSize = BufferSize;
-    Payload = (const BYTE *)Buffer + sizeof(*Wnode);
     if (RequestCode == PERF_ADD_COUNTER || RequestCode == PERF_REMOVE_COUNTER)
     {
-        if (BufferSize < sizeof(*Wnode) + sizeof(*Identity))
+        if (BufferSize < sizeof(*Identity))
             return ERROR_SUCCESS;
         Identity = (const PERF_COUNTER_IDENTITY *)Payload;
         ChildShared->Identity = *Identity;
         ChildShared->Machine[0] = 0;
         ChildShared->Name[0] = 0;
-        if (Identity->MachineOffset && Identity->MachineOffset < BufferSize - sizeof(*Wnode))
+        if (Identity->MachineOffset && Identity->MachineOffset < BufferSize)
             StringCchCopyW(ChildShared->Machine, ARRAYSIZE(ChildShared->Machine),
                            (const WCHAR *)(Payload + Identity->MachineOffset));
-        if (Identity->NameOffset && Identity->NameOffset < BufferSize - sizeof(*Wnode))
+        if (Identity->NameOffset && Identity->NameOffset < BufferSize)
             StringCchCopyW(ChildShared->Name, ARRAYSIZE(ChildShared->Name),
                            (const WCHAR *)(Payload + Identity->NameOffset));
         return (RequestCode == PERF_ADD_COUNTER) ? (ULONG)ChildShared->AddResult : ERROR_SUCCESS;
@@ -1061,8 +1057,8 @@ CheckIdentity(const GUID *CounterSet, ULONG CounterId, ULONG InstanceId, const W
     {
         ok_long(Identity->NameOffset, 0);
     }
-    ok_long(ChildShared->WnodeSize, sizeof(WNODE_HEADER) + sizeof(*Identity) + Machine + NameSize);
-    ok_long(ChildShared->BufferSize, ChildShared->WnodeSize);
+    /* The callback gets the identity itself, without the WNODE_HEADER of the request */
+    ok_long(ChildShared->BufferSize, sizeof(*Identity) + Machine + NameSize);
 }
 
 static void
@@ -1131,7 +1127,7 @@ TestChildProvider(void)
     }
     ok_long(ChildShared->Calls[PERF_ENUM_INSTANCES], 1);
     ok(!wcscmp(ChildShared->Machine, ComputerName), "Enumeration machine %s\n", wine_dbgstr_w(ChildShared->Machine));
-    ok_long(ChildShared->WnodeSize, sizeof(WNODE_HEADER) + (wcslen(ComputerName) + 1) * sizeof(WCHAR));
+    ok_long(ChildShared->BufferSize, (wcslen(ComputerName) + 1) * sizeof(WCHAR));
 
     ok_long(Perf.OpenQueryHandle(NULL, &Query), ERROR_SUCCESS);
     ok_long(AddSpec(Query, &ChildSetGuid, PERF_WILDCARD_COUNTER, PERF_WILDCARD_COUNTER, L"*", &Status),

@@ -24,6 +24,7 @@
 #include "appmodel.h"
 #include "shlwapi.h"
 #include "perflib.h"
+#include "wmistr.h"
 #include "winternl.h"
 #include "winperf.h"
 #include <perflibv2.h>
@@ -449,7 +450,12 @@ static void CALLBACK perf_request_callback( void *context, BOOLEAN timeout )
     {
         prov->handled_request = sequence;
         InterlockedExchange( &prov->callback_thread, GetCurrentThreadId() );
-        status = prov->callback( code, buffer, size );
+        /* The request comes with a WNODE_HEADER; the callback gets only what follows it: the
+         * PERF_COUNTER_IDENTITY of a counter, or the machine name, as Microsoft's providers expect */
+        if (size >= sizeof(WNODE_HEADER))
+            status = prov->callback( code, (BYTE *)buffer + sizeof(WNODE_HEADER), size - sizeof(WNODE_HEADER) );
+        else
+            status = prov->callback( code, NULL, 0 );
         InterlockedExchange( &prov->callback_thread, 0 );
         channel->ResponseStatus = status;
         InterlockedExchange( &channel->ResponseSequence, sequence );
