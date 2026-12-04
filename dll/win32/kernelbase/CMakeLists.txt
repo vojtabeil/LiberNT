@@ -22,6 +22,7 @@ add_library(kernelbase MODULE
     DllMain.c
     AppModelToken.c
     IntegratedDisplay.c
+    PerfLibV2Legacy.c
     MemoryApi.c
     NlsScripts.c
     PackageFamily.c

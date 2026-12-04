@@ -1600,99 +1600,101 @@ LONG WINAPI RegSetKeyValueA( HKEY hkey, LPCSTR subkey, LPCSTR name, DWORD type, 
 
 /* FIXME: we should read data from system32/perf009c.dat (or perf###c depending
  * on locale) instead */
-static BOOL query_perf_table( const WCHAR *file, DWORD *type, void *data, DWORD *ret_size, BOOL unicode, DWORD *err )
+/* LiberNT: the counter sets of manifest-registered PERFLIB V2 providers (PerfLibV2Legacy.c) */
+DWORD PerfV2LegacyText( BOOL help, WCHAR **table, SIZE_T *chars );
+DWORD PerfV2LegacyCollect( const WCHAR *query, void *data, DWORD *size, DWORD *objects );
+
+/* The "index\0text\0" pairs of a system32 table file, without the final terminator */
+static WCHAR *read_perf_table( const WCHAR *file, SIZE_T *chars )
 {
     WCHAR path[MAX_PATH];
-    DWORD size = *ret_size, len, table_size, read;
+    DWORD len, read;
     WCHAR *table;
     HANDLE handle;
     UINT dir;
 
     dir = GetSystemDirectoryW( path, MAX_PATH );
     if (!dir || dir + lstrlenW( file ) + 2 > MAX_PATH)
-        return FALSE;
+        return NULL;
     lstrcatW( path, L"\\" );
     lstrcatW( path, file );
     handle = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
     if (handle == INVALID_HANDLE_VALUE)
-        return FALSE;
+        return NULL;
     len = GetFileSize( handle, NULL );
     if (len == INVALID_FILE_SIZE || len < 4 || (len & 1) || !(table = HeapAlloc( GetProcessHeap(), 0, len )))
     {
         CloseHandle( handle );
-        return FALSE;
+        return NULL;
     }
     if (!ReadFile( handle, table, len, &read, NULL ) || read != len)
     {
         HeapFree( GetProcessHeap(), 0, table );
         CloseHandle( handle );
-        return FALSE;
+        return NULL;
     }
     CloseHandle( handle );
+    *chars = len / sizeof(WCHAR);
+    while (*chars && !table[*chars - 1]) (*chars)--;
+    if (*chars) (*chars)++; /* keep the terminator of the last string */
+    return table;
+}
 
-    table_size = len;
+static DWORD query_perf_text( const WCHAR *file, const WCHAR *fallback, SIZE_T fallback_chars, BOOL help,
+                              DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
+{
+    SIZE_T v1_chars = 0, v2_chars = 0, total;
+    WCHAR *v1, *v2 = NULL, *table;
+    DWORD size = *ret_size, err = ERROR_SUCCESS;
+
+    if (!(v1 = read_perf_table( file, &v1_chars )))
+    {
+        v1_chars = fallback_chars;
+        while (v1_chars && !fallback[v1_chars - 1]) v1_chars--;
+        if (v1_chars) v1_chars++;
+    }
+    PerfV2LegacyText( help, &v2, &v2_chars );
+
+    total = v1_chars + v2_chars + 1;
+    if (!(table = HeapAlloc( GetProcessHeap(), 0, total * sizeof(WCHAR) )))
+    {
+        HeapFree( GetProcessHeap(), 0, v1 );
+        HeapFree( GetProcessHeap(), 0, v2 );
+        return ERROR_OUTOFMEMORY;
+    }
+    memcpy( table, v1 ? v1 : fallback, v1_chars * sizeof(WCHAR) );
+    if (v2_chars) memcpy( table + v1_chars, v2, v2_chars * sizeof(WCHAR) );
+    table[total - 1] = 0;
+    HeapFree( GetProcessHeap(), 0, v1 );
+    HeapFree( GetProcessHeap(), 0, v2 );
+
     if (type) *type = REG_MULTI_SZ;
-    *ret_size = unicode ? table_size : table_size / sizeof(WCHAR);
-    if (!data)
-        *err = ERROR_SUCCESS;
-    else if (size < *ret_size)
-        *err = ERROR_MORE_DATA;
-    else
+    *ret_size = (DWORD)(unicode ? total * sizeof(WCHAR) : total);
+    if (data && size < *ret_size)
+        err = ERROR_MORE_DATA;
+    else if (data)
     {
         if (unicode)
-            memcpy( data, table, table_size );
+            memcpy( data, table, total * sizeof(WCHAR) );
         else
-            RtlUnicodeToMultiByteN( data, size, NULL, table, table_size );
-        *err = ERROR_SUCCESS;
+            RtlUnicodeToMultiByteN( data, size, NULL, table, total * sizeof(WCHAR) );
     }
     HeapFree( GetProcessHeap(), 0, table );
-    return TRUE;
+    return err;
 }
 
 static DWORD query_perf_names( DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
 {
     static const WCHAR names[] = L"1\0" "1847\0" "1846\0End Marker\0";
-    DWORD size = *ret_size, err;
 
-    if (query_perf_table( L"perfc009.dat", type, data, ret_size, unicode, &err ))
-        return err;
-
-    if (type) *type = REG_MULTI_SZ;
-    *ret_size = sizeof(names);
-    if (!unicode) *ret_size /= sizeof(WCHAR);
-
-    if (!data) return ERROR_SUCCESS;
-    if (size < *ret_size) return ERROR_MORE_DATA;
-
-    if (unicode)
-        memcpy( data, names, sizeof(names) );
-    else
-        RtlUnicodeToMultiByteN( data, size, NULL, names, sizeof(names) );
-    return ERROR_SUCCESS;
+    return query_perf_text( L"perfc009.dat", names, ARRAY_SIZE(names), FALSE, type, data, ret_size, unicode );
 }
 
-/* FIXME: we should read data from system32/perf009h.dat (or perf###h depending
- * on locale) instead */
 static DWORD query_perf_help( DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
 {
     static const WCHAR names[] = L"1847\0End Marker\0";
-    DWORD size = *ret_size, err;
 
-    if (query_perf_table( L"perfh009.dat", type, data, ret_size, unicode, &err ))
-        return err;
-
-    if (type) *type = REG_MULTI_SZ;
-    *ret_size = sizeof(names);
-    if (!unicode) *ret_size /= sizeof(WCHAR);
-
-    if (!data) return ERROR_SUCCESS;
-    if (size < *ret_size) return ERROR_MORE_DATA;
-
-    if (unicode)
-        memcpy( data, names, sizeof(names) );
-    else
-        RtlUnicodeToMultiByteN( data, size, NULL, names, sizeof(names) );
-    return ERROR_SUCCESS;
+    return query_perf_text( L"perfh009.dat", names, ARRAY_SIZE(names), TRUE, type, data, ret_size, unicode );
 }
 
 struct perf_provider
@@ -1941,6 +1943,18 @@ static DWORD query_perf_data( const WCHAR *query, DWORD *type, void *data, DWORD
     }
 
     RegCloseKey(root);
+
+    if (err == ERROR_SUCCESS)
+    {
+        DWORD v2_size = data_size, v2_objects = 0;
+
+        err = PerfV2LegacyCollect( query, data, &v2_size, &v2_objects );
+        if (err == ERROR_SUCCESS)
+        {
+            pdb->TotalByteLength += v2_size;
+            pdb->NumObjectTypes += v2_objects;
+        }
+    }
 
     if (err == ERROR_SUCCESS)
     {
