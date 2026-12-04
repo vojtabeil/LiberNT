@@ -2511,7 +2511,7 @@ HKLM,"SYSTEM\CurrentControlSet\Services\PerfDisk\Performance","Library",0x000200
 HKLM,"SYSTEM\CurrentControlSet\Services\PerfDisk\Performance","Open",0x00000000,"OpenDiskObject"
 HKLM,"SYSTEM\CurrentControlSet\Services\PerfDisk\Performance","Collect",0x00000000,"CollectDiskObjectData"
 HKLM,"SYSTEM\CurrentControlSet\Services\PerfDisk\Performance","Close",0x00000000,"CloseDiskObject"
-HKLM,"SYSTEM\CurrentControlSet\Services\PerfDisk\Performance","Object List",0x00000000,"234"
+HKLM,"SYSTEM\CurrentControlSet\Services\PerfDisk\Performance","Object List",0x00000000,"234 236"
 HKLM,"SYSTEM\CurrentControlSet\Services\PerfOS\Performance","Library",0x00020000,"%SystemRoot%\System32\perfos.dll"
 HKLM,"SYSTEM\CurrentControlSet\Services\PerfOS\Performance","Open",0x00000000,"OpenOSObject"
 HKLM,"SYSTEM\CurrentControlSet\Services\PerfOS\Performance","Collect",0x00000000,"CollectOSObjectData"
