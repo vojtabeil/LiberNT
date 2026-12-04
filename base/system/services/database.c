@@ -797,8 +797,36 @@ ScmCreateOrReferenceServiceImage(PSERVICE pService)
     /* As on Windows, a SERVICE_WIN32_OWN_PROCESS service always gets a process of its own, even when
      * another service has the same image path; only share-process services run in a common one */
     bSharedProcess = ((pService->Status.dwServiceType & ~SERVICE_INTERACTIVE_PROCESS) == SERVICE_WIN32_SHARE_PROCESS);
-    pServiceImage = bSharedProcess ? ScmGetServiceImageByImagePath(ImagePath.Buffer) : NULL;
-    if (pServiceImage == NULL)
+
+    /*
+     * The image list and the image of a service change under the database lock only. The thread
+     * watching a service process holds it while it marks the services of a process that has gone
+     * stopped and detaches them; a start that saw such a service stopped must link its new image
+     * after that, or the watcher takes the new image away from the starting service.
+     */
+    if (bSharedProcess)
+    {
+        ScmLockDatabaseExclusive();
+        pServiceImage = ScmGetServiceImageByImagePath(ImagePath.Buffer);
+        if (pServiceImage != NULL)
+        {
+            /* Fail if services in an image use different accounts */
+            if (!ScmIsSameServiceAccount(pServiceImage->pszAccountName, ObjectName.Buffer))
+            {
+                dwError = ERROR_DIFFERENT_SERVICE_ACCOUNT;
+            }
+            else
+            {
+                /* Increment the run counter and link the service image to the service */
+                pServiceImage->dwImageRunCount++;
+                pService->lpImage = pServiceImage;
+            }
+        }
+        ScmUnlockDatabase();
+        if (pServiceImage != NULL)
+            goto done;
+    }
+
     {
         dwRecordSize = sizeof(SERVICE_IMAGE) +
                        ImagePath.Length + sizeof(WCHAR) +
@@ -884,31 +912,17 @@ ScmCreateOrReferenceServiceImage(PSERVICE pService)
         /* FIXME: Add more initialization code here */
 
 
-        /* Append service record */
+        /* Append service record and link the service image to the service */
+        ScmLockDatabaseExclusive();
         InsertTailList(&ImageListHead,
                        &pServiceImage->ImageListEntry);
-    }
-    else
-    {
-//        if ((lpService->Status.dwServiceType & SERVICE_WIN32_SHARE_PROCESS) == 0)
-
-        /* Fail if services in an image use different accounts */
-        if (!ScmIsSameServiceAccount(pServiceImage->pszAccountName, ObjectName.Buffer))
-        {
-            dwError = ERROR_DIFFERENT_SERVICE_ACCOUNT;
-            goto done;
-        }
-
-        /* Increment the run counter */
-        pServiceImage->dwImageRunCount++;
+        pService->lpImage = pServiceImage;
+        ScmUnlockDatabase();
     }
 
     DPRINT("pServiceImage->pszImagePath: %S\n", pServiceImage->pszImagePath);
     DPRINT("pServiceImage->pszAccountName: %S\n", pServiceImage->pszAccountName);
     DPRINT("pServiceImage->dwImageRunCount: %lu\n", pServiceImage->dwImageRunCount);
-
-    /* Link the service image to the service */
-    pService->lpImage = pServiceImage;
 
 done:
     RtlFreeUnicodeString(&ObjectName);
@@ -2768,14 +2782,14 @@ ScmLoadService(PSERVICE Service,
             }
             else
             {
-                Service->lpImage->dwImageRunCount--;
-                if (Service->lpImage->dwImageRunCount == 0)
+                ScmLockDatabaseExclusive();
+                if (Service->lpImage != NULL)
                 {
-                    ScmRemoveServiceImage(Service->lpImage);
+                    if (--Service->lpImage->dwImageRunCount == 0)
+                        ScmRemoveServiceImage(Service->lpImage);
                     Service->lpImage = NULL;
                 }
 
-                ScmLockDatabaseExclusive();
                 if (Service->Status.dwCurrentState == SERVICE_START_PENDING)
                 {
                     Service->Status.dwCurrentState = SERVICE_STOPPED;
