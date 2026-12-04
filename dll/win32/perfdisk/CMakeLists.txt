@@ -1,0 +1,10 @@
+
+spec2def(perfdisk.dll perfdisk.spec)
+
+add_library(perfdisk MODULE
+    perfdisk.c
+    ${CMAKE_CURRENT_BINARY_DIR}/perfdisk.def)
+
+set_module_type(perfdisk win32dll)
+add_importlibs(perfdisk msvcrt kernel32 ntdll)
+add_cd_file(TARGET perfdisk DESTINATION reactos/system32 FOR all)
