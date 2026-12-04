@@ -1374,9 +1374,16 @@ LSTATUS WINAPI RegQueryInfoKeyA( HKEY hkey, LPSTR class, LPDWORD class_len, LPDW
  *  Success: ERROR_SUCCESS
  *  Failure: Error code
  */
+static void close_perf_data(void);
+
 LSTATUS WINAPI DECLSPEC_HOTPATCH RegCloseKey( HKEY hkey )
 {
     if (!hkey) return ERROR_INVALID_HANDLE;
+    if (HandleToUlong(hkey) == HandleToUlong(HKEY_PERFORMANCE_DATA))
+    {
+        close_perf_data();
+        return ERROR_SUCCESS;
+    }
     if (HandleToUlong(hkey) >= HandleToUlong(HKEY_SPECIAL_ROOT_FIRST)) return ERROR_SUCCESS;
     return RtlNtStatusToDosError( NtClose( hkey ) );
 }
@@ -1804,18 +1811,10 @@ error:
 
 static DWORD collect_data(struct perf_provider *provider, const WCHAR *query, void **data, DWORD *size, DWORD *obj_count)
 {
-    WCHAR *linkage = provider->linkage[0] ? provider->linkage : NULL;
     DWORD err;
 
     if (!query || !query[0])
         query = L"Global";
-
-    err = provider->pOpen(linkage);
-    if (err != ERROR_SUCCESS)
-    {
-        TRACE("Open(%s) error %lu (%#lx)\n", debugstr_w(linkage), err, err);
-        return err;
-    }
 
     *obj_count = 0;
     err = provider->pCollect((WCHAR *)query, data, size, obj_count);
@@ -1824,17 +1823,102 @@ static DWORD collect_data(struct perf_provider *provider, const WCHAR *query, vo
         TRACE("Collect error %lu (%#lx)\n", err, err);
         *obj_count = 0;
     }
-
-    provider->pClose();
     return err;
 }
 
 #define MAX_SERVICE_NAME 260
 
+/*
+ * As on Windows, a process loads and opens the extensible counter DLLs at its first performance
+ * data query and keeps them until it closes HKEY_PERFORMANCE_DATA; every query only collects.
+ * Loading, opening, closing and unloading every provider for every sample cost a dozen DLL loads
+ * a sample, and providers that keep state from their Open, such as shared memory, are written
+ * for one Open per process. A provider whose library or Open fails is left out until the close.
+ */
+static SRWLOCK perf_lock = SRWLOCK_INIT;
+static struct perf_provider *perf_providers;
+static DWORD perf_provider_count;
+static BOOL perf_providers_open;
+
+/* perf_lock must be held exclusively */
+static void open_perf_providers(void)
+{
+    struct perf_provider provider, *grown;
+    WCHAR name[MAX_SERVICE_NAME];
+    DWORD i = 0, len, capacity = 0, err;
+    HKEY root;
+
+    perf_providers_open = TRUE;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_READ, &root))
+        return;
+
+    for (;;)
+    {
+        len = ARRAY_SIZE( name );
+        err = RegEnumKeyExW(root, i++, name, &len, NULL, NULL, NULL, NULL);
+        if (err == ERROR_NO_MORE_ITEMS)
+            break;
+        if (err != ERROR_SUCCESS)
+            continue;
+
+        if (!load_provider(root, name, &provider))
+            continue;
+
+        err = provider.pOpen(provider.linkage[0] ? provider.linkage : NULL);
+        if (err != ERROR_SUCCESS)
+        {
+            TRACE("Open(%s) error %lu (%#lx)\n", debugstr_w(provider.linkage), err, err);
+            FreeLibrary(provider.perflib);
+            continue;
+        }
+
+        if (perf_provider_count == capacity)
+        {
+            capacity = capacity ? capacity * 2 : 16;
+            grown = perf_providers ? HeapReAlloc(GetProcessHeap(), 0, perf_providers, capacity * sizeof(*grown))
+                                   : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*grown));
+            if (!grown)
+            {
+                provider.pClose();
+                FreeLibrary(provider.perflib);
+                break;
+            }
+            perf_providers = grown;
+        }
+        perf_providers[perf_provider_count++] = provider;
+    }
+
+    RegCloseKey(root);
+}
+
+/* perf_lock must be held exclusively */
+static void close_perf_providers(void)
+{
+    DWORD i;
+
+    for (i = 0; i < perf_provider_count; i++)
+    {
+        perf_providers[i].pClose();
+        FreeLibrary(perf_providers[i].perflib);
+    }
+    HeapFree(GetProcessHeap(), 0, perf_providers);
+    perf_providers = NULL;
+    perf_provider_count = 0;
+    perf_providers_open = FALSE;
+}
+
+/* RegCloseKey(HKEY_PERFORMANCE_DATA) */
+static void close_perf_data(void)
+{
+    AcquireSRWLockExclusive(&perf_lock);
+    if (perf_providers_open)
+        close_perf_providers();
+    ReleaseSRWLockExclusive(&perf_lock);
+}
+
 static DWORD query_perf_data( const WCHAR *query, DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
 {
     DWORD err, i, data_size;
-    HKEY root;
     PERF_DATA_BLOCK *pdb;
 
     if (!ret_size)
@@ -1895,34 +1979,17 @@ static DWORD query_perf_data( const WCHAR *query, DWORD *type, void *data, DWORD
     data_size -= pdb->HeaderLength;
     data = (char *)pdb + pdb->HeaderLength;
 
-    err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_READ, &root);
-    if (err != ERROR_SUCCESS)
-        return err;
+    AcquireSRWLockExclusive(&perf_lock);
+    if (!perf_providers_open)
+        open_perf_providers();
 
-    i = 0;
-    for (;;)
+    err = ERROR_SUCCESS;
+    for (i = 0; i < perf_provider_count; i++)
     {
         DWORD collected_size = data_size, obj_count = 0;
-        struct perf_provider provider;
-        WCHAR name[MAX_SERVICE_NAME];
-        DWORD len = ARRAY_SIZE( name );
         void *collected_data = data;
 
-        err = RegEnumKeyExW(root, i++, name, &len, NULL, NULL, NULL, NULL);
-        if (err == ERROR_NO_MORE_ITEMS)
-        {
-            err = ERROR_SUCCESS;
-            break;
-        }
-
-        if (err != ERROR_SUCCESS)
-            continue;
-
-        if (!load_provider(root, name, &provider))
-            continue;
-
-        err = collect_data(&provider, query, &collected_data, &collected_size, &obj_count);
-        FreeLibrary(provider.perflib);
+        err = collect_data(&perf_providers[i], query, &collected_data, &collected_size, &obj_count);
 
         if (err == ERROR_MORE_DATA)
             break;
@@ -1941,8 +2008,10 @@ static DWORD query_perf_data( const WCHAR *query, DWORD *type, void *data, DWORD
             pdb->NumObjectTypes += obj_count;
         }
     }
+    ReleaseSRWLockExclusive(&perf_lock);
 
-    RegCloseKey(root);
+    if (err != ERROR_MORE_DATA)
+        err = ERROR_SUCCESS;
 
     if (err == ERROR_SUCCESS)
     {
